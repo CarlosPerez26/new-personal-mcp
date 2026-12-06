@@ -1,0 +1,10 @@
+{
+  "name": "dev-new-personal-mcp",
+  "build": {
+    "dockerfile": "Dockerfile"
+  },
+  "workspaceFolder": "/workspace",
+  "mounts": [
+    "source=${localEnv:HOME}/.cache/devcontainer-cargo-registry,target=/usr/local/cargo/registry,type=bind"
+  ]
+}

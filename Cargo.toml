@@ -1,0 +1,7 @@
+[package]
+name = "new-personal-mcp"
+version = "0.1.0"
+edition = "2021"
+description = "Servidor MCP en Rust con soporte stdio y Streamable HTTP"
+
+[dependencies]
