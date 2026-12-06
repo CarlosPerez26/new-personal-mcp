@@ -45,7 +45,30 @@ Ante la pregunta *"¿Qué me puedes decir de este proyecto?"*, el MCP debe permi
 
 ---
 
-## 4. Marco Teórico, Estándares y Referentes (`theoretical_framework`)
+## 4. Dinámica Operativa y Ciclo de Vida (`operational_dynamics`)
+Para entender cómo se comporta la solución en ejecución real, la investigación debe cubrir:
+
+1. **Ciclo de vida del sistema (`system_lifecycle`):**
+   - Arranque (orden de inicialización, carga de configuración/entorno, validación temprana) y apagado (*graceful shutdown*, drenado de tareas, limpieza).
+2. **Ciclo de vida de cada capacidad (`capability_lifecycle`):**
+   - **Activación:** qué dispara o instancia la capacidad/sesión/entidad.
+   - **Máquina de estados y transiciones:** estados válidos, eventos que provocan cambios y acciones prohibidas por estado.
+   - **Vigencia e invalidación:** cuándo expira o deja de ser válida (TTL, cambios externos, nuevo checkpoint).
+   - **Cierre y limpieza:** cómo finaliza, libera recursos, archiva o revierte si se aborta.
+3. **Modos de fallo y recuperación (`failure_modes`):**
+   - Comportamiento ante fallos parciales (*rollback*, compensación, reintentos/*backoff*, *timeouts*, degradación controlada).
+4. **Fronteras de estado (`state_lifecycle`):**
+   - Qué vive solo en RAM (volátil) vs. qué persiste en disco/DB, y cómo se mantiene coherencia.
+5. **Fronteras de I/O y determinismo (`side_effects`):**
+   - Puntos de contacto con red, filesystem, subprocesos, reloj o variables de entorno.
+6. **Rutas críticas y límites (`performance_and_limits`):**
+   - Posibles cuellos de botella (cargas completas en memoria, *locks*, consultas N+1, límites de payload).
+7. **Verificación e historia (`test_gaps` y `git_archaeology`):**
+   - Qué invariantes prueban los tests reales vs. qué zonas carecen de cobertura, y qué decisiones históricas explican las guardas del código.
+
+---
+
+## 5. Marco Teórico, Estándares y Referentes (`theoretical_framework`)
 Toda investigación exploratoria no solo describe qué hace el código observado, sino que lo contrasta contra el marco teórico y referentes de la industria:
 
 1. **Patrones de arquitectura e ingeniería (`patterns`):**
@@ -61,7 +84,7 @@ Toda investigación exploratoria no solo describe qué hace el código observado
 
 ---
 
-## 5. Lentes por Disciplina (Bajo Demanda)
+## 6. Lentes por Disciplina (Bajo Demanda)
 En lugar de cargar instrucciones largas de forma permanente, el MCP expondrá lentes cortos y estructurados (vía recursos o herramientas dedicadas):
 - **Dominio y Datos:** generación, ciclo de vida, cardinalidad, consistencia.
 - **Interfaces y Contratos:** cohesión de parámetros, claridad de errores, compatibilidad.
@@ -70,8 +93,8 @@ En lugar de cargar instrucciones largas de forma permanente, el MCP expondrá le
 
 ---
 
-## 6. Roadmap Atómico
+## 7. Roadmap Atómico
 - **Paso 0 (Completado):** Estructura base en Rust, repositorio Git en `main` y `.devcontainer/` mínimo (`rust:1-slim-bookworm`).
 - **Paso 1:** Transporte dual (`--stdio` y `--http` con `tokio` + `axum`), handshake MCP, notificaciones y pruebas de integración.
 - **Paso 2:** Herramientas deterministas de exploración inicial de código (manifiestos, puntos de entrada, estructuras de datos, señales `sync`/`async`).
-- **Paso 3:** Modelo de registro/consulta de la radiografía (7 dimensiones), marco teórico/referentes y lentes por disciplina.
+- **Paso 3:** Modelo de registro/consulta de la radiografía (7 dimensiones), dinámica operativa/ciclos de vida, marco teórico y lentes por disciplina.
