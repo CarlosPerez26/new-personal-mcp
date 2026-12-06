@@ -1,0 +1,59 @@
+# `new-personal-mcp` — Capacidades y Diseño por Casos de Uso
+
+## 1. Propósito
+`new-personal-mcp` es un servidor MCP escrito en Rust orientado a **investigar, diseccionar y organizar el conocimiento técnico de proyectos reales** (incluyendo software complejo o adquirido mediante ingeniería inversa), sin depender de *skills* estáticos extensos ni volcados genéricos de contexto.
+
+Principios:
+- **Evidencia verificable:** cada entidad, relación, regla o flujo debe quedar vinculado a `archivo:línea`.
+- **Incremental y atómico:** cada capacidad nace de un caso de uso real y se valida con pruebas.
+- **Lentes compactos bajo demanda:** las disciplinas técnicas (modelado de datos, diseño de interfaces, *clean code*, concurrencia/errores) se consultan como rúbricas cortas solo cuando se analizan.
+
+---
+
+## 2. Transporte y Protocolo (Núcleo MCP Dual)
+El binario soportará dos modos de ejecución sobre un mismo motor de herramientas y sesiones:
+
+1. **Modo `stdio`:**
+   - JSON-RPC 2.0 delimitado por línea sobre `stdin`/`stdout`.
+   - Ciclo estándar: `initialize` -> `notifications/initialized` -> `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/read`.
+   - Emisión de notificaciones hacia el cliente (`notifications/...`).
+2. **Modo `Streamable HTTP` (`tokio` + `axum`):**
+   - Endpoint `/mcp`:
+     - `POST /mcp`: recepción de mensajes JSON-RPC 2.0 con respuesta JSON o stream SSE (`text/event-stream`).
+     - `GET /mcp`: canal SSE para notificaciones del servidor (progreso de escaneo/indexado, eventos de sesión).
+   - Aislamiento de sesión mediante `Mcp-Session-Id`.
+
+---
+
+## 3. Caso de Uso Principal: Radiografía de Dominio y Ejecución
+Ante la pregunta *"¿Qué me puedes decir de este proyecto?"*, el MCP debe permitir extraer, organizar y consultar **6 dimensiones**:
+
+1. **Funciones y capacidades (`functions`):**
+   - Qué hace el sistema y cuáles son sus puntos de entrada (endpoints, comandos CLI, herramientas MCP, handlers, jobs).
+2. **Datos requeridos y estructuras (`data_models`):**
+   - Qué datos necesita cada función para operar, cómo se generan (inputs, defaults, derivaciones), cómo se persisten y dónde se consumen.
+3. **Contratos (`contracts`):**
+   - Tipos de entrada y salida, campos obligatorios/opcionales, errores posibles y garantías (idempotencia, atomicidad, orden).
+4. **Reglas e invariantes (`rules`):**
+   - Validaciones, precondiciones, límites, permisos y restricciones de negocio.
+5. **Relaciones y flujos (`relations` + `flows`):**
+   - Grafo de dependencias entre entidades/funciones (`origen -> destino`, tipo de relación) y secuencia paso a paso del flujo de datos y control.
+6. **Modelo de ejecución (`execution_model`):**
+   - Comportamiento **síncrono vs. asíncrono** (`async/await`, `tokio`, hilos, colas, eventos, webhooks, SSE/streaming), bloqueos y comunicación entre procesos.
+
+---
+
+## 4. Lentes por Disciplina (Bajo Demanda)
+En lugar de cargar instrucciones largas de forma permanente, el MCP expondrá lentes cortos y estructurados (vía recursos o herramientas dedicadas):
+- **Dominio y Datos:** generación, ciclo de vida, cardinalidad, consistencia.
+- **Interfaces y Contratos:** cohesión de parámetros, claridad de errores, compatibilidad.
+- **Clean Code y Arquitectura:** acoplamiento, duplicación, límites de módulo, complejidad.
+- **Ejecución y Resiliencia:** concurrencia, timeouts, cancelación, manejo de fallos.
+
+---
+
+## 5. Roadmap Atómico
+- **Paso 0 (Completado):** Estructura base en Rust, repositorio Git en `main` y `.devcontainer/` mínimo (`rust:1-slim-bookworm`).
+- **Paso 1:** Transporte dual (`--stdio` y `--http` con `tokio` + `axum`), handshake MCP, notificaciones y pruebas de integración.
+- **Paso 2:** Herramientas deterministas de exploración inicial de código (manifiestos, puntos de entrada, estructuras de datos, señales `sync`/`async`).
+- **Paso 3:** Modelo de registro/consulta de la radiografía (6 dimensiones) y lentes por disciplina.
