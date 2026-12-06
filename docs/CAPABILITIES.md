@@ -45,7 +45,23 @@ Ante la pregunta *"¿Qué me puedes decir de este proyecto?"*, el MCP debe permi
 
 ---
 
-## 4. Lentes por Disciplina (Bajo Demanda)
+## 4. Marco Teórico, Estándares y Referentes (`theoretical_framework`)
+Toda investigación exploratoria no solo describe qué hace el código observado, sino que lo contrasta contra el marco teórico y referentes de la industria:
+
+1. **Patrones de arquitectura e ingeniería (`patterns`):**
+   - Identificación de patrones aplicados (*Event Sourcing*, *CQRS*, *Hexagonal*, *Optimistic Locking*, *Outbox*, *Backpressure*, etc.) y dónde la implementación real sigue o adapta el patrón clásico.
+2. **Estándares, especificaciones y protocolos (`standards`):**
+   - RFCs, especificaciones y convenciones vigentes que gobiernan el sistema (ej. JSON-RPC 2.0, MCP Streamable HTTP, OAuth 2.0, OpenAPI, JSON Schema, POSIX).
+3. **Decisiones y *trade-offs* (`tradeoffs`):**
+   - Qué gana y qué sacrifica el diseño frente a alternativas conocidas de la industria (complejidad vs. rendimiento, consistencia vs. disponibilidad, portabilidad vs. dependencias).
+4. **Seguridad, límites y observabilidad (`security_and_ops`):**
+   - Fronteras de confianza (*trust boundaries*), prevención de vulnerabilidades (CWE/OWASP aplicables, manejo de secretos, aislamiento) y mecanismos de diagnóstico (logs, métricas, trazas).
+5. **Referencias y estado del arte (`references`):**
+   - Documentación oficial, papers, ADRs o proyectos referentes relacionados que expliquen el origen de la solución o posibles evoluciones.
+
+---
+
+## 5. Lentes por Disciplina (Bajo Demanda)
 En lugar de cargar instrucciones largas de forma permanente, el MCP expondrá lentes cortos y estructurados (vía recursos o herramientas dedicadas):
 - **Dominio y Datos:** generación, ciclo de vida, cardinalidad, consistencia.
 - **Interfaces y Contratos:** cohesión de parámetros, claridad de errores, compatibilidad.
@@ -54,8 +70,8 @@ En lugar de cargar instrucciones largas de forma permanente, el MCP expondrá le
 
 ---
 
-## 5. Roadmap Atómico
+## 6. Roadmap Atómico
 - **Paso 0 (Completado):** Estructura base en Rust, repositorio Git en `main` y `.devcontainer/` mínimo (`rust:1-slim-bookworm`).
 - **Paso 1:** Transporte dual (`--stdio` y `--http` con `tokio` + `axum`), handshake MCP, notificaciones y pruebas de integración.
 - **Paso 2:** Herramientas deterministas de exploración inicial de código (manifiestos, puntos de entrada, estructuras de datos, señales `sync`/`async`).
-- **Paso 3:** Modelo de registro/consulta de la radiografía (7 dimensiones) y lentes por disciplina.
+- **Paso 3:** Modelo de registro/consulta de la radiografía (7 dimensiones), marco teórico/referentes y lentes por disciplina.
