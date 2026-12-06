@@ -1,75 +1,80 @@
-Capacidades y Diseño por Casos de Uso
+# `new-personal-mcp` — Modelo Conceptual y Capacidades
 
-## 3. Caso de Uso Principal: Radiografía de Dominio y Ejecución
-Ante la pregunta *"¿Qué me puedes decir de este proyecto?"*, el MCP debe permitir extraer, organizar y consultar **8 dimensiones**:
-
-1. **Actores clave (`actors`):**
-   - Quiénes interactúan con el sistema (usuarios finales, agentes IA, servicios externos, procesos programados, operadores) y qué capacidades o permisos tiene cada uno.
-2. **Funciones y capacidades (`functions`):**
-   - Qué hace el sistema y cuáles son sus puntos de entrada (endpoints, comandos CLI, herramientas MCP, handlers, jobs).
-3. **Dominio de datos (`data_models`):**
-   - Qué datos existen y necesita cada función, cómo se generan (inputs, defaults, derivaciones), qué significan y dónde se consumen.
-4. **Sistema técnico de datos (`data_system`):**
-   - Cómo funciona la persistencia y el almacenamiento bajo el capó: motor (`SQLite`, `Postgres`, `Redis`, archivos, memoria), modo/configuración (`WAL`, índices, timeouts), patrón (`CRUD`, *append-only/event-sourced*, CQRS, caché/TTL), transacciones, concurrencia/*locking* (pesimista u optimista), serialización, migraciones y estrategia de rollback/respaldo.
-5. **Contratos (`contracts`):**
-   - Tipos de entrada y salida, campos obligatorios/opcionales, errores posibles y garantías (idempotencia, atomicidad, orden).
-6. **Reglas e invariantes (`rules`):**
-   - Validaciones, precondiciones, límites, permisos y restricciones de negocio.
-7. **Relaciones y flujos (`relations` + `flows`):**
-   - Grafo de dependencias entre entidades/funciones (`origen -> destino`, tipo de relación) y secuencia paso a paso del flujo de datos y control.
-8. **Modelo de ejecución (`execution_model`):**
-   - Comportamiento **síncrono vs. asíncrono** (`async/await`, `tokio`, hilos, colas, eventos, webhooks, SSE/streaming), bloqueos y comunicación entre procesos.
+**Objetivo:** Plataforma general de ingeniería inversa asistida por IA para **investigar, documentar, comparar y reconstruir** sistemas de software con evidencia verificable.
 
 ---
 
-## 4. Dinámica Operativa y Ciclo de Vida (`operational_dynamics`)
-Para entender cómo se comporta la solución en ejecución real, la investigación debe cubrir:
+## 1. Niveles de Rigor
+1. **Nivel 1 · Observación:** extracción de evidencia directa del repositorio (código, AST, configuración, dependencias, tests, historial Git).
+2. **Nivel 2 · Comprensión:** reconstrucción del sistema (actores, capacidades, funciones, datos, contratos, invariantes, relaciones, flujos, máquinas de estados).
+3. **Nivel 3 · Abstracción:** conocimiento independiente de la implementación (patrones, decisiones, *trade-offs*, especificaciones lógicas y huella del lenguaje).
 
-1. **Ciclo de vida del sistema (`system_lifecycle`):**
-   - Arranque (orden de inicialización, carga de configuración/entorno, validación temprana) y apagado (*graceful shutdown*, drenado de tareas, limpieza).
-2. **Ciclo de vida de cada capacidad (`capability_lifecycle`):**
-   - **Activación:** qué dispara o instancia la capacidad/sesión/entidad.
-   - **Máquina de estados y transiciones:** estados válidos, eventos que provocan cambios y acciones prohibidas por estado.
-   - **Vigencia e invalidación:** cuándo expira o deja de ser válida (TTL, cambios externos, nuevo checkpoint).
-   - **Cierre y limpieza:** cómo finaliza, libera recursos, archiva o revierte si se aborta.
-3. **Modos de fallo y recuperación (`failure_modes`):**
-   - Comportamiento ante fallos parciales (*rollback*, compensación, reintentos/*backoff*, *timeouts*, degradación controlada).
-4. **Fronteras de estado (`state_lifecycle`):**
-   - Qué vive solo en RAM (volátil) vs. qué persiste en disco/DB, y cómo se mantiene coherencia.
-5. **Fronteras de I/O y determinismo (`side_effects`):**
-   - Puntos de contacto con red, filesystem, subprocesos, reloj o variables de entorno.
-6. **Rutas críticas y límites (`performance_and_limits`):**
-   - Posibles cuellos de botella (cargas completas en memoria, *locks*, consultas N+1, límites de payload).
-7. **Verificación e historia (`test_gaps` y `git_archaeology`):**
-   - Qué invariantes prueban los tests reales vs. qué zonas carecen de cobertura, y qué decisiones históricas explican las guardas del código.
+Regla transversal: nunca mezclar lo que el código *efectivamente hace*, lo que el autor *aparentemente pretendía* y lo que *debería hacer* según buenas prácticas.
 
 ---
 
-## 5. Marco Teórico, Estándares y Referentes (`theoretical_framework`)
-Toda investigación exploratoria no solo describe qué hace el código observado, sino que lo contrasta contra el marco teórico y referentes de la industria:
+## 2. Radiografía de Dominio y Ejecución
+Modelo de conocimiento común; cualquier dimensión que no aplique al tipo de proyecto debe marcarse explícitamente como `not_applicable`, `not_found`, `unknown` o `not_investigated` (nunca rellenar con suposiciones).
 
-1. **Patrones de arquitectura e ingeniería (`patterns`):**
-   - Identificación de patrones aplicados (*Event Sourcing*, *CQRS*, *Hexagonal*, *Optimistic Locking*, *Outbox*, *Backpressure*, etc.) y dónde la implementación real sigue o adapta el patrón clásico.
-2. **Estándares, especificaciones y protocolos (`standards`):**
-   - RFCs, especificaciones y convenciones vigentes que gobiernan el sistema (ej. JSON-RPC 2.0, MCP Streamable HTTP, OAuth 2.0, OpenAPI, JSON Schema, POSIX).
-3. **Decisiones y *trade-offs* (`tradeoffs`):**
-   - Qué gana y qué sacrifica el diseño frente a alternativas conocidas de la industria (complejidad vs. rendimiento, consistencia vs. disponibilidad, portabilidad vs. dependencias).
-4. **Seguridad, límites y observabilidad (`security_and_ops`):**
-   - Fronteras de confianza (*trust boundaries*), prevención de vulnerabilidades (CWE/OWASP aplicables, manejo de secretos, aislamiento) y mecanismos de diagnóstico (logs, métricas, trazas).
-5. **Alternativas conocidas de la industria (`industry_alternatives`):**
-   - Comparación frente a otras soluciones, herramientas o enfoques establecidos en la industria para el mismo dominio técnico.
-6. **Referencias y estado del arte (`references`):**
-   - Documentación oficial, papers, ADRs o proyectos referentes relacionados que expliquen el origen de la solución o posibles evoluciones.
+1. **Actores clave (`actors`):** quienes interactúan con el sistema (usuarios, agentes, servicios, cron, operadores), sus permisos y fronteras de confianza.
+2. **Capacidades y funciones (`capabilities` y `functions`):** distinguir **capacidades de dominio/negocio** (qué resuelve el sistema) de **funciones técnicas** (qué handlers/métodos las implementan) y sus relaciones.
+3. **Dominio de datos (`data_models`):** entidades, generación (inputs, defaults, derivaciones), significado y consumo.
+4. **Sistema técnico de datos (`data_system`):** motor (`SQLite`, `Postgres`, `Redis`, archivos, memoria), configuración (`WAL`, índices, timeouts), patrón (`CRUD`, *append-only*, CQRS, caché/TTL), transacciones, *locking* (pesimista/optimista), serialización, migraciones y rollback/respaldo.
+5. **Contratos (`contracts`):** entradas, salidas, tipos, obligatoriedad, errores y garantías (idempotencia, atomicidad, orden).
+6. **Reglas e invariantes (`rules`):** validaciones, precondiciones, límites y restricciones.
+7. **Relaciones y flujos (`relations` + `flows`):** grafo de dependencias y secuencia de datos/control.
+8. **Modelo de ejecución (`execution_model`):** comportamiento síncrono vs. asíncrono (`async/await`, hilos, colas, eventos, streaming), bloqueos y comunicación entre procesos.
 
 ---
 
-## 6. Especificación de Pruebas sobre la Lógica y Huella del Lenguaje (`logic_specs`)
-Una vez diagramados el dominio, la base teórica y los ciclos de vida, el siguiente nivel de entendimiento consiste en **abstraer la lógica en pruebas independientes de la implementación**:
+## 3. Dinámica Operativa y Máquinas de Estados (`operational_dynamics`)
+1. **Ciclo de vida del sistema (`system_lifecycle`):** arranque (inicialización, env/config, validación) y apagado (*graceful shutdown*, drenado, limpieza).
+2. **Máquinas de estados (`state_machines`):** objeto de investigación de primera clase para capacidades, entidades, sesiones, transacciones y componentes:
+   - Estados, transiciones válidas, quién puede dispararlas, precondiciones, efectos secundarios, reversibilidad y expiración/invalidación.
+3. **Modos de fallo y recuperación (`failure_modes`):** comportamiento ante fallos parciales; distinguir estrictamente entre recuperación **implementada** vs. **teóricamente posible**.
+4. **Fronteras de estado e I/O (`state_lifecycle` y `side_effects`):** estado volátil en RAM vs. persistente; contacto con red, filesystem, subprocesos, reloj y variables de entorno.
+5. **Rutas críticas y límites (`performance_and_limits`):** cuellos de botella, cargas en memoria, contención de *locks*, límites de payload.
+6. **Verificación e historia (`test_gaps` y `git_archaeology`):** qué prueban los tests reales vs. brechas de cobertura, y qué decisiones históricas explican el código actual.
 
-1. **Pruebas sobre la lógica (agnósticas al lenguaje):**
-   - Escenarios *Given / When / Then*, invariantes, transiciones válidas/inválidas de cada `capability_lifecycle`, casos límite y modos de fallo.
-   - Permiten validar el comportamiento esencial del negocio o reimplementarlo en otro lenguaje (generado por IA o manualmente) sin depender del código original.
-2. **Huella y razón del lenguaje (`language_rationale`):**
-   - Aunque la lógica no dependa de un lenguaje específico, el lenguaje original explica **por qué** esa lógica tomó cierta forma (ej. *ownership*/`Result`/tipos suma en Rust, goroutines/canales en Go, validaciones en runtime en Python/JS).
-   - Separa lo que es **regla esencial del dominio** de lo que es **restricción o idioma del lenguaje fuente**, evitando arrastrar artefactos accidentales al portar o rediseñar.
+---
 
+## 4. Marco Teórico y Referentes (`theoretical_framework`)
+Todo patrón identificado debe clasificarse obligatoriamente en una de cuatro categorías (sin atribuir patrones inexistentes):
+- `Implementado` | `Parcialmente implementado` | `Compatible conceptualmente` | `Ausente o contrario al patrón`
+
+Dimensiones:
+1. **Patrones (`patterns`):** clasificación con evidencia exacta en código.
+2. **Estándares y protocolos (`standards`):** RFCs, especificaciones y convenciones vigentes verificables.
+3. **Decisiones y *trade-offs* (`tradeoffs`):** qué gana y qué sacrifica el diseño frente a alternativas.
+4. **Seguridad y observabilidad (`security_and_ops`):** *trust boundaries*, mitigaciones (OWASP/CWE), manejo de secretos, logs y métricas.
+5. **Alternativas de la industria (`industry_alternatives`) y referencias (`references`):** comparación frente a enfoques establecidos y fuentes oficiales verificables.
+
+---
+
+## 5. Especificaciones Lógicas y Huella del Lenguaje (`logic_specs`)
+1. **Pruebas sobre la lógica (agnósticas al lenguaje):** escenarios *Given / When / Then*, invariantes y transiciones de `state_machines`. Se registran como **hipótesis** hasta contrastarlas con la ejecución real.
+2. **Huella del lenguaje (`language_rationale`):** qué existe por restricciones o propiedades del lenguaje original (ej. *ownership*/`Result` en Rust vs. validaciones en runtime en lenguajes dinámicos) frente a la regla esencial del dominio.
+
+---
+
+## 6. Dimensiones Transversales de Rigor
+1. **Procedencia y trazabilidad (`provenance`):** cada afirmación registra archivo, símbolo/línea, clasificación (`direct_evidence` vs. `architectural_inference`), nivel de confianza, commit/rama y herramientas usadas.
+2. **Incertidumbre y discrepancias (`discrepancies`):** registro explícito de contradicciones (`claim_a` vs. `claim_b`, `evidence_a` vs. `evidence_b`, componente, estado de resolución) entre código, tests, documentación y configuración.
+3. **Superficie y fronteras (`system_surface`):** dependencias internas/externas, APIs expuestas y consumidas, SO soportados, servicios requeridos, variables de entorno y secretos.
+4. **Evaluación de reproducibilidad (`reproducibility`):** capacidad de compilar/ejecutar localmente, inicializar DB limpia, correr tests, usar fixtures/mocks y dependencias de reloj, red o aleatoriedad.
+
+---
+
+## 7. Arquitectura de Capas y Grupos de Capacidades MCP
+Separación de responsabilidades:
+- **Agente de inteligencia:** planifica, formula hipótesis, interpreta y decide qué investigar.
+- **Servidor MCP:** expone contratos controlados, mantiene el estado de la investigación y evita repetir trabajo.
+- **Motor determinista:** extracción vía AST, análisis estático, dependencias y Git.
+- **Repositorio de conocimiento:** persistencia de evidencias, hallazgos, relaciones, discrepancias e investigaciones.
+
+Grupos de capacidades MCP:
+1. **Exploración:** adquisición determinista de evidencia (estructura, lenguajes, dependencias, configuración, Git, puntos de entrada).
+2. **Reconstrucción:** registro/consulta de actores, capacidades, funciones, datos, contratos, invariantes, relaciones y flujos.
+3. **Investigación:** análisis de máquinas de estados, fallos, patrones, estándares, seguridad y brechas de pruebas.
+4. **Especificación:** escenarios *Given/When/Then*, invariantes formales, huella del lenguaje y reproducibilidad.
+5. **Gestión de investigación (transversal):** estado de avance, dimensiones incompletas, preguntas abiertas y procedencia.
