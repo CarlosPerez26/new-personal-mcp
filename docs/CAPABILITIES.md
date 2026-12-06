@@ -84,7 +84,19 @@ Toda investigación exploratoria no solo describe qué hace el código observado
 
 ---
 
-## 6. Lentes por Disciplina (Bajo Demanda)
+## 6. Especificación de Pruebas sobre la Lógica y Huella del Lenguaje (`logic_specs`)
+Una vez diagramados el dominio, la base teórica y los ciclos de vida, el siguiente nivel de entendimiento consiste en **abstraer la lógica en pruebas independientes de la implementación**:
+
+1. **Pruebas sobre la lógica (agnósticas al lenguaje):**
+   - Escenarios *Given / When / Then*, invariantes, transiciones válidas/inválidas de cada `capability_lifecycle`, casos límite y modos de fallo.
+   - Permiten validar el comportamiento esencial del negocio o reimplementarlo en otro lenguaje (generado por IA o manualmente) sin depender del código original.
+2. **Huella y razón del lenguaje (`language_rationale`):**
+   - Aunque la lógica no dependa de un lenguaje específico, el lenguaje original explica **por qué** esa lógica tomó cierta forma (ej. *ownership*/`Result`/tipos suma en Rust, goroutines/canales en Go, validaciones en runtime en Python/JS).
+   - Separa lo que es **regla esencial del dominio** de lo que es **restricción o idioma del lenguaje fuente**, evitando arrastrar artefactos accidentales al portar o rediseñar.
+
+---
+
+## 7. Lentes por Disciplina (Bajo Demanda)
 En lugar de cargar instrucciones largas de forma permanente, el MCP expondrá lentes cortos y estructurados (vía recursos o herramientas dedicadas):
 - **Dominio y Datos:** generación, ciclo de vida, cardinalidad, consistencia.
 - **Interfaces y Contratos:** cohesión de parámetros, claridad de errores, compatibilidad.
@@ -93,8 +105,8 @@ En lugar de cargar instrucciones largas de forma permanente, el MCP expondrá le
 
 ---
 
-## 7. Roadmap Atómico
+## 8. Roadmap Atómico
 - **Paso 0 (Completado):** Estructura base en Rust, repositorio Git en `main` y `.devcontainer/` mínimo (`rust:1-slim-bookworm`).
 - **Paso 1:** Transporte dual (`--stdio` y `--http` con `tokio` + `axum`), handshake MCP, notificaciones y pruebas de integración.
 - **Paso 2:** Herramientas deterministas de exploración inicial de código (manifiestos, puntos de entrada, estructuras de datos, señales `sync`/`async`).
-- **Paso 3:** Modelo de registro/consulta de la radiografía (7 dimensiones), dinámica operativa/ciclos de vida, marco teórico y lentes por disciplina.
+- **Paso 3:** Modelo de registro/consulta de la radiografía (7 dimensiones), dinámica operativa/ciclos de vida, marco teórico, especificaciones de pruebas sobre la lógica (`logic_specs`) y lentes por disciplina.
