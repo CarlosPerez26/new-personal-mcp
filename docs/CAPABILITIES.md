@@ -26,19 +26,21 @@ El binario soportará dos modos de ejecución sobre un mismo motor de herramient
 ---
 
 ## 3. Caso de Uso Principal: Radiografía de Dominio y Ejecución
-Ante la pregunta *"¿Qué me puedes decir de este proyecto?"*, el MCP debe permitir extraer, organizar y consultar **6 dimensiones**:
+Ante la pregunta *"¿Qué me puedes decir de este proyecto?"*, el MCP debe permitir extraer, organizar y consultar **7 dimensiones**:
 
 1. **Funciones y capacidades (`functions`):**
    - Qué hace el sistema y cuáles son sus puntos de entrada (endpoints, comandos CLI, herramientas MCP, handlers, jobs).
-2. **Datos requeridos y estructuras (`data_models`):**
-   - Qué datos necesita cada función para operar, cómo se generan (inputs, defaults, derivaciones), cómo se persisten y dónde se consumen.
-3. **Contratos (`contracts`):**
+2. **Dominio de datos (`data_models`):**
+   - Qué datos existen y necesita cada función, cómo se generan (inputs, defaults, derivaciones), qué significan y dónde se consumen.
+3. **Sistema técnico de datos (`data_system`):**
+   - Cómo funciona la persistencia y el almacenamiento bajo el capó: motor (`SQLite`, `Postgres`, `Redis`, archivos, memoria), modo/configuración (`WAL`, índices, timeouts), patrón (`CRUD`, *append-only/event-sourced*, CQRS, caché/TTL), transacciones, concurrencia/*locking* (pesimista u optimista), serialización, migraciones y estrategia de rollback/respaldo.
+4. **Contratos (`contracts`):**
    - Tipos de entrada y salida, campos obligatorios/opcionales, errores posibles y garantías (idempotencia, atomicidad, orden).
-4. **Reglas e invariantes (`rules`):**
+5. **Reglas e invariantes (`rules`):**
    - Validaciones, precondiciones, límites, permisos y restricciones de negocio.
-5. **Relaciones y flujos (`relations` + `flows`):**
+6. **Relaciones y flujos (`relations` + `flows`):**
    - Grafo de dependencias entre entidades/funciones (`origen -> destino`, tipo de relación) y secuencia paso a paso del flujo de datos y control.
-6. **Modelo de ejecución (`execution_model`):**
+7. **Modelo de ejecución (`execution_model`):**
    - Comportamiento **síncrono vs. asíncrono** (`async/await`, `tokio`, hilos, colas, eventos, webhooks, SSE/streaming), bloqueos y comunicación entre procesos.
 
 ---
@@ -56,4 +58,4 @@ En lugar de cargar instrucciones largas de forma permanente, el MCP expondrá le
 - **Paso 0 (Completado):** Estructura base en Rust, repositorio Git en `main` y `.devcontainer/` mínimo (`rust:1-slim-bookworm`).
 - **Paso 1:** Transporte dual (`--stdio` y `--http` con `tokio` + `axum`), handshake MCP, notificaciones y pruebas de integración.
 - **Paso 2:** Herramientas deterministas de exploración inicial de código (manifiestos, puntos de entrada, estructuras de datos, señales `sync`/`async`).
-- **Paso 3:** Modelo de registro/consulta de la radiografía (6 dimensiones) y lentes por disciplina.
+- **Paso 3:** Modelo de registro/consulta de la radiografía (7 dimensiones) y lentes por disciplina.
