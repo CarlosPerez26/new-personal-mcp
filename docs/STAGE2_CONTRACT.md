@@ -75,14 +75,14 @@ Para recorrer progresivamente el sistema sin cargar todo el repositorio en la ve
   * `depth`: acotado a `1..2` (por defecto `1`).
   * `max_nodes`: límite de nodos devueltos (`1..=500`, por defecto `50`).
   * `max_relations`: límite de aristas devueltas (`1..=1000`, por defecto `100`).
-  * `max_scan_files`: límite de archivos fuente indexados para resolución AST inter-archivo (`1..=500`, por defecto `200`; informa `ast_files_scanned` y emite `warning` si quedan archivos omitidos).
+  * `max_scan_files`: límite estricto de archivos fuente indexados para resolución AST inter-archivo (`1..=500`, por defecto `200`; nunca se supera, solo consume presupuesto con extensiones AST e informa `ast_files_scanned`, `ast_files_omitted` y `ast_scan_truncated`).
   * `epistemic_filter` (opcional) y `include_stale` (bool, por defecto `true` marcando explícitamente su estado).
 * **Reglas de resolución, ciclos y orden:**
-  * **Desambiguación explícita e inter-archivo:** si un `target` textual coincide con múltiples símbolos (`symbol_identity`), la herramienta no elige uno en silencio: devuelve la lista de candidatos para que el agente seleccione el exacto. En resolución estática inter-archivo, solo se marca `resolved_static` cuando existe exactamente 1 candidato único; los homónimos entre archivos permanecen en `detected`.
+  * **Desambiguación explícita e inter-archivo:** si un `target` textual coincide con múltiples símbolos (`symbol_identity`), la herramienta no elige uno en silencio: devuelve la lista de candidatos para que el agente seleccione el exacto. En resolución estática inter-archivo, no basta la unicidad nominal global: exige exactamente 1 candidato único **y** evidencia estructural (`use`/`import` compatible, calificador de módulo o mismo paquete en Go); sin esa evidencia, conserva `detected`.
   * **Puente `from_ref`/`to_ref` y `target_identity`:** normaliza referencias textuales existentes en `relations` hacia `symbol_identity`, `evidence` y `claims` vinculados, y conecta las referencias AST resueltas mediante `target_identity` para navegación `outgoing` e `incoming` entre archivos.
   * **Control de ciclos y duplicados:** mantiene un conjunto `visited` para evitar bucles infinitos y deduplica aristas por `(from_ref, to_ref, semantic_type, epistemic_origin)`.
   * **Orden determinista y truncamiento:** ordena por distancia (`depth`), luego por prioridad semántica/epistémica y orden léxico; si se alcanza `max_nodes` o `max_relations`, devuelve `truncated: true` y lista las ramas/referencias `unresolved`.
-  * **Tratamiento de `stale`:** las afirmaciones y aristas vinculadas a evidencia `stale` se etiquetan con `"stale": true` (y se excluyen si `include_stale: false`), sin contabilizarse nunca como `verified`.
+  * **Tratamiento de `stale`:** la vigencia se evalúa con granularidad por símbolo/bloque cuando la afirmación tiene `symbol` (sin contaminar funciones no afectadas del mismo archivo) y a nivel de archivo cuando la afirmación carece de `symbol`; las aristas `stale` se etiquetan con `"stale": true` (y se excluyen si `include_stale: false`).
 
 ---
 

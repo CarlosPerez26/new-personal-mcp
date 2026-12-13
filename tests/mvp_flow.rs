@@ -915,17 +915,17 @@ fn expand_context_cross_file_three_hop_outgoing_incoming_homonyms_cycles_and_sta
     // 3 connected files + cross-file cycle (query_db -> load_helper) + cross-file homonyms (common_init)
     fs::write(
         repo.join("src/main.rs"),
-        "pub fn main() {\n    load_helper();\n    common_init();\n}\n",
+        "use crate::helper::load_helper;\npub fn main() {\n    load_helper();\n    common_init();\n}\n",
     )
     .unwrap();
     fs::write(
         repo.join("src/helper.rs"),
-        "pub fn load_helper() {\n    query_db();\n}\n",
+        "use crate::database::query_db;\npub fn load_helper() {\n    query_db();\n}\n",
     )
     .unwrap();
     fs::write(
         repo.join("src/database.rs"),
-        "pub fn query_db() {\n    load_helper();\n}\n",
+        "use crate::helper::load_helper;\npub fn query_db() {\n    load_helper();\n}\n",
     )
     .unwrap();
     fs::write(
@@ -1057,6 +1057,147 @@ fn expand_context_cross_file_three_hop_outgoing_incoming_homonyms_cycles_and_sta
         "relation pointing to stale database.rs must be excluded when include_stale=false"
     );
 }
+
+#[test]
+fn expand_context_rejects_unimported_nominal_match_and_preserves_symbol_stale_granularity() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+
+    // Negative nominal test: network.rs calls initialize() WITHOUT importing database.rs
+    fs::write(
+        repo.join("src/database.rs"),
+        "pub fn initialize() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/network.rs"),
+        "pub fn start() {\n    initialize();\n}\n",
+    )
+    .unwrap();
+
+    // Symbol-level stale granularity: foo and bar live in the same file src/multi.rs
+    fs::write(
+        repo.join("src/multi.rs"),
+        "pub fn foo() { helper_a(); }\npub fn bar() { helper_b(); }\nfn helper_a() {}\nfn helper_b() {}\n",
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    // 1. Negative nominal resolution: initialize() in network.rs must stay 'detected'
+    let net = dispatch_tool(
+        "expand_context",
+        &json!({
+            "repo_path": repo_str,
+            "target": "src/network.rs::start#function",
+            "direction": "outgoing",
+            "depth": 1
+        }),
+    )
+    .unwrap();
+    let net_rels = net.data["relations"].as_array().unwrap();
+    assert_eq!(net_rels.len(), 1);
+    assert_eq!(net_rels[0]["to_ref"], "initialize");
+    assert_eq!(net_rels[0]["resolution_status"], "detected");
+
+    // 2. Symbol-level staleness: mark claim on 'foo' stale, verify 'bar' in same file is NOT stale
+    dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "dimension": "capabilities",
+            "statement": "foo delegates to helper_a",
+            "epistemic_kind": "direct_evidence",
+            "status": "analyzed",
+            "evidence": [{ "file_path": "src/multi.rs", "line_start": 1, "line_end": 1, "symbol": "foo", "summary": "foo" }]
+        }),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/multi.rs"),
+        "pub fn foo() { helper_a(); }\npub fn bar() { helper_b(); }\nfn helper_a() {}\nfn helper_b() {}\n// edit\n",
+    )
+    .unwrap();
+    dispatch_tool("context_resume", &json!({ "repo_path": repo_str })).unwrap();
+
+    let foo_exp = dispatch_tool(
+        "expand_context",
+        &json!({
+            "repo_path": repo_str,
+            "target": "src/multi.rs::foo#function",
+            "direction": "outgoing",
+            "depth": 1
+        }),
+    )
+    .unwrap();
+    assert_eq!(foo_exp.data["relations"][0]["stale"], true);
+
+    let bar_exp = dispatch_tool(
+        "expand_context",
+        &json!({
+            "repo_path": repo_str,
+            "target": "src/multi.rs::bar#function",
+            "direction": "outgoing",
+            "depth": 1
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        bar_exp.data["relations"][0]["stale"], false,
+        "unrelated symbol bar in same file must not be marked stale"
+    );
+}
+
+#[test]
+fn expand_context_enforces_strict_max_scan_files_budget_and_deterministic_order() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join("docs")).unwrap();
+
+    // Non-AST files must NOT consume AST budget
+    fs::write(repo.join("docs/a.md"), "# Doc A\n").unwrap();
+    fs::write(repo.join("docs/b.md"), "# Doc B\n").unwrap();
+    fs::write(repo.join("config.json"), "{}\n").unwrap();
+
+    // 4 AST files
+    fs::write(repo.join("src/a.rs"), "pub fn a() {}\n").unwrap();
+    fs::write(repo.join("src/b.rs"), "pub fn b() {}\n").unwrap();
+    fs::write(repo.join("src/c.rs"), "pub fn c() {}\n").unwrap();
+    fs::write(repo.join("src/d.rs"), "pub fn d() {}\n").unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    let run1 = dispatch_tool(
+        "expand_context",
+        &json!({
+            "repo_path": repo_str,
+            "target": "src/a.rs::a#function",
+            "max_scan_files": 2
+        }),
+    )
+    .unwrap();
+    assert_eq!(run1.data["ast_files_scanned"], 2);
+    assert_eq!(run1.data["ast_files_omitted"], 2);
+    assert_eq!(run1.data["ast_scan_truncated"], true);
+    assert!(!run1.warnings.is_empty());
+
+    let run2 = dispatch_tool(
+        "expand_context",
+        &json!({
+            "repo_path": repo_str,
+            "target": "src/a.rs::a#function",
+            "max_scan_files": 2
+        }),
+    )
+    .unwrap();
+    assert_eq!(run1.data["nodes"], run2.data["nodes"]);
+    assert_eq!(run1.data["relations"], run2.data["relations"]);
+}
+
 
 
 

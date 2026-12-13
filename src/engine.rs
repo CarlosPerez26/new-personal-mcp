@@ -874,21 +874,35 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
             })
             .unwrap_or(false)
     };
-    let mut scan_files: Vec<String> = seed_files.iter().cloned().collect();
-    scan_files.sort();
-    let mut scan_set: HashSet<String> = seed_files.clone();
+    let mut seed_vec: Vec<String> = seed_files.iter().cloned().collect();
+    seed_vec.sort();
     let mut ast_scan_truncated = false;
-    if let Ok(scan) = run_panoramic_scan(&profile, max_scan_files, true) {
+    let mut ast_files_omitted: usize = 0;
+    if seed_vec.len() > max_scan_files {
+        ast_files_omitted += seed_vec.len() - max_scan_files;
+        seed_vec.truncate(max_scan_files);
+        ast_scan_truncated = true;
+    }
+    let mut scan_files: Vec<String> = seed_vec;
+    let mut scan_set: HashSet<String> = scan_files.iter().cloned().collect();
+
+    if let Ok(scan) = run_panoramic_scan(&profile, 5000, true) {
         if scan.omitted_entries > 0 {
             ast_scan_truncated = true;
         }
-        for sf in scan.files {
+        let mut extra_ast: Vec<String> = scan
+            .files
+            .into_iter()
+            .map(|sf| sf.path)
+            .filter(|p| is_ast_ext(p) && !scan_set.contains(p))
+            .collect();
+        extra_ast.sort();
+        for p in extra_ast {
             if scan_files.len() >= max_scan_files {
                 ast_scan_truncated = true;
-                break;
-            }
-            if is_ast_ext(&sf.path) && scan_set.insert(sf.path.clone()) {
-                scan_files.push(sf.path);
+                ast_files_omitted += 1;
+            } else if scan_set.insert(p.clone()) {
+                scan_files.push(p);
             }
         }
     }
@@ -896,25 +910,95 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
 
     let mut all_symbol_pairs: Vec<(String, String)> = Vec::new();
     let mut raw_static_refs: Vec<crate::ast::StaticReference> = Vec::new();
+    let mut imports_by_file: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
     for sf in &scan_files {
         if let Ok(rep) = extract_file_blocks(repo_root, sf) {
             for b in rep.blocks {
                 all_symbol_pairs.push((b.symbol, b.symbol_identity));
             }
+            for sr in &rep.static_references {
+                if sr.semantic_type == "imports" {
+                    imports_by_file
+                        .entry(sf.clone())
+                        .or_default()
+                        .push(sr.to_ref.clone());
+                }
+            }
             raw_static_refs.extend(rep.static_references);
         }
     }
+
+    let has_cross_file_evidence = |from_file: &str, to_file: &str, callee: &str| -> bool {
+        if from_file == to_file {
+            return true;
+        }
+        // Go files in the same directory share package scope
+        if from_file.ends_with(".go")
+            && to_file.ends_with(".go")
+            && Path::new(from_file).parent() == Path::new(to_file).parent()
+        {
+            return true;
+        }
+        let simple_callee = callee.rsplit(&['.', ':'][..]).next().unwrap_or(callee);
+        let to_stem = Path::new(to_file)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let to_mod_stem = if to_stem == "mod" || to_stem == "index" {
+            Path::new(to_file)
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or(to_stem)
+        } else {
+            to_stem
+        };
+        if callee.contains("::") {
+            let prefix_hits_mod = !to_mod_stem.is_empty()
+                && callee
+                    .split("::")
+                    .any(|seg| seg == to_mod_stem);
+            if prefix_hits_mod {
+                return true;
+            }
+        }
+        if let Some(imps) = imports_by_file.get(from_file) {
+            for imp in imps {
+                let imp_clean = imp.trim_matches(&['"', '\'', '`'][..]);
+                let imp_tokens: Vec<&str> = imp_clean
+                    .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if imp_tokens.contains(&simple_callee)
+                    || (!to_mod_stem.is_empty() && imp_tokens.contains(&to_mod_stem))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+
     for sr in raw_static_refs {
         let (res_status, edge_to) = if let Some(tid) = sr.target_identity {
             (sr.resolution_status, tid)
-        } else {
+        } else if sr.semantic_type == "calls" {
             let (cross_st, cross_tid) =
                 crate::ast::resolve_target_identity_pairs(&sr.to_ref, &all_symbol_pairs);
             if let Some(tid) = cross_tid {
-                (cross_st, tid)
+                let from_file = sr.from_ref.split("::").next().unwrap_or("");
+                let to_file = tid.split("::").next().unwrap_or("");
+                if has_cross_file_evidence(from_file, to_file, &sr.to_ref) {
+                    (cross_st, tid)
+                } else {
+                    (sr.resolution_status, sr.to_ref)
+                }
             } else {
                 (sr.resolution_status, sr.to_ref)
             }
+        } else {
+            (sr.resolution_status, sr.to_ref)
         };
         all_edges.push((
             sr.from_ref,
@@ -1018,21 +1102,31 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
         }
     }
 
-    let mut stale_refs: HashSet<String> = HashSet::new();
+    let mut stale_exact: HashSet<String> = HashSet::new();
+    let mut stale_files: HashSet<String> = HashSet::new();
     for (cid, _dim, _stmt, _ekind, status, fp, sym) in &claim_rows {
         if status == "stale" {
-            stale_refs.insert(cid.clone());
+            stale_exact.insert(cid.clone());
             if let Some(f) = fp {
-                stale_refs.insert(f.clone());
                 if let Some(s) = sym {
-                    stale_refs.insert(format!("{}::{}", f, s));
+                    stale_exact.insert(format!("{}::{}", f, s));
+                } else {
+                    stale_files.insert(f.clone());
                 }
             }
         }
     }
     let ref_is_stale = |r: &str| -> bool {
         let file_part = r.split("::").next().unwrap_or(r);
-        stale_refs.contains(r) || stale_refs.contains(file_part)
+        let sym_part = r
+            .split("::")
+            .nth(1)
+            .map(|s| s.split('#').next().unwrap_or(s));
+        stale_exact.contains(r)
+            || sym_part
+                .map(|sp| stale_exact.contains(&format!("{}::{}", file_part, sp)))
+                .unwrap_or(false)
+            || stale_files.contains(file_part)
     };
 
     while let Some((curr, d)) = queue.pop_front() {
@@ -1123,8 +1217,8 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
     }
     if ast_scan_truncated {
         out_warnings.push(format!(
-            "Escaneo AST inter-archivo acotado a {} archivos (max_scan_files={}); pueden existir referencias en archivos omitidos.",
-            ast_files_scanned, max_scan_files
+            "Escaneo AST inter-archivo acotado a {} archivos (max_scan_files={}, omitidos={}); una referencia no resuelta puede deberse al truncamiento.",
+            ast_files_scanned, max_scan_files, ast_files_omitted
         ));
     }
 
@@ -1139,6 +1233,8 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
             "depth": depth_limit,
             "truncated": truncated,
             "ast_files_scanned": ast_files_scanned,
+            "ast_files_omitted": ast_files_omitted,
+            "ast_scan_truncated": ast_scan_truncated,
             "nodes": collected_nodes,
             "relations": collected_edges,
             "claims": related_claims,
