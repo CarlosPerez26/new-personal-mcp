@@ -6,82 +6,110 @@ Este documento define el contrato técnico para evolucionar `new-personal-mcp` d
 
 ## 1. Prioridad de lenguajes y principio rector
 
-La Etapa 2 prioriza los tres ecosistemas más frecuentes en repositorios modernos e infraestructura de IA:
-1. **TypeScript / TSX / JavaScript / JSX**
-2. **Rust**
-3. **Go**
+La Etapa 2 prioriza tres ecosistemas concretos con cobertura explícita de extensiones:
+1. **TypeScript / JavaScript:** `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`.
+2. **Rust:** `.rs`.
+3. **Go:** `.go`.
 
-*(Svelte y Python conservan soporte mediante `block_extractor_v1` mientras se incorporan sus adaptadores específicos).*
+*(Svelte `.svelte` y Python `.py` conservan soporte experimental mediante `block_extractor_v1` como respaldo mientras se incorporan sus adaptadores específicos).*
 
 **Regla invariante:** ningún adaptador AST decide el significado de negocio ni asigna estado `verified`. El motor extrae estructura y referencias estáticas (`evidence_collected` / `static_reference`); el agente interpreta responsabilidades, invariantes y contratos (`analyzed` / `verified`).
 
 ---
 
-## 2. Línea base obligatoria antes de implementar Tree-sitter
+## 2. Contrato funcional de `AstAdapter`
 
-Antes de sustituir `block_extractor_v1` en [src/blocks.rs](../src/blocks.rs), se ejecutará una **prueba externa de referencia** sobre tres repositorios open-source reales (uno en TypeScript, uno en Rust y uno en Go) usando el motor actual.
+`block_extractor_v1` se conserva como respaldo explícito (`fallback`). Todo adaptador `tree-sitter` implementa una interfaz común con seis responsabilidades obligatorias:
 
-Para cada repositorio se registrará como línea base:
-* Archivos candidatos inspeccionados, omitidos y paginación (`max_files` / `offset`).
-* Total de bloques extraídos por tipo (`function`, `method`, `struct`/`class`, `interface`/`trait`, `test_case`, `module_bootstrap`).
-* Casos fallidos o delimitados incorrectamente (cadenas multilínea, macros, firmas complejas, métodos anidados).
-* Elementos declarados en `unresolved`.
+| Operación | Responsabilidad |
+| :--- | :--- |
+| **`metadata()`** | Declara `analyzer_id` (ej. `treesitter_ts_v1`), lenguaje, lista completa de extensiones soportadas, versión de gramática, `supported_nodes`, `resolvable_refs` y `known_limitations`. |
+| **`supports(path)`** | Determina de forma determinista si el adaptador acepta analizar el archivo según su extensión o cabecera. |
+| **`parse(content, path)`** | Construye el árbol sintáctico Tree-sitter sobre UTF-8 validado y reporta nodos `ERROR`/`MISSING` sin abortar el análisis parcial. |
+| **`extract_units(tree, content, path, file_sha256)`** | Extrae las unidades sintácticas normalizadas conservando jerarquías y rangos exactos. |
+| **`extract_references(tree, content, units)`** | Detecta referencias estáticas candidatas (`calls`, `imports`, `implements`, `uses_type`) distinguiendo detección de resolución. |
+| **`report_coverage(tree, units, refs)`** | Emite métricas de cobertura real, limitaciones y elementos clasificados en `unresolved`. |
 
-El paso a `tree-sitter` solo se considerará exitoso cuando demuestre mejoras medibles frente a esta línea base sin degradar velocidad ni estabilidad.
+### Formato normalizado de unidades extraídas
+Cada unidad producida por `extract_units()` incluye:
+* `symbol`: nombre legible de la unidad (ej. `StudioDatabase.createTable`).
+* `symbol_identity`: identificador estructural estable (ej. `src/server/db.ts::StudioDatabase::createTable#method`), diseñado para no depender exclusivamente de un rango de líneas ni colisionar ante homónimos.
+* `kind`: categoría normalizada (`function`, `method`, `class`, `struct`, `interface`, `trait`, `impl`, `enum`, `type_alias`, `test_case`, `module_bootstrap`).
+* `node_type`: tipo exacto del nodo en la gramática Tree-sitter (ej. `function_declaration`, `function_item`, `method_declaration`).
+* `parent_symbol`: unidad contenedora inmediata cuando existe anidamiento (ej. `StudioDatabase` o `describe` suite).
+* `visibility` y `signature`: visibilidad (`pub`, `pub(crate)`, `export`, `private`, etc.) y cabecera textual.
+* `line_start`, `line_end` **y** `byte_start`, `byte_end`: delimitación tanto en líneas (legible para humanos) como en bytes exactos (inequívoca para fragmentos originales).
+* `block_sha256`, `file_sha256` y `analyzer_id`: trazabilidad completa de la extracción.
+
+### Identidad de símbolos entre versiones
+La identidad estructural (`symbol_identity`) sienta las bases para distinguir entre una unidad modificada, renombrada, trasladada de archivo o reemplazada entre distintos commits, sin depender únicamente de `nombre + L_inicio..L_fin`.
 
 ---
 
-## 3. Contrato de Adaptadores AST (`AstAdapter`)
+## 3. Niveles de resolución de referencias y taxonomía de `unresolved`
 
-`block_extractor_v1` se conserva como respaldo explícito (`fallback`). Cada adaptador `tree-sitter` por lenguaje debe implementar una interfaz común y declarar obligatoriamente su perfil de capacidades:
+### Niveles de resolución de referencias
+Toda referencia registrada separa su **origen epistemológico** (`static_reference`, `runtime_observed`, `semantic_inference`) de su **estado de resolución (`resolution_status`)**:
+1. **`detected`:** el parser observó una llamada o identificador (ej. `database.create_table()`), pero aún no vincula su destino a una declaración concreta.
+2. **`resolved_static`:** el adaptador o motor pudo vincular la referencia estáticamente a una declaración conocida (`target_identity`).
+3. **`runtime_observed`:** existe evidencia de ejecución real que confirma el enlace.
 
-```text
-AstAdapterMetadata:
-  - analyzer_id:        ej. "treesitter_ts_v1" | "treesitter_rust_v1" | "treesitter_go_v1"
-  - extensions:         ej. [".ts", ".tsx", ".mts"]
-  - grammar_version:    versión exacta del crate tree-sitter-<lang>
-  - supported_nodes:    tipos de unidades que extrae (function, method, struct, class, interface, trait, impl, enum, type_alias, test_case)
-  - resolvable_refs:    qué enlaces estáticos detecta (imports, llamadas directas, tipos en firma, implementaciones)
-  - known_limitations:  qué queda fuera de alcance (macros proc/declarativas, reflexión, despacho dinámico, código generado)
-```
-
-### Salida normalizada por archivo
-Cada ejecución del adaptador produce:
-1. **Unidades extraídas:** `symbol`, `kind`, `parent_symbol` (ej. `StudioDatabase` para `StudioDatabase.createTable`), `visibility`, `signature`, `line_start`, `line_end`, `block_sha256`.
-2. **Referencias estáticas candidatas (`static_relations`):** enlaces `from_ref` → `to_ref` con `epistemic_origin: "static_reference"` y `semantic_type` (`calls`, `imports`, `implements`, `uses_type`), nunca promovidos a `runtime_observed`.
-3. **Zonas ciegas y errores (`unresolved`):** nodos `ERROR`/`MISSING` del árbol sintáctico, macros no expandidas o invocaciones dinámicas no resueltas.
-4. **Métricas de cobertura real:** `parsed_ok` (bool), `syntax_error_nodes` (usize), `blocks_extracted` (usize), `fallback_used` (bool).
+### Taxonomía explícita de `unresolved` y limitaciones
+Para evitar que las limitaciones del extractor parezcan defectos del proyecto analizado, todo elemento no resuelto debe clasificarse en una de estas cinco categorías:
+* **`syntax_error`:** error sintáctico real presente en el código fuente (`ERROR`/`MISSING` en AST).
+* **`parser_unparsed`:** fragmento que el parser no pudo interpretar pese a la gramática.
+* **`unsupported_construct`:** construcción válida del lenguaje que el adaptador actual todavía no sabe extraer.
+* **`unresolved_reference`:** referencia detectada cuyo destino no pudo resolverse estáticamente.
+* **`external_context_required`:** construcción cuya resolución depende de información externa (expansión de macros, reflexión, despacho dinámico o código generado).
 
 ---
 
 ## 4. Navegación contextual del grafo (`expand_context`)
 
-Para que las relaciones almacenadas en SQLite (`relations`) y las detectadas por los adaptadores AST sean navegables bajo demanda sin cargar todo el repositorio en el contexto del agente, se añadirá la herramienta MCP **`expand_context`**:
+Para recorrer progresivamente el sistema sin cargar todo el repositorio en la ventana de contexto del agente, se incorporará la herramienta MCP **`expand_context`**:
 
-* **Entradas:**
-  * `repo_path` (obligatorio, sujeto a `resolve_safe_read_path`).
-  * `target` (`symbol`, `file_path` o `claim_id`).
-  * `direction`: `"outgoing"` (dependencias/callees), `"incoming"` (invocadores/callers) o `"both"` (por defecto).
-  * `depth`: entero acotado (`1` o `2`, por defecto `1`) para proteger la ventana de contexto.
-  * `epistemic_filter` (opcional): filtrar por `static_reference`, `runtime_observed` o `semantic_inference`.
-* **Salidas:**
-  * Nodo objetivo con sus afirmaciones canónicas vigentes y estado (`verified`, `stale`, etc.).
-  * Vecindad estructurada: dependencias salientes, invocadores entrantes, pruebas asociadas y configuraciones vinculadas.
-  * Lista explícita de referencias `unresolved` o ramas truncadas por límite de `depth`, más `next_steps` accionables.
+* **Entradas y límites explícitos:**
+  * `repo_path` (obligatorio, validado mediante `resolve_safe_read_path`).
+  * `target` (`claim_id`, `symbol_identity`, `file_path`, o búsqueda textual por `symbol`).
+  * `direction`: `"outgoing"` | `"incoming"` | `"both"` (por defecto `"both"`).
+  * `depth`: acotado a `1..2` (por defecto `1`).
+  * `max_nodes`: límite de nodos devueltos (por defecto `50`).
+  * `max_relations`: límite de aristas devueltas (por defecto `100`).
+  * `epistemic_filter` (opcional) y `include_stale` (bool, por defecto `true` marcando explícitamente su estado).
+* **Reglas de resolución, ciclos y orden:**
+  * **Desambiguación explícita:** si un `target` textual coincide con múltiples símbolos (`symbol_identity`), la herramienta no elige uno en silencio: devuelve la lista de candidatos para que el agente seleccione el exacto.
+  * **Puente `from_ref`/`to_ref`:** normaliza referencias textuales existentes en `relations` hacia `symbol_identity`, `evidence` y `claims` vinculados.
+  * **Control de ciclos y duplicados:** mantiene un conjunto `visited` para evitar bucles infinitos y deduplica aristas por `(from_ref, to_ref, semantic_type, epistemic_origin)`.
+  * **Orden determinista y truncamiento:** ordena por distancia (`depth`), luego por prioridad semántica/epistémica y orden léxico; si se alcanza `max_nodes` o `max_relations`, devuelve `truncated: true` y lista las ramas/referencias `unresolved`.
+  * **Tratamiento de `stale`:** las afirmaciones `stale` se muestran claramente etiquetadas y nunca se contabilizan como `verified`.
 
 ---
 
-## 5. Evolución progresiva de conocimiento avanzado (Etapa 2B)
+## 5. Línea base obligatoria y metodología de evaluación
+
+Antes de implementar `tree-sitter` en [src/blocks.rs](../src/blocks.rs), se ejecutará una **prueba externa de referencia** sobre **tres repositorios open-source reales** (TypeScript, Rust y Go) usando `block_extractor_v1`.
+
+### Metodología reproducible
+1. **Fijar versión exacta:** registrar el hash de commit (`HEAD`) de cada repositorio de referencia.
+2. **Conservar resultados originales:** guardar los reportes JSON íntegros generados por `block_extractor_v1` como línea base.
+3. **Casos de control conocidos:** seleccionar por repositorio una muestra verificada de unidades (extracción correcta, delimitación incorrecta y unidad omitida).
+4. **Métricas comparativas:** evaluar precisión de delimitación (`line_start..line_end`), cobertura de unidades por tipo, falsos positivos y tasa/categoría de `unresolved`.
+5. **Rendimiento:** registrar tiempo de ejecución y volumen procesado bajo `max_files`/`offset`.
+6. **Repetición controlada:** volver a correr exactamente los mismos commits con cada adaptador `tree-sitter` para demostrar la mejora frente a la línea base.
+
+---
+
+## 6. Evolución progresiva de conocimiento avanzado (Etapa 2B)
 
 Una vez validados los adaptadores AST y `expand_context`, se incorporarán de forma incremental:
-1. **Resolución formal de `discrepancies`:** herramienta o acción para cerrar `contradiction`, `ambiguity` y `dead_code` conservando justificación y evidencia resolutiva en `events.jsonl`.
+1. **Resolución formal de `discrepancies`:** flujo para resolver `contradiction`, `ambiguity` y `dead_code` conservando justificación y evidencia resolutiva en `events.jsonl`.
 2. **Consultas de `state_machines`, `failure_modes` y `logic_specs` (*Given / When / Then*):** almacenadas como entidades canónicas vinculadas a sus bloques y cubiertas por detección de deriva `sha256`.
 
 ---
 
-## 6. Criterios de aceptación de la Etapa 2
+## 7. Criterios de aceptación de la Etapa 2
 
-1. **Línea base documentada** sobre 3 repositorios open-source reales (TypeScript, Rust y Go).
-2. **Adaptadores `tree-sitter`** para TypeScript/TSX, Rust y Go declarando metadatos, cobertura y `unresolved`, con comparación medible frente a `block_extractor_v1`.
-3. **Herramienta `expand_context`** operativa por `stdio`, `Streamable HTTP` y `cli --json`, con pruebas de integración y confinamiento de rutas.
-4. **Cero regresiones** en los 10 tests de Etapa 1 ni en el workflow de CI en GitHub Actions.
+1. **Línea base documentada** sobre 3 repositorios open-source reales (TypeScript, Rust y Go) con commits fijados.
+2. **Adaptadores `tree-sitter`** para TypeScript/JS, Rust y Go cumpliendo el contrato `AstAdapter`, con mejora demostrada frente a la línea base de `block_extractor_v1`.
+3. **Herramienta `expand_context`** operativa en `stdio`, `Streamable HTTP` y `cli --json`, con límites explícitos, prevención de ciclos y confinamiento de rutas.
+4. **Cero regresiones** sobre la suite de pruebas de Etapa 1 congelada al iniciar la línea base (10 pruebas de integración en `tests/mvp_flow.rs` y workflow de CI en GitHub Actions).
