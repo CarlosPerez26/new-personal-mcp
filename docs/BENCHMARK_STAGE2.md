@@ -61,14 +61,15 @@ Tras aplicar la fase de consolidación (resolución estática estricta sin falso
 
 ## 5. Cierre reproducible de Etapa 2 (`scripts/benchmark_stage2.py`)
 
-Para cumplir de forma reproducible los criterios de aceptación de [docs/STAGE2_CONTRACT.md](STAGE2_CONTRACT.md), se añadió [scripts/benchmark_stage2.py](../scripts/benchmark_stage2.py) y se ejecutó sobre `af9291f` (incluyendo prueba real de `expand_context` con `max_scan_files=100`):
+Para cumplir de forma reproducible los criterios de aceptación de [docs/STAGE2_CONTRACT.md](STAGE2_CONTRACT.md), [scripts/benchmark_stage2.py](../scripts/benchmark_stage2.py) recompila el binario `--release` desde el workspace actual (`c79600f17d7ae0b171350687dd2873e2d31bbc81`), sitúa cada repositorio exactamente en su SHA de 40 caracteres (verificando `git rev-parse HEAD` tanto en clones nuevos como existentes) y exige que `expand_context` devuelva un grafo no trivial (`nodes >= 2`, `relations >= 1`, `ast_files_scanned <= 100`):
 
-| Repositorio | Bloques | Refs (`resolved_static`) | `inspect_blocks` | `ms / (bloque + ref)` | `expand_context` (`max_scan_files=100`) |
+| Repositorio (SHA completo) | Bloques | Refs (`resolved_static`) | `inspect_blocks` | `ms / (bloque + ref)` | `expand_context` (`max_scan_files=100`) |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **`OpenGeometry`** (`7beed5c`) | 7,293 | 44,418 (`5,531`) | `4,742.6 ms` | `0.092 ms` | `ok: true` (`685.1 ms`, `100` AST, `6` nodos, `6` rels) |
-| **`cadcraft`** (`8273ef2`) | 25,455 | 210,577 (`26,000`) | `18,883.0 ms` | `0.080 ms` | `ok: true` (`3,025.5 ms`, `100` AST, `1` nodo) |
-| **`gin`** (`be25bc2`) | 1,541 | 7,026 (`774`) | `635.1 ms` | `0.074 ms` | `ok: true` (`1,159.3 ms`, `99` AST, `1` nodo) |
+| **`OpenGeometry`** (`7beed5c540133a88ecd49c6229f9640a361df77a`) | 7,293 | 44,418 (`5,531`) | `4,494.6 ms` | `0.087 ms` | `ok: true` (`661.0 ms`, `100` AST, **`25` nodos, `27` rels**) |
+| **`cadcraft`** (`8273ef22d6170d81c2aeec8bcf5d53d9f8c02ff0`) | 25,455 | 210,577 (`26,000`) | `19,607.0 ms` | `0.083 ms` | `ok: true` (`3,348.1 ms`, `100` AST, **`13` nodos, `12` rels**) |
+| **`gin`** (`be25bc22a6b1ac7a4567a049627923f00004909d`) | 1,541 | 7,026 (`774`) | `639.2 ms` | `0.075 ms` | `ok: true` (`1,169.8 ms`, `99` AST, **`25` nodos, `24` rels**) |
 
-* **Reproducción:** `python3 scripts/benchmark_stage2.py` (clona automáticamente los 3 repositorios si no existen en `/tmp/bench` y ejecuta `inspect_blocks` + `expand_context` sobre el binario release).
+* **Reproducción:** `python3 scripts/benchmark_stage2.py` (verifica o hace `fetch/checkout` exacto de cada SHA, compila `--release` y falla si cualquier comprobación de SHA o grafo no trivial no se cumple).
+
 
 

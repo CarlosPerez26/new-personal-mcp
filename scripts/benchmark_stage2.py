@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproducible Stage 2 benchmark & expand_context smoke test against pinned external repos."""
+"""Reproducible Stage 2 benchmark & expand_context verification against pinned external repos."""
 import json
 import os
 import subprocess
@@ -8,9 +8,21 @@ import tempfile
 import time
 
 REPOS = [
-    ("OpenGeometry", "https://github.com/OpenGeometry-io/OpenGeometry.git", "7beed5c"),
-    ("cadcraft", "https://github.com/storytold/cadcraft.git", "8273ef2"),
-    ("gin", "https://github.com/gin-gonic/gin.git", "be25bc2"),
+    (
+        "OpenGeometry",
+        "https://github.com/OpenGeometry-io/OpenGeometry.git",
+        "7beed5c540133a88ecd49c6229f9640a361df77a",
+    ),
+    (
+        "cadcraft",
+        "https://github.com/storytold/cadcraft.git",
+        "8273ef22d6170d81c2aeec8bcf5d53d9f8c02ff0",
+    ),
+    (
+        "gin",
+        "https://github.com/gin-gonic/gin.git",
+        "be25bc22a6b1ac7a4567a049627923f00004909d",
+    ),
 ]
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -18,23 +30,71 @@ BIN_PATH = os.path.join(REPO_ROOT, "target", "release", "new-personal-mcp")
 BENCH_DIR = os.environ.get("BENCH_DIR", "/tmp/bench")
 
 
+def git_head(path: str) -> str:
+    return (
+        subprocess.check_output(["git", "-C", path, "rev-parse", "HEAD"], text=True)
+        .strip()
+    )
+
+
 def ensure_repo(name: str, url: str, commit: str) -> str:
     os.makedirs(BENCH_DIR, exist_ok=True)
     target = os.path.join(BENCH_DIR, name)
     if not os.path.isdir(os.path.join(target, ".git")):
+        os.makedirs(target, exist_ok=True)
+        subprocess.run(["git", "-C", target, "init"], check=True, stdout=subprocess.DEVNULL)
         subprocess.run(
-            ["git", "clone", "--depth", "1", url, target],
+            ["git", "-C", target, "remote", "add", "origin", url],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+        subprocess.run(
+            ["git", "-C", target, "fetch", "--depth", "1", "origin", commit],
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+        )
+        subprocess.run(
+            ["git", "-C", target, "checkout", "--detach", "FETCH_HEAD"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    else:
+        current = git_head(target)
+        if current != commit:
+            subprocess.run(
+                ["git", "-C", target, "fetch", "--depth", "1", "origin", commit],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            subprocess.run(
+                ["git", "-C", target, "checkout", "--detach", "FETCH_HEAD"],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+    actual = git_head(target)
+    if actual != commit:
+        raise RuntimeError(
+            f"{name}: HEAD mismatch! expected {commit}, got {actual}"
         )
     return target
 
 
 def run_benchmark():
+    # Always build release binary from current workspace so it matches REPO_ROOT HEAD
+    subprocess.run(
+        ["cargo", "build", "--release"],
+        cwd=REPO_ROOT,
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
     if not os.path.isfile(BIN_PATH):
-        print(f"Release binary not found at {BIN_PATH}; building...", file=sys.stderr)
-        subprocess.run(["cargo", "build", "--release"], cwd=REPO_ROOT, check=True)
+        raise RuntimeError(f"Release binary missing at {BIN_PATH}")
+    mcp_commit = git_head(REPO_ROOT)
 
     results = []
     for name, url, commit in REPOS:
@@ -81,12 +141,12 @@ def run_benchmark():
             for f in files:
                 blocks = f.get("blocks", [])
                 total_blocks += len(blocks)
-                if sample_target is None and blocks and f.get("static_references"):
-                    sample_target = blocks[0]["symbol_identity"]
                 for sr in f.get("static_references", []):
                     total_refs += 1
                     if sr.get("resolution_status") == "resolved_static":
                         resolved_refs += 1
+                        if sample_target is None and "::" in sr.get("from_ref", ""):
+                            sample_target = sr["from_ref"]
             if not data.get("has_more"):
                 break
             offset = data["next_offset"]
@@ -94,7 +154,9 @@ def run_benchmark():
         dt_ms = (time.perf_counter() - t0) * 1000.0
         total_items = total_blocks + total_refs
 
-        # Smoke test expand_context on the real repo with max_scan_files=100
+        if not sample_target:
+            raise RuntimeError(f"{name}: no resolved_static target found for expand_context")
+
         exp_t0 = time.perf_counter()
         exp_out = subprocess.check_output(
             [
@@ -104,7 +166,7 @@ def run_benchmark():
                 json.dumps(
                     {
                         "repo_path": rpath,
-                        "target": sample_target or "",
+                        "target": sample_target,
                         "direction": "both",
                         "depth": 2,
                         "max_scan_files": 100,
@@ -115,9 +177,24 @@ def run_benchmark():
         exp_dt_ms = (time.perf_counter() - exp_t0) * 1000.0
         exp_json = json.loads(exp_out)
         exp_data = exp_json["data"]
+        nodes_count = len(exp_data.get("nodes", []))
+        rels_count = len(exp_data.get("relations", []))
+        scanned_count = exp_data.get("ast_files_scanned", 0)
+
+        if not exp_json.get("ok"):
+            raise RuntimeError(f"{name}: expand_context returned ok=false")
+        if nodes_count < 2 or rels_count < 1:
+            raise RuntimeError(
+                f"{name}: expand_context returned trivial graph (nodes={nodes_count}, relations={rels_count}) for {sample_target}"
+            )
+        if scanned_count > 100:
+            raise RuntimeError(
+                f"{name}: expand_context exceeded max_scan_files=100 (scanned={scanned_count})"
+            )
 
         results.append(
             {
+                "mcp_commit": mcp_commit,
                 "repo": name,
                 "commit": commit,
                 "files": total_files,
@@ -128,11 +205,11 @@ def run_benchmark():
                 "ms_per_block": round(dt_ms / total_blocks, 3) if total_blocks else 0.0,
                 "ms_per_unit_or_ref": round(dt_ms / total_items, 3) if total_items else 0.0,
                 "expand_target": sample_target,
-                "expand_ok": exp_json.get("ok", False),
+                "expand_ok": True,
                 "expand_ms": round(exp_dt_ms, 1),
-                "expand_ast_scanned": exp_data.get("ast_files_scanned", 0),
-                "expand_nodes": len(exp_data.get("nodes", [])),
-                "expand_relations": len(exp_data.get("relations", [])),
+                "expand_ast_scanned": scanned_count,
+                "expand_nodes": nodes_count,
+                "expand_relations": rels_count,
             }
         )
 
