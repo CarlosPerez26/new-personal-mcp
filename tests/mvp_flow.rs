@@ -1117,7 +1117,7 @@ fn expand_context_rejects_unimported_nominal_match_and_preserves_symbol_stale_gr
     .unwrap();
     fs::write(
         repo.join("src/multi.rs"),
-        "pub fn foo() { helper_a(); }\npub fn bar() { helper_b(); }\nfn helper_a() {}\nfn helper_b() {}\n// edit\n",
+        "pub fn foo() { helper_a(); let _edited = 1; }\npub fn bar() { helper_b(); }\nfn helper_a() {}\nfn helper_b() {}\n",
     )
     .unwrap();
     dispatch_tool("context_resume", &json!({ "repo_path": repo_str })).unwrap();
@@ -1197,6 +1197,208 @@ fn expand_context_enforces_strict_max_scan_files_budget_and_deterministic_order(
     assert_eq!(run1.data["nodes"], run2.data["nodes"]);
     assert_eq!(run1.data["relations"], run2.data["relations"]);
 }
+
+#[test]
+fn block_level_staleness_preserves_freshness_on_external_comment_edit() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("src/blocks.rs"),
+        "pub fn foo() { let x = 1; }\npub fn bar() { let y = 2; }\n",
+    )
+    .unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let c_foo = dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "dimension": "capabilities",
+            "statement": "foo sets x = 1",
+            "epistemic_kind": "direct_evidence",
+            "status": "analyzed",
+            "evidence": [{ "file_path": "src/blocks.rs", "line_start": 1, "line_end": 1, "symbol": "foo", "summary": "foo" }]
+        }),
+    )
+    .unwrap();
+    let c_bar = dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "dimension": "capabilities",
+            "statement": "bar sets y = 2",
+            "epistemic_kind": "direct_evidence",
+            "status": "analyzed",
+            "evidence": [{ "file_path": "src/blocks.rs", "line_start": 2, "line_end": 2, "symbol": "bar", "summary": "bar" }]
+        }),
+    )
+    .unwrap();
+    let foo_id = c_foo.data["claim_id"].as_str().unwrap().to_string();
+    let bar_id = c_bar.data["claim_id"].as_str().unwrap().to_string();
+
+    // 1. Add a comment ABOVE both functions (file hash changes & line numbers shift, blocks do NOT)
+    fs::write(
+        repo.join("src/blocks.rs"),
+        "// external header comment\npub fn foo() { let x = 1; }\npub fn bar() { let y = 2; }\n",
+    )
+    .unwrap();
+    let res1 = dispatch_tool("context_resume", &json!({ "repo_path": repo_str })).unwrap();
+    assert_eq!(res1.data["newly_marked_stale"].as_array().unwrap().len(), 0);
+    let claims1 = res1.data["summary"]["recent_claims"].as_array().unwrap();
+    assert_eq!(
+        claims1.iter().find(|c| c["id"] == foo_id).unwrap()["status"],
+        "analyzed"
+    );
+    assert_eq!(
+        claims1.iter().find(|c| c["id"] == bar_id).unwrap()["status"],
+        "analyzed"
+    );
+
+    // 2. Edit INSIDE foo() while leaving bar() untouched -> only foo becomes stale
+    fs::write(
+        repo.join("src/blocks.rs"),
+        "// external header comment\npub fn foo() { let x = 99; }\npub fn bar() { let y = 2; }\n",
+    )
+    .unwrap();
+    let res2 = dispatch_tool("context_resume", &json!({ "repo_path": repo_str })).unwrap();
+    assert_eq!(res2.data["newly_marked_stale"].as_array().unwrap().len(), 1);
+    let claims2 = res2.data["summary"]["recent_claims"].as_array().unwrap();
+    assert_eq!(
+        claims2.iter().find(|c| c["id"] == foo_id).unwrap()["status"],
+        "stale"
+    );
+    assert_eq!(
+        claims2.iter().find(|c| c["id"] == bar_id).unwrap()["status"],
+        "analyzed"
+    );
+}
+
+#[test]
+fn typescript_import_bindings_alias_namespace_index_and_negative_unimported() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src/utils")).unwrap();
+
+    fs::write(
+        repo.join("src/database.ts"),
+        "export function foo() {}\nexport function bar() {}\nexport function initialize() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/utils/index.ts"),
+        "export function formatId() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/app.ts"),
+        r#"import { foo, bar as myBar } from "./database";
+import * as utils from "./utils";
+export function main() {
+  foo();
+  myBar();
+  utils.formatId();
+  initialize();
+}
+"#,
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    let exp = dispatch_tool(
+        "expand_context",
+        &json!({
+            "repo_path": repo_str,
+            "target": "src/app.ts::main#function",
+            "direction": "outgoing",
+            "depth": 1
+        }),
+    )
+    .unwrap();
+    let nodes = exp.data["nodes"].as_array().unwrap();
+    assert!(nodes.iter().any(|n| n["ref"] == "src/database.ts::foo#function"));
+    assert!(nodes.iter().any(|n| n["ref"] == "src/database.ts::bar#function"));
+    assert!(nodes.iter().any(|n| n["ref"] == "src/utils/index.ts::formatId#function"));
+
+    // initialize() was NOT imported from ./database, so it must remain 'detected' in unresolved_refs
+    let unresolved = exp.data["unresolved_refs"].as_array().unwrap();
+    assert!(unresolved.iter().any(|u| u.as_str() == Some("initialize")));
+    assert!(!nodes.iter().any(|n| n["ref"] == "src/database.ts::initialize#function"));
+}
+
+#[test]
+fn go_package_verification_and_cross_package_negative() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src/pkg")).unwrap();
+
+    fs::write(
+        repo.join("src/pkg/a.go"),
+        "package alpha\nfunc Run() { Helper() }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/pkg/b.go"),
+        "package alpha\nfunc Helper() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/pkg/other.go"),
+        "package beta\nfunc BetaOnly() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/pkg/c.go"),
+        "package alpha\nfunc CallBeta() { BetaOnly() }\n",
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    // Same directory + same package 'alpha' -> resolves
+    let ok_exp = dispatch_tool(
+        "expand_context",
+        &json!({
+            "repo_path": repo_str,
+            "target": "src/pkg/a.go::Run#function",
+            "direction": "outgoing",
+            "depth": 1
+        }),
+    )
+    .unwrap();
+    assert!(ok_exp.data["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|n| n["ref"] == "src/pkg/b.go::Helper#function"));
+
+    // Same directory + DIFFERENT package ('alpha' vs 'beta') -> must stay 'detected'
+    let diff_pkg = dispatch_tool(
+        "expand_context",
+        &json!({
+            "repo_path": repo_str,
+            "target": "src/pkg/c.go::CallBeta#function",
+            "direction": "outgoing",
+            "depth": 1
+        }),
+    )
+    .unwrap();
+    assert!(diff_pkg.data["unresolved_refs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|u| u.as_str() == Some("BetaOnly")));
+    assert!(!diff_pkg.data["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|n| n["ref"] == "src/pkg/other.go::BetaOnly#function"));
+}
+
 
 
 

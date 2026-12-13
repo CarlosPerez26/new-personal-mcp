@@ -1,4 +1,5 @@
-use crate::git_util::{resolve_safe_read_path, sha256_file};
+use crate::blocks::extract_file_blocks;
+use crate::git_util::{resolve_safe_read_path, sha256_file, sha256_line_range};
 use crate::models::{HistoryEvent, ProjectProfile};
 use chrono::Utc;
 use rusqlite::{params, Connection};
@@ -481,11 +482,12 @@ impl KnowledgeStore {
         let repo_root = Path::new(&profile.repo_path);
         let mut newly_stale = Vec::new();
 
-        // 1. Check claims backed by evidence files
+        // 1. Check claims backed by evidence files/blocks
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT DISTINCT c.id, c.dimension, c.statement, c.epistemic_kind, c.status, c.confidence, e.file_path, e.file_sha256
+                "SELECT DISTINCT c.id, c.dimension, c.statement, c.epistemic_kind, c.status, c.confidence,
+                                 e.file_path, e.file_sha256, e.block_sha256, e.symbol, e.line_start, e.line_end
                  FROM claims c
                  JOIN claim_evidence ce ON ce.claim_id = c.id
                  JOIN evidence e ON e.id = ce.evidence_id
@@ -493,7 +495,20 @@ impl KnowledgeStore {
             )
             .map_err(|e| format!("Query error: {}", e))?;
 
-        let rows: Vec<(String, String, String, String, String, f64, String, String)> = stmt
+        let rows: Vec<(
+            String,
+            String,
+            String,
+            String,
+            String,
+            f64,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            Option<i64>,
+        )> = stmt
             .query_map([], |r| {
                 Ok((
                     r.get(0)?,
@@ -504,6 +519,10 @@ impl KnowledgeStore {
                     r.get(5)?,
                     r.get(6)?,
                     r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                    r.get(11)?,
                 ))
             })
             .map_err(|e| format!("Query map error: {}", e))?
@@ -512,15 +531,72 @@ impl KnowledgeStore {
         drop(stmt);
 
         let mut marked_claims = HashMap::new();
-        for (claim_id, dim, statement, ekind, _status, conf, file_path, recorded_sha) in rows {
+        for (
+            claim_id,
+            dim,
+            statement,
+            ekind,
+            _status,
+            conf,
+            file_path,
+            recorded_file_sha,
+            recorded_block_sha,
+            symbol,
+            line_start,
+            line_end,
+        ) in rows
+        {
             if marked_claims.contains_key(&claim_id) {
                 continue;
             }
-            let current_sha = match resolve_safe_read_path(repo_root, &file_path) {
-                Ok(safe_path) => sha256_file(&safe_path).unwrap_or_else(|_| "MISSING".to_string()),
-                Err(_) => "UNSAFE_OR_MISSING".to_string(),
+            let safe_opt = resolve_safe_read_path(repo_root, &file_path).ok();
+            let current_file_sha = match &safe_opt {
+                Some(safe_path) => sha256_file(safe_path).unwrap_or_else(|_| "MISSING".to_string()),
+                None => "UNSAFE_OR_MISSING".to_string(),
             };
-            if current_sha != recorded_sha {
+            if current_file_sha == recorded_file_sha {
+                continue;
+            }
+
+            // File hash changed; if evidence has a block_sha256, check whether the specific block/symbol actually changed
+            let mut block_unchanged = false;
+            if let (Some(safe_path), Some(bsha)) = (&safe_opt, &recorded_block_sha) {
+                if let (Some(ls), Some(le)) = (line_start, line_end) {
+                    if ls > 0 && le >= ls {
+                        if let Ok(cur_range_sha) =
+                            sha256_line_range(safe_path, ls as u64, le as u64)
+                        {
+                            if &cur_range_sha == bsha {
+                                block_unchanged = true;
+                            }
+                        }
+                    }
+                }
+                if !block_unchanged {
+                    if let Some(sym) = &symbol {
+                        if let Ok(rep) = extract_file_blocks(repo_root, &file_path) {
+                            for b in rep.blocks {
+                                if b.symbol == *sym || b.symbol.ends_with(&format!(".{}", sym)) {
+                                    if &b.block_sha256 == bsha {
+                                        block_unchanged = true;
+                                        break;
+                                    }
+                                    if let Ok(cur_b_range) =
+                                        sha256_line_range(safe_path, b.line_start as u64, b.line_end as u64)
+                                    {
+                                        if &cur_b_range == bsha {
+                                            block_unchanged = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !block_unchanged {
                 marked_claims.insert(claim_id.clone(), true);
                 newly_stale.push(format!("claim:{} (file {} changed)", claim_id, file_path));
                 self.record_event(
@@ -534,7 +610,7 @@ impl KnowledgeStore {
                         "epistemic_kind": ekind,
                         "status": "stale",
                         "confidence": conf,
-                        "reason": format!("Source file {} hash changed", file_path)
+                        "reason": format!("Source block/file {} hash changed", file_path)
                     }),
                     git_ref,
                 )?;

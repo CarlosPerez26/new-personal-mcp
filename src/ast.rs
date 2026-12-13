@@ -24,6 +24,13 @@ pub struct UnresolvedItem {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ImportBinding {
+    pub imported_name: String,
+    pub local_alias: String,
+    pub is_namespace: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct StaticReference {
     pub from_ref: String,
     pub to_ref: String,
@@ -32,6 +39,8 @@ pub struct StaticReference {
     pub resolution_status: String,
     pub target_identity: Option<String>,
     pub line: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub import_bindings: Vec<ImportBinding>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -479,6 +488,7 @@ fn walk_rust_refs(
                         resolution_status: "detected".into(),
                         target_identity: None,
                         line: node.start_position().row + 1,
+                        import_bindings: Vec::new(),
                     });
                 }
             }
@@ -497,6 +507,7 @@ fn walk_rust_refs(
                         resolution_status: res_status,
                         target_identity: tid,
                         line: node.start_position().row + 1,
+                        import_bindings: Vec::new(),
                     });
                 }
             }
@@ -813,6 +824,57 @@ fn walk_ts_refs(
                     .trim_matches(&['\'', '"'][..])
                     .to_string();
                 let from = enclosing_identity(node, units, rel_path);
+                let mut bindings = Vec::new();
+                let mut ic = node.walk();
+                for ch in node.children(&mut ic) {
+                    if ch.kind() == "import_clause" {
+                        let mut cc = ch.walk();
+                        for part in ch.children(&mut cc) {
+                            match part.kind() {
+                                "identifier" => {
+                                    let local = node_text(part, source).trim().to_string();
+                                    bindings.push(ImportBinding {
+                                        imported_name: "default".into(),
+                                        local_alias: local,
+                                        is_namespace: false,
+                                    });
+                                }
+                                "namespace_import" => {
+                                    let mut nc = part.walk();
+                                    for np in part.children(&mut nc) {
+                                        if np.kind() == "identifier" {
+                                            bindings.push(ImportBinding {
+                                                imported_name: "*".into(),
+                                                local_alias: node_text(np, source).trim().to_string(),
+                                                is_namespace: true,
+                                            });
+                                        }
+                                    }
+                                }
+                                "named_imports" => {
+                                    let mut nic = part.walk();
+                                    for spec in part.children(&mut nic) {
+                                        if spec.kind() == "import_specifier" {
+                                            if let Some(name_n) = spec.child_by_field_name("name") {
+                                                let orig = node_text(name_n, source).trim().to_string();
+                                                let alias = spec
+                                                    .child_by_field_name("alias")
+                                                    .map(|a| node_text(a, source).trim().to_string())
+                                                    .unwrap_or_else(|| orig.clone());
+                                                bindings.push(ImportBinding {
+                                                    imported_name: orig,
+                                                    local_alias: alias,
+                                                    is_namespace: false,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
                 if dedup.insert((from.clone(), target.clone(), "imports".into())) {
                     refs.push(StaticReference {
                         from_ref: from,
@@ -822,6 +884,7 @@ fn walk_ts_refs(
                         resolution_status: "detected".into(),
                         target_identity: None,
                         line: node.start_position().row + 1,
+                        import_bindings: bindings,
                     });
                 }
             }
@@ -840,6 +903,7 @@ fn walk_ts_refs(
                         resolution_status: res_status,
                         target_identity: tid,
                         line: node.start_position().row + 1,
+                        import_bindings: Vec::new(),
                     });
                 }
             }
@@ -1039,6 +1103,26 @@ fn walk_go_refs(
     dedup: &mut HashSet<(String, String, String)>,
 ) {
     match node.kind() {
+        "package_clause" => {
+            let mut pc = node.walk();
+            for ch in node.children(&mut pc) {
+                if ch.kind() == "package_identifier" {
+                    let pkg = node_text(ch, source).trim().to_string();
+                    if dedup.insert((rel_path.to_string(), pkg.clone(), "package_decl".into())) {
+                        refs.push(StaticReference {
+                            from_ref: rel_path.to_string(),
+                            to_ref: pkg,
+                            epistemic_origin: "static_reference".into(),
+                            semantic_type: "package_decl".into(),
+                            resolution_status: "detected".into(),
+                            target_identity: None,
+                            line: node.start_position().row + 1,
+                            import_bindings: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
         "import_spec" => {
             if let Some(path_node) = node.child_by_field_name("path") {
                 let target = node_text(path_node, source)
@@ -1054,6 +1138,7 @@ fn walk_go_refs(
                         resolution_status: "detected".into(),
                         target_identity: None,
                         line: node.start_position().row + 1,
+                        import_bindings: Vec::new(),
                     });
                 }
             }
@@ -1072,6 +1157,7 @@ fn walk_go_refs(
                         resolution_status: res_status,
                         target_identity: tid,
                         line: node.start_position().row + 1,
+                        import_bindings: Vec::new(),
                     });
                 }
             }

@@ -886,24 +886,27 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
     let mut scan_files: Vec<String> = seed_vec;
     let mut scan_set: HashSet<String> = scan_files.iter().cloned().collect();
 
-    if let Ok(scan) = run_panoramic_scan(&profile, 5000, true) {
-        if scan.omitted_entries > 0 {
-            ast_scan_truncated = true;
-        }
-        let mut extra_ast: Vec<String> = scan
-            .files
-            .into_iter()
-            .map(|sf| sf.path)
-            .filter(|p| is_ast_ext(p) && !scan_set.contains(p))
-            .collect();
-        extra_ast.sort();
-        for p in extra_ast {
-            if scan_files.len() >= max_scan_files {
-                ast_scan_truncated = true;
-                ast_files_omitted += 1;
-            } else if scan_set.insert(p.clone()) {
-                scan_files.push(p);
+    let mut scan_warnings: Vec<String> = Vec::new();
+    match run_panoramic_scan(&profile, usize::MAX, true) {
+        Ok(scan) => {
+            let mut extra_ast: Vec<String> = scan
+                .files
+                .into_iter()
+                .map(|sf| sf.path)
+                .filter(|p| is_ast_ext(p) && !scan_set.contains(p))
+                .collect();
+            extra_ast.sort();
+            for p in extra_ast {
+                if scan_files.len() >= max_scan_files {
+                    ast_scan_truncated = true;
+                    ast_files_omitted += 1;
+                } else if scan_set.insert(p.clone()) {
+                    scan_files.push(p);
+                }
             }
+        }
+        Err(e) => {
+            scan_warnings.push(format!("Error al escanear archivos AST del repositorio: {}", e));
         }
     }
     let ast_files_scanned = scan_files.len();
@@ -912,6 +915,13 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
     let mut raw_static_refs: Vec<crate::ast::StaticReference> = Vec::new();
     let mut imports_by_file: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
+    let mut ts_bindings_by_file: std::collections::HashMap<
+        String,
+        Vec<(String, Vec<crate::ast::ImportBinding>)>,
+    > = std::collections::HashMap::new();
+    let mut go_package_by_file: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+
     for sf in &scan_files {
         if let Ok(rep) = extract_file_blocks(repo_root, sf) {
             for b in rep.blocks {
@@ -923,29 +933,76 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
                         .entry(sf.clone())
                         .or_default()
                         .push(sr.to_ref.clone());
+                    if !sr.import_bindings.is_empty() {
+                        ts_bindings_by_file
+                            .entry(sf.clone())
+                            .or_default()
+                            .push((sr.to_ref.clone(), sr.import_bindings.clone()));
+                    }
+                } else if sr.semantic_type == "package_decl" {
+                    go_package_by_file.insert(sf.clone(), sr.to_ref.clone());
                 }
             }
             raw_static_refs.extend(rep.static_references);
         }
     }
 
-    let has_cross_file_evidence = |from_file: &str, to_file: &str, callee: &str| -> bool {
-        if from_file == to_file {
+    let is_ts_js_file = |p: &str| -> bool {
+        Path::new(p)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| {
+                matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs"
+                )
+            })
+            .unwrap_or(false)
+    };
+
+    let ts_module_matches_file = |from_file: &str, module_spec: &str, to_file: &str| -> bool {
+        if !module_spec.starts_with('.') {
+            return false;
+        }
+        let from_dir = Path::new(from_file).parent().unwrap_or_else(|| Path::new(""));
+        let mut norm_parts: Vec<String> = from_dir
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => Some(s.to_string_lossy().to_string()),
+                _ => None,
+            })
+            .collect();
+        for seg in module_spec.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    norm_parts.pop();
+                }
+                other => norm_parts.push(other.to_string()),
+            }
+        }
+        let base = norm_parts.join("/");
+        let exts = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
+        if to_file == base {
             return true;
         }
-        // Go files in the same directory share package scope
-        if from_file.ends_with(".go")
-            && to_file.ends_with(".go")
-            && Path::new(from_file).parent() == Path::new(to_file).parent()
-        {
-            return true;
+        for ext in exts {
+            if to_file == format!("{}.{}", base, ext)
+                || to_file == format!("{}/index.{}", base, ext)
+            {
+                return true;
+            }
         }
+        false
+    };
+
+    let has_rust_cross_file_evidence = |from_file: &str, to_file: &str, callee: &str| -> bool {
         let simple_callee = callee.rsplit(&['.', ':'][..]).next().unwrap_or(callee);
         let to_stem = Path::new(to_file)
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("");
-        let to_mod_stem = if to_stem == "mod" || to_stem == "index" {
+        let to_mod_stem = if to_stem == "mod" {
             Path::new(to_file)
                 .parent()
                 .and_then(|p| p.file_name())
@@ -956,17 +1013,14 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
         };
         if callee.contains("::") {
             let prefix_hits_mod = !to_mod_stem.is_empty()
-                && callee
-                    .split("::")
-                    .any(|seg| seg == to_mod_stem);
+                && callee.split("::").any(|seg| seg == to_mod_stem);
             if prefix_hits_mod {
                 return true;
             }
         }
         if let Some(imps) = imports_by_file.get(from_file) {
             for imp in imps {
-                let imp_clean = imp.trim_matches(&['"', '\'', '`'][..]);
-                let imp_tokens: Vec<&str> = imp_clean
+                let imp_tokens: Vec<&str> = imp
                     .split(|c: char| !c.is_alphanumeric() && c != '_')
                     .filter(|s| !s.is_empty())
                     .collect();
@@ -981,21 +1035,85 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
     };
 
     for sr in raw_static_refs {
+        if sr.semantic_type == "package_decl" {
+            continue;
+        }
         let (res_status, edge_to) = if let Some(tid) = sr.target_identity {
             (sr.resolution_status, tid)
         } else if sr.semantic_type == "calls" {
-            let (cross_st, cross_tid) =
-                crate::ast::resolve_target_identity_pairs(&sr.to_ref, &all_symbol_pairs);
-            if let Some(tid) = cross_tid {
-                let from_file = sr.from_ref.split("::").next().unwrap_or("");
-                let to_file = tid.split("::").next().unwrap_or("");
-                if has_cross_file_evidence(from_file, to_file, &sr.to_ref) {
-                    (cross_st, tid)
+            let from_file = sr.from_ref.split("::").next().unwrap_or("");
+            if is_ts_js_file(from_file) {
+                // Precise TS/JS binding-backed resolution
+                let mut resolved_ts: Option<String> = None;
+                if let Some(mod_entries) = ts_bindings_by_file.get(from_file) {
+                    if let Some((ns, member)) = sr.to_ref.split_once('.') {
+                        let candidates: Vec<String> = mod_entries
+                            .iter()
+                            .filter(|(_, bs)| {
+                                bs.iter().any(|b| b.is_namespace && b.local_alias == ns)
+                            })
+                            .flat_map(|(spec, _)| {
+                                all_symbol_pairs.iter().filter_map(move |(sym, id)| {
+                                    let tf = id.split("::").next().unwrap_or("");
+                                    if sym == member && ts_module_matches_file(from_file, spec, tf) {
+                                        Some(id.clone())
+                                    } else {
+                                        None
+                                    }
+                                })
+                            })
+                            .collect();
+                        if candidates.len() == 1 {
+                            resolved_ts = Some(candidates[0].clone());
+                        }
+                    } else {
+                        let mut candidates: Vec<String> = Vec::new();
+                        for (spec, bs) in mod_entries {
+                            for b in bs {
+                                if !b.is_namespace && b.local_alias == sr.to_ref {
+                                    for (sym, id) in &all_symbol_pairs {
+                                        let tf = id.split("::").next().unwrap_or("");
+                                        if sym == &b.imported_name
+                                            && ts_module_matches_file(from_file, spec, tf)
+                                        {
+                                            candidates.push(id.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if candidates.len() == 1 {
+                            resolved_ts = Some(candidates[0].clone());
+                        }
+                    }
+                }
+                if let Some(tid) = resolved_ts {
+                    ("resolved_static".to_string(), tid)
                 } else {
                     (sr.resolution_status, sr.to_ref)
                 }
             } else {
-                (sr.resolution_status, sr.to_ref)
+                let (cross_st, cross_tid) =
+                    crate::ast::resolve_target_identity_pairs(&sr.to_ref, &all_symbol_pairs);
+                if let Some(tid) = cross_tid {
+                    let to_file = tid.split("::").next().unwrap_or("");
+                    let ok_evidence = if from_file == to_file {
+                        true
+                    } else if from_file.ends_with(".go") && to_file.ends_with(".go") {
+                        Path::new(from_file).parent() == Path::new(to_file).parent()
+                            && go_package_by_file.get(from_file).is_some()
+                            && go_package_by_file.get(from_file) == go_package_by_file.get(to_file)
+                    } else {
+                        has_rust_cross_file_evidence(from_file, to_file, &sr.to_ref)
+                    };
+                    if ok_evidence {
+                        (cross_st, tid)
+                    } else {
+                        (sr.resolution_status, sr.to_ref)
+                    }
+                } else {
+                    (sr.resolution_status, sr.to_ref)
+                }
             }
         } else {
             (sr.resolution_status, sr.to_ref)
@@ -1208,7 +1326,7 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
         }
     }
 
-    let mut out_warnings = Vec::new();
+    let mut out_warnings = scan_warnings;
     if truncated {
         out_warnings.push(format!(
             "Expansión truncada por límite (max_nodes={}, max_relations={}).",
