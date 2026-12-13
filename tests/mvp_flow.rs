@@ -906,6 +906,159 @@ fn expand_context_e2e_across_stdio_http_and_cli() {
         .any(|n| n["ref"] == "src/main.rs::greet#function"));
 }
 
+#[test]
+fn expand_context_cross_file_three_hop_outgoing_incoming_homonyms_cycles_and_stale() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+
+    // 3 connected files + cross-file cycle (query_db -> load_helper) + cross-file homonyms (common_init)
+    fs::write(
+        repo.join("src/main.rs"),
+        "pub fn main() {\n    load_helper();\n    common_init();\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/helper.rs"),
+        "pub fn load_helper() {\n    query_db();\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/database.rs"),
+        "pub fn query_db() {\n    load_helper();\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/mod_a.rs"),
+        "pub fn common_init() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/mod_b.rs"),
+        "pub fn common_init() {}\n",
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    // 1. Outgoing depth=2 from main.rs::main#function traverses main.rs -> helper.rs -> database.rs
+    let out = dispatch_tool(
+        "expand_context",
+        &json!({
+            "repo_path": repo_str,
+            "target": "src/main.rs::main#function",
+            "direction": "outgoing",
+            "depth": 2
+        }),
+    )
+    .unwrap();
+    let out_nodes = out.data["nodes"].as_array().unwrap();
+    assert!(
+        out_nodes
+            .iter()
+            .any(|n| n["ref"] == "src/helper.rs::load_helper#function" && n["depth"] == 1),
+        "outgoing must reach helper.rs at depth 1"
+    );
+    assert!(
+        out_nodes
+            .iter()
+            .any(|n| n["ref"] == "src/database.rs::query_db#function" && n["depth"] == 2),
+        "outgoing must reach database.rs at depth 2"
+    );
+    // Cross-file homonym common_init must remain unresolved ('detected')
+    let unresolved = out.data["unresolved_refs"].as_array().unwrap();
+    assert!(
+        unresolved.iter().any(|u| u.as_str() == Some("common_init")),
+        "cross-file homonym common_init must stay detected/unresolved"
+    );
+    assert!(
+        !out_nodes.iter().any(|n| {
+            let r = n["ref"].as_str().unwrap_or("");
+            r.contains("mod_a.rs") || r.contains("mod_b.rs")
+        }),
+        "must not arbitrarily resolve homonym to mod_a or mod_b"
+    );
+
+    // 2. Incoming depth=2 from database.rs::query_db#function discovers helper.rs (depth 1) and main.rs (depth 2)
+    let inc = dispatch_tool(
+        "expand_context",
+        &json!({
+            "repo_path": repo_str,
+            "target": "src/database.rs::query_db#function",
+            "direction": "incoming",
+            "depth": 2
+        }),
+    )
+    .unwrap();
+    let inc_nodes = inc.data["nodes"].as_array().unwrap();
+    assert!(
+        inc_nodes
+            .iter()
+            .any(|n| n["ref"] == "src/helper.rs::load_helper#function" && n["depth"] == 1),
+        "incoming must discover caller in helper.rs at depth 1"
+    );
+    assert!(
+        inc_nodes
+            .iter()
+            .any(|n| n["ref"] == "src/main.rs::main#function" && n["depth"] == 2),
+        "incoming must discover transitive caller in main.rs at depth 2"
+    );
+
+    // 3. Explicit limit truncation across files
+    let limited = dispatch_tool(
+        "expand_context",
+        &json!({
+            "repo_path": repo_str,
+            "target": "src/main.rs::main#function",
+            "direction": "outgoing",
+            "depth": 2,
+            "max_relations": 1
+        }),
+    )
+    .unwrap();
+    assert_eq!(limited.data["truncated"], true);
+    assert_eq!(limited.data["relations"].as_array().unwrap().len(), 1);
+
+    // 4. Cross-file staleness propagation when database.rs changes
+    dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "dimension": "capabilities",
+            "statement": "query_db executes persistence",
+            "epistemic_kind": "direct_evidence",
+            "status": "analyzed",
+            "evidence": [{ "file_path": "src/database.rs", "line_start": 1, "line_end": 3, "symbol": "query_db", "summary": "query_db" }]
+        }),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/database.rs"),
+        "pub fn query_db() {\n    load_helper();\n}\n// modified\n",
+    )
+    .unwrap();
+    dispatch_tool("context_resume", &json!({ "repo_path": repo_str })).unwrap();
+
+    let stale_checked = dispatch_tool(
+        "expand_context",
+        &json!({
+            "repo_path": repo_str,
+            "target": "src/helper.rs::load_helper#function",
+            "direction": "outgoing",
+            "depth": 1,
+            "include_stale": false
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        stale_checked.data["relations"].as_array().unwrap().len(),
+        0,
+        "relation pointing to stale database.rs must be excluded when include_stale=false"
+    );
+}
+
+
 
 
 

@@ -196,6 +196,33 @@ fn build_unit(
     }
 }
 
+pub fn resolve_target_identity_pairs(
+    callee: &str,
+    pairs: &[(String, String)],
+) -> (String, Option<String>) {
+    let simple = callee.rsplit(&['.', ':'][..]).next().unwrap_or(callee);
+    let exact_matches: Vec<&str> = pairs
+        .iter()
+        .filter(|(sym, _)| sym == callee)
+        .map(|(_, id)| id.as_str())
+        .collect();
+    if exact_matches.len() == 1 {
+        return ("resolved_static".to_string(), Some(exact_matches[0].to_string()));
+    }
+    if exact_matches.len() > 1 {
+        return ("detected".to_string(), None);
+    }
+    let suffix_matches: Vec<&str> = pairs
+        .iter()
+        .filter(|(sym, _)| sym == simple || sym.ends_with(&format!(".{}", simple)))
+        .map(|(_, id)| id.as_str())
+        .collect();
+    if suffix_matches.len() == 1 {
+        return ("resolved_static".to_string(), Some(suffix_matches[0].to_string()));
+    }
+    ("detected".to_string(), None)
+}
+
 fn resolve_target_identity(
     callee: &str,
     units: &[NormalizedUnit],
@@ -213,7 +240,7 @@ fn resolve_target_identity(
     }
     let suffix_matches: Vec<&NormalizedUnit> = units
         .iter()
-        .filter(|u| u.symbol.ends_with(&format!(".{}", simple)))
+        .filter(|u| u.symbol == simple || u.symbol.ends_with(&format!(".{}", simple)))
         .collect();
     if suffix_matches.len() == 1 {
         return ("resolved_static".to_string(), Some(suffix_matches[0].symbol_identity.clone()));

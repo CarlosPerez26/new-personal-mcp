@@ -71,17 +71,18 @@ Para recorrer progresivamente el sistema sin cargar todo el repositorio en la ve
 * **Entradas y límites explícitos:**
   * `repo_path` (obligatorio, validado mediante `resolve_safe_read_path`).
   * `target` (`claim_id`, `symbol_identity`, `file_path`, o búsqueda textual por `symbol`).
-  * `direction`: `"outgoing"` | `"incoming"` | `"both"` (por defecto `"both"`).
+  * `direction`: `"outgoing"` | `"incoming"` | `"both"` (por defecto `"both"`; valores inválidos se rechazan).
   * `depth`: acotado a `1..2` (por defecto `1`).
-  * `max_nodes`: límite de nodos devueltos (por defecto `50`).
-  * `max_relations`: límite de aristas devueltas (por defecto `100`).
+  * `max_nodes`: límite de nodos devueltos (`1..=500`, por defecto `50`).
+  * `max_relations`: límite de aristas devueltas (`1..=1000`, por defecto `100`).
+  * `max_scan_files`: límite de archivos fuente indexados para resolución AST inter-archivo (`1..=500`, por defecto `200`; informa `ast_files_scanned` y emite `warning` si quedan archivos omitidos).
   * `epistemic_filter` (opcional) y `include_stale` (bool, por defecto `true` marcando explícitamente su estado).
 * **Reglas de resolución, ciclos y orden:**
-  * **Desambiguación explícita:** si un `target` textual coincide con múltiples símbolos (`symbol_identity`), la herramienta no elige uno en silencio: devuelve la lista de candidatos para que el agente seleccione el exacto.
-  * **Puente `from_ref`/`to_ref`:** normaliza referencias textuales existentes en `relations` hacia `symbol_identity`, `evidence` y `claims` vinculados.
+  * **Desambiguación explícita e inter-archivo:** si un `target` textual coincide con múltiples símbolos (`symbol_identity`), la herramienta no elige uno en silencio: devuelve la lista de candidatos para que el agente seleccione el exacto. En resolución estática inter-archivo, solo se marca `resolved_static` cuando existe exactamente 1 candidato único; los homónimos entre archivos permanecen en `detected`.
+  * **Puente `from_ref`/`to_ref` y `target_identity`:** normaliza referencias textuales existentes en `relations` hacia `symbol_identity`, `evidence` y `claims` vinculados, y conecta las referencias AST resueltas mediante `target_identity` para navegación `outgoing` e `incoming` entre archivos.
   * **Control de ciclos y duplicados:** mantiene un conjunto `visited` para evitar bucles infinitos y deduplica aristas por `(from_ref, to_ref, semantic_type, epistemic_origin)`.
   * **Orden determinista y truncamiento:** ordena por distancia (`depth`), luego por prioridad semántica/epistémica y orden léxico; si se alcanza `max_nodes` o `max_relations`, devuelve `truncated: true` y lista las ramas/referencias `unresolved`.
-  * **Tratamiento de `stale`:** las afirmaciones `stale` se muestran claramente etiquetadas y nunca se contabilizan como `verified`.
+  * **Tratamiento de `stale`:** las afirmaciones y aristas vinculadas a evidencia `stale` se etiquetan con `"stale": true` (y se excluyen si `include_stale: false`), sin contabilizarse nunca como `verified`.
 
 ---
 

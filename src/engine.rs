@@ -145,7 +145,8 @@ pub fn tool_definitions() -> Value {
                     "max_nodes": { "type": "integer", "default": 50 },
                     "max_relations": { "type": "integer", "default": 100 },
                     "epistemic_filter": { "type": "string", "enum": ["static_reference", "runtime_observed", "semantic_inference"] },
-                    "include_stale": { "type": "boolean", "default": true }
+                    "include_stale": { "type": "boolean", "default": true },
+                    "max_scan_files": { "type": "integer", "default": 200, "description": "Límite de archivos fuente para índice AST inter-archivo (1..=500)" }
                 },
                 "required": ["repo_path", "target"]
             }
@@ -830,6 +831,12 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
             .collect();
     drop(cstmt);
 
+    let max_scan_files = args
+        .get("max_scan_files")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(200)
+        .clamp(1, 500) as usize;
+
     // Determine seed files for AST static_references enrichment (file target, symbol_identity, or claim_id)
     let mut resolved_file_target: Option<String> = None;
     let mut seed_files: HashSet<String> = HashSet::new();
@@ -853,19 +860,69 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
             }
         }
     }
-    for sf in &seed_files {
-        if let Ok(rep) = extract_file_blocks(repo_root, sf) {
-            for sr in rep.static_references {
-                let edge_to = sr.target_identity.unwrap_or(sr.to_ref);
-                all_edges.push((
-                    sr.from_ref,
-                    edge_to,
-                    sr.epistemic_origin,
-                    sr.semantic_type,
-                    sr.resolution_status,
-                ));
+
+    // Build bounded cross-file AST index (seed_files first + AST-supported repo files up to max_scan_files)
+    let is_ast_ext = |p: &str| -> bool {
+        Path::new(p)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| {
+                matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "rs" | "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "go"
+                )
+            })
+            .unwrap_or(false)
+    };
+    let mut scan_files: Vec<String> = seed_files.iter().cloned().collect();
+    scan_files.sort();
+    let mut scan_set: HashSet<String> = seed_files.clone();
+    let mut ast_scan_truncated = false;
+    if let Ok(scan) = run_panoramic_scan(&profile, max_scan_files, true) {
+        if scan.omitted_entries > 0 {
+            ast_scan_truncated = true;
+        }
+        for sf in scan.files {
+            if scan_files.len() >= max_scan_files {
+                ast_scan_truncated = true;
+                break;
+            }
+            if is_ast_ext(&sf.path) && scan_set.insert(sf.path.clone()) {
+                scan_files.push(sf.path);
             }
         }
+    }
+    let ast_files_scanned = scan_files.len();
+
+    let mut all_symbol_pairs: Vec<(String, String)> = Vec::new();
+    let mut raw_static_refs: Vec<crate::ast::StaticReference> = Vec::new();
+    for sf in &scan_files {
+        if let Ok(rep) = extract_file_blocks(repo_root, sf) {
+            for b in rep.blocks {
+                all_symbol_pairs.push((b.symbol, b.symbol_identity));
+            }
+            raw_static_refs.extend(rep.static_references);
+        }
+    }
+    for sr in raw_static_refs {
+        let (res_status, edge_to) = if let Some(tid) = sr.target_identity {
+            (sr.resolution_status, tid)
+        } else {
+            let (cross_st, cross_tid) =
+                crate::ast::resolve_target_identity_pairs(&sr.to_ref, &all_symbol_pairs);
+            if let Some(tid) = cross_tid {
+                (cross_st, tid)
+            } else {
+                (sr.resolution_status, sr.to_ref)
+            }
+        };
+        all_edges.push((
+            sr.from_ref,
+            edge_to,
+            sr.epistemic_origin,
+            sr.semantic_type,
+            res_status,
+        ));
     }
 
     // Check explicit disambiguation for bare symbol names
@@ -1057,6 +1114,20 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
         }
     }
 
+    let mut out_warnings = Vec::new();
+    if truncated {
+        out_warnings.push(format!(
+            "Expansión truncada por límite (max_nodes={}, max_relations={}).",
+            max_nodes, max_relations
+        ));
+    }
+    if ast_scan_truncated {
+        out_warnings.push(format!(
+            "Escaneo AST inter-archivo acotado a {} archivos (max_scan_files={}); pueden existir referencias en archivos omitidos.",
+            ast_files_scanned, max_scan_files
+        ));
+    }
+
     Ok(ToolEnvelope {
         ok: true,
         tool: "expand_context".into(),
@@ -1067,6 +1138,7 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
             "direction": direction,
             "depth": depth_limit,
             "truncated": truncated,
+            "ast_files_scanned": ast_files_scanned,
             "nodes": collected_nodes,
             "relations": collected_edges,
             "claims": related_claims,
@@ -1077,11 +1149,7 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
             reason: "Registra nuevas afirmaciones o relaciones verificadas sobre los nodos descubiertos.".into(),
             suggested_args: json!({ "repo_path": profile.repo_path }),
         }],
-        warnings: if truncated {
-            vec![format!("Expansión truncada por límite (max_nodes={}, max_relations={}).", max_nodes, max_relations)]
-        } else {
-            vec![]
-        },
+        warnings: out_warnings,
     })
 }
 
