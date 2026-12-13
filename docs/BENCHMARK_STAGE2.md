@@ -61,15 +61,20 @@ Tras aplicar la fase de consolidación (resolución estática estricta sin falso
 
 ## 5. Cierre reproducible de Etapa 2 (`scripts/benchmark_stage2.py`)
 
-Para cumplir de forma reproducible los criterios de aceptación de [docs/STAGE2_CONTRACT.md](STAGE2_CONTRACT.md), [scripts/benchmark_stage2.py](../scripts/benchmark_stage2.py) recompila el binario `--release` desde el workspace actual (`c79600f17d7ae0b171350687dd2873e2d31bbc81`), sitúa cada repositorio exactamente en su SHA de 40 caracteres (verificando `git rev-parse HEAD` tanto en clones nuevos como existentes) y exige que `expand_context` devuelva un grafo no trivial (`nodes >= 2`, `relations >= 1`, `ast_files_scanned <= 100`):
+Para cumplir de forma reproducible los criterios de aceptación de [docs/STAGE2_CONTRACT.md](STAGE2_CONTRACT.md), [scripts/benchmark_stage2.py](../scripts/benchmark_stage2.py) exige un árbol Git limpio (`git status --porcelain` vacío, salvo `--allow-dirty`), recompila el binario `--release`, registra el compilador y el hash de dependencias, sitúa cada repositorio exactamente en su SHA de 40 caracteres (verificando `git rev-parse HEAD` tanto en clones nuevos como existentes), limpia los directorios temporales y exige que `expand_context` devuelva un grafo no trivial (`nodes >= 2`, `relations >= 1`, `ast_files_scanned <= 100`):
+
+* **Commit evaluado (`mcp_commit`):** `0e3c8bae589bd1b974a5fec0a4e46f9da1c26a73` (`mcp_dirty: false`)
+* **Compilador (`rustc`):** `rustc 1.100.0 (0ef1bc386 2026-11-09)`
+* **Dependencias (`Cargo.lock` SHA-256):** `2a02110ad08742cfcff50a0901bade6fb4f8b574b4e788e0d47edbe1affe48b2`
 
 | Repositorio (SHA completo) | Bloques | Refs (`resolved_static`) | `inspect_blocks` | `ms / (bloque + ref)` | `expand_context` (`max_scan_files=100`) |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **`OpenGeometry`** (`7beed5c540133a88ecd49c6229f9640a361df77a`) | 7,293 | 44,418 (`5,531`) | `4,494.6 ms` | `0.087 ms` | `ok: true` (`661.0 ms`, `100` AST, **`25` nodos, `27` rels**) |
-| **`cadcraft`** (`8273ef22d6170d81c2aeec8bcf5d53d9f8c02ff0`) | 25,455 | 210,577 (`26,000`) | `19,607.0 ms` | `0.083 ms` | `ok: true` (`3,348.1 ms`, `100` AST, **`13` nodos, `12` rels**) |
-| **`gin`** (`be25bc22a6b1ac7a4567a049627923f00004909d`) | 1,541 | 7,026 (`774`) | `639.2 ms` | `0.075 ms` | `ok: true` (`1,169.8 ms`, `99` AST, **`25` nodos, `24` rels**) |
+| **`OpenGeometry`** (`7beed5c540133a88ecd49c6229f9640a361df77a`) | 7,293 | 44,418 (`5,531`) | `3,353.7 ms` | `0.065 ms` | `ok: true` (`680.1 ms`, `100` AST, **`25` nodos, `27` rels**) |
+| **`cadcraft`** (`8273ef22d6170d81c2aeec8bcf5d53d9f8c02ff0`) | 25,455 | 210,577 (`26,000`) | `16,442.1 ms` | `0.070 ms` | `ok: true` (`3,249.8 ms`, `100` AST, **`13` nodos, `12` rels**) |
+| **`gin`** (`be25bc22a6b1ac7a4567a049627923f00004909d`) | 1,541 | 7,026 (`774`) | `522.6 ms` | `0.061 ms` | `ok: true` (`1,208.5 ms`, `99` AST, **`25` nodos, `24` rels**) |
 
-* **Reproducción:** `python3 scripts/benchmark_stage2.py` (verifica o hace `fetch/checkout` exacto de cada SHA, compila `--release` y falla si cualquier comprobación de SHA o grafo no trivial no se cumple).
+* **Reproducción:** `python3 scripts/benchmark_stage2.py` (falla si el workspace tiene cambios sin commit, si algún SHA difiere o si `expand_context` devuelve un grafo trivial).
+
 
 
 
