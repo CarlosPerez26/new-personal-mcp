@@ -57,3 +57,18 @@ Tras aplicar la fase de consolidación (resolución estática estricta sin falso
 * La reducción de `resolved_static` (`-23` en `OpenGeometry`, `-1,037` en `cadcraft`, `-12` en `gin`) corresponde exactamente a llamadas a nombres homónimos que ahora se conservan en estado `detected` en lugar de resolverse de forma ambigua.
 * El coste normalizado se mantiene consistente entre **`0.060 ms` y `0.072 ms`** por unidad o referencia extraída en los tres ecosistemas.
 
+---
+
+## 5. Cierre reproducible de Etapa 2 (`scripts/benchmark_stage2.py`)
+
+Para cumplir de forma reproducible los criterios de aceptación de [docs/STAGE2_CONTRACT.md](STAGE2_CONTRACT.md), se añadió [scripts/benchmark_stage2.py](../scripts/benchmark_stage2.py) y se ejecutó sobre `af9291f` (incluyendo prueba real de `expand_context` con `max_scan_files=100`):
+
+| Repositorio | Bloques | Refs (`resolved_static`) | `inspect_blocks` | `ms / (bloque + ref)` | `expand_context` (`max_scan_files=100`) |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **`OpenGeometry`** (`7beed5c`) | 7,293 | 44,418 (`5,531`) | `4,742.6 ms` | `0.092 ms` | `ok: true` (`685.1 ms`, `100` AST, `6` nodos, `6` rels) |
+| **`cadcraft`** (`8273ef2`) | 25,455 | 210,577 (`26,000`) | `18,883.0 ms` | `0.080 ms` | `ok: true` (`3,025.5 ms`, `100` AST, `1` nodo) |
+| **`gin`** (`be25bc2`) | 1,541 | 7,026 (`774`) | `635.1 ms` | `0.074 ms` | `ok: true` (`1,159.3 ms`, `99` AST, `1` nodo) |
+
+* **Reproducción:** `python3 scripts/benchmark_stage2.py` (clona automáticamente los 3 repositorios si no existen en `/tmp/bench` y ejecuta `inspect_blocks` + `expand_context` sobre el binario release).
+
+
