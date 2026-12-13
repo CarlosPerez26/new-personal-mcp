@@ -13,6 +13,40 @@ pub struct ExtractedBlock {
     pub signature: String,
 }
 
+pub fn is_framework_or_config_file(rel_path: &str) -> bool {
+    let file_name = Path::new(rel_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(rel_path);
+    let lower = file_name.to_lowercase();
+    if lower.starts_with('.') {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        "package.json"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "cargo.toml"
+            | "cargo.lock"
+            | "tsconfig.json"
+            | "jsconfig.json"
+            | "vite.config.ts"
+            | "vite.config.js"
+            | "vitest.config.ts"
+            | "vitest.config.js"
+            | "svelte.config.js"
+            | "svelte.config.ts"
+            | "tailwind.config.js"
+            | "tailwind.config.ts"
+            | "postcss.config.js"
+            | "index.html"
+            | "dockerfile"
+            | "makefile"
+    )
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct FileBlocksReport {
     pub analyzer: String,
@@ -130,6 +164,21 @@ fn extract_ident_after(s: &str, prefix: &str) -> Option<String> {
     }
 }
 
+fn extract_quoted_label(s: &str) -> Option<String> {
+    for quote in ['\'', '"', '`'] {
+        if let Some(start) = s.find(quote) {
+            let rest = &s[start + 1..];
+            if let Some(end) = rest.find(quote) {
+                let label = rest[..end].trim();
+                if !label.is_empty() {
+                    return Some(label.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn detect_ts_or_rust_header(trimmed: &str, ext: &str, depth: i32, current_class: Option<&str>) -> Option<(String, String)> {
     if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*') {
         return None;
@@ -154,6 +203,16 @@ fn detect_ts_or_rust_header(trimmed: &str, ext: &str, depth: i32, current_class:
             }
         }
         return None;
+    }
+
+    // Logical test suite units (Vitest/Jest/Mocha) at depth 0 or inside describe()
+    if depth <= 1 {
+        for pat in ["it(", "it.only(", "it.skip(", "test(", "test.only(", "test.skip("] {
+            if trimmed.starts_with(pat) && trimmed.contains('{') {
+                let label = extract_quoted_label(trimmed).unwrap_or_else(|| "test_case".into());
+                return Some((format!("test: {}", label), "test_case".to_string()));
+            }
+        }
     }
 
     // TypeScript / JavaScript / Go
@@ -223,7 +282,6 @@ fn extract_brace_blocks(lines: &[&str], ext: &str, unresolved: &mut Vec<String>)
             if let Some((sym, kind)) = detect_ts_or_rust_header(trimmed, ext, depth, cls_name) {
                 if kind == "class" || kind == "impl" {
                     current_class = Some((sym.clone(), depth));
-                    // Also record class/interface/type header or wait for methods
                     if !trimmed.contains('{') || delta == 0 {
                         blocks.push(make_block(lines, &sym, &kind, line_no, line_no));
                     }
@@ -232,7 +290,6 @@ fn extract_brace_blocks(lines: &[&str], ext: &str, unresolved: &mut Vec<String>)
                 } else if trimmed.contains('{') {
                     active_block = Some((sym, kind, line_no, depth));
                 } else {
-                    // Single-line type alias or signature
                     blocks.push(make_block(lines, &sym, &kind, line_no, line_no));
                 }
             }
@@ -257,6 +314,11 @@ fn extract_brace_blocks(lines: &[&str], ext: &str, unresolved: &mut Vec<String>)
     if let Some((sym, kind, start_line, _)) = active_block {
         unresolved.push(format!("Bloque '{}' ({}) no cerró llaves antes de EOF.", sym, kind));
         blocks.push(make_block(lines, &sym, &kind, start_line, lines.len()));
+    }
+
+    // Fallback for imperative bootstrap modules (e.g. main.ts calling mount())
+    if blocks.is_empty() && lines.iter().any(|l| !l.trim().is_empty() && !l.trim().starts_with("//")) {
+        blocks.push(make_block(lines, "module_bootstrap", "module_bootstrap", 1, lines.len()));
     }
 
     blocks

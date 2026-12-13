@@ -235,11 +235,10 @@ pub fn sync_all_twins(
     let mut results = Vec::new();
 
     for f in &report.files {
-        if f.role_hint == "manifest" || f.role_hint == "documentation" {
-            continue;
-        }
-        // Skip dotfiles like .gitignore
-        if f.path.starts_with('.') {
+        if f.role_hint == "manifest"
+            || f.role_hint == "documentation"
+            || crate::blocks::is_framework_or_config_file(&f.path)
+        {
             continue;
         }
         let res = sync_twin(profile, store, &f.path, git_ref, check_only)?;

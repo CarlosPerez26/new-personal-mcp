@@ -318,3 +318,36 @@ fn http_streamable_session_and_sse_framing() {
     handle.join().unwrap();
 }
 
+#[test]
+fn inspect_blocks_detects_test_suites_and_skips_configs() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(repo.join("package.json"), r#"{"name":"ui-app"}"#).unwrap();
+    fs::write(repo.join("tsconfig.json"), "{}").unwrap();
+    fs::write(repo.join("vite.config.ts"), "export default {};").unwrap();
+    fs::write(repo.join("src/main.ts"), "mount(App, { target: '#app' });\n").unwrap();
+    fs::write(
+        repo.join("tests/app.test.ts"),
+        "describe('Suite', () => {\n  it('works properly', () => {\n    expect(1).toBe(1);\n  });\n});\n",
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    let res = dispatch_tool("inspect_blocks", &json!({ "repo_path": repo_str })).unwrap();
+    let files = res.data["files"].as_array().unwrap();
+    // Only src/main.ts and tests/app.test.ts should be inspected (configs skipped)
+    assert_eq!(files.len(), 2);
+
+    let test_file = files.iter().find(|f| f["file_path"] == "tests/app.test.ts").unwrap();
+    assert_eq!(test_file["blocks"][0]["kind"], "test_case");
+    assert_eq!(test_file["blocks"][0]["symbol"], "test: works properly");
+
+    let main_file = files.iter().find(|f| f["file_path"] == "src/main.ts").unwrap();
+    assert_eq!(main_file["blocks"][0]["kind"], "module_bootstrap");
+}
+
+

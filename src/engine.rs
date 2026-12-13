@@ -357,7 +357,10 @@ fn handle_inspect_blocks(args: &Value) -> Result<ToolEnvelope, String> {
     } else {
         let scan = run_panoramic_scan(&profile, 500, true)?;
         for f in &scan.files {
-            if f.role_hint == "manifest" || f.role_hint == "documentation" || f.path.starts_with('.') {
+            if f.role_hint == "manifest"
+                || f.role_hint == "documentation"
+                || crate::blocks::is_framework_or_config_file(&f.path)
+            {
                 continue;
             }
             let rep = extract_file_blocks(repo_root, &f.path)?;
