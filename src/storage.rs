@@ -378,6 +378,14 @@ impl KnowledgeStore {
                     .map_err(|e| format!("Failed to apply claim event: {}", e))?;
 
                 if let Some(ev_ids) = ev.payload["evidence_ids"].as_array() {
+                    if !ev_ids.is_empty() && ev.action == "upserted" {
+                        self.conn
+                            .execute(
+                                "DELETE FROM claim_evidence WHERE claim_id = ?1",
+                                params![ev.entity_id],
+                            )
+                            .map_err(|e| format!("Failed to clear old claim_evidence: {}", e))?;
+                    }
                     for eid in ev_ids {
                         if let Some(eid_str) = eid.as_str() {
                             self.conn
