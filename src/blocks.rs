@@ -22,6 +22,22 @@ pub fn is_framework_or_config_file(rel_path: &str) -> bool {
     if lower.starts_with('.') {
         return true;
     }
+    if lower.ends_with(".db")
+        || lower.ends_with(".db-wal")
+        || lower.ends_with(".db-shm")
+        || lower.ends_with(".sqlite")
+        || lower.ends_with(".sqlite3")
+        || lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".gif")
+        || lower.ends_with(".ico")
+        || lower.ends_with(".woff")
+        || lower.ends_with(".woff2")
+        || lower.ends_with(".wasm")
+    {
+        return true;
+    }
     matches!(
         lower.as_str(),
         "package.json"
