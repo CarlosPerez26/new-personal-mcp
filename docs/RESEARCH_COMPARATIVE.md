@@ -42,7 +42,7 @@ Este documento conserva las **fichas técnicas** de los repositorios externos in
 | :--- | :--- |
 | **Declarado (por el autor)** | Modo *"lazy senior dev"* (`lite | full | ultra`) que busca minimizar código nuevo, tokens, costo y tiempo sin sacrificar corrección ni seguridad. |
 | **Implementado (en código/archivos)** | Escalera de 6 pasos en `skills/ponytail/SKILL.md`; marcador `shortcut: <límite>, <cuándo escalar>`; inyección de mapa de símbolos en `SessionStart` (`ponytail-map.js`, timeout 3 s, fail-open, presupuesto 2,000 chars); prioridad de revisión `correct -> safe -> scale -> tested -> fast -> lean`; regla *"No case, no finding"*; loop de PR con subagente fresco por ronda (`ponytail-task-to-pr`); detector de deriva entre copias (`scripts/check-rule-copies.js`). |
-| **Demostrado (ejecutado vs. declarado)** | **Pruebas ejecutadas en esta VM:** `node --test tests/*.test.js` (**272/275** pasaron; 1 fallo en `tests/correctness.test.js` por ausencia de `pandas` en la VM; 2 omitidas) + `npm test --prefix pi-extension` (**30/30** pasaron), verificando hooks, persistencia de modo, mapa por regex, adaptadores y sincronización entre copias. **Benchmarks declarados por el autor** (no reproducidos aquí por requerir API keys): `-53% LOC`, `-45% tokens`, `-26% costo`, `97% hidden checks` en `benchmarks/results/2026-10-07-agentic.md`. |
+| **Demostrado (ejecutado vs. declarado)** | **Pruebas ejecutadas manualmente en esta VM (no en CI de `new-personal-mcp`):** `node --test tests/*.test.js` (**272/275** pasaron; 1 fallo en `tests/correctness.test.js` por ausencia de `pandas` en la VM; 2 omitidas) + `npm test --prefix pi-extension` (**30/30** pasaron), verificando hooks, persistencia de modo, mapa por regex, adaptadores y sincronización entre copias. `tests/band.test.tsx` existe en el repo pero no forma parte del glob `tests/*.test.js`. **Benchmarks declarados por el autor** (no reproducidos aquí por requerir API keys): `-53% LOC`, `-45% tokens`, `-26% costo`, `97% hidden checks` en `benchmarks/results/2026-10-07-agentic.md`. |
 | **Inferido (análisis propio)** | Acompañar reglas de comportamiento con un **mapa estructural ligero en el arranque** orienta la reutilización sin búsquedas previas; exigir un **caso concreto por cada hallazgo** reduce ambigüedad en revisiones. |
 
 ### 2.2 Frontera de responsabilidad
@@ -78,7 +78,7 @@ Este documento conserva las **fichas técnicas** de los repositorios externos in
 * **Persistencia de sesión (`ponytail-runtime.js`):** `writeModeFlag` crea archivo temporal (`0o600`, `wx`) y ejecuta `fs.renameSync`; `readModeFlag` valida `lstatSync` (`<= 64` bytes) + `O_NOFOLLOW`. En Claude Code escribe en `ponytail-modes/<sha256(CLAUDE_PROJECT_DIR)>` (evita colisión entre repos distintos, pero sesiones paralelas en el mismo repo comparten flag) y en `.ponytail-active` compartido (para statusline y hosts sin proyecto).
 * **Desactivación:** `/ponytail off` o mensaje exacto `stop ponytail` / `normal mode` (evita falsos positivos si aparece dentro de una frase) elimina el flag (`clearMode()`, o escribe `'off'` en Qoder).
 
-### 2.7 Clasificación de pruebas (`tests/` y `pi-extension/test/`)
+### 2.7 Clasificación de pruebas (30 archivos: 27 `tests/*.test.js` + `tests/band.test.tsx` + 2 `pi-extension/test/*.test.js`)
 * **Hooks, runtime y plataforma (4):** `hooks.test.js` (1,037 líneas), `hooks-windows.test.js`, `hook-stdin-utf8.test.js`, `cursor-hooks.test.js`.
 * **Adaptadores multi-harness (10):** `opencode-plugin.test.js`, `hermes-plugin.test.js`, `qoder-plugin.test.js`, `gemini-extension.test.js`, `copilot-plugin.test.js`, `grok-plugin.test.js`, `kimi-plugin.test.js`, `openclaw-skills.test.js`, `pi-extension/test/extension.test.js`, `pi-extension/test/helpers.test.js`.
 * **Mapa y activación (3):** `map.test.js`, `activation-map.test.js`, `commands.test.js`.
@@ -97,6 +97,33 @@ Este documento conserva las **fichas técnicas** de los repositorios externos in
 
 ---
 
+### Ficha #3 — `affaan-m/everything-claude-code` (Primera pasada estructural)
+
+* **Repositorio:** `https://github.com/affaan-m/everything-claude-code` (`ecc-universal` v2.2.3)
+* **Commit SHA inspeccionado:** `4adeee6732a12d1540f49a4d50a38ce8c97f9a53`
+* **Naturaleza:** Sistema operativo / *control-plane* multi-harness para agentes (`72` agentes en `agents/*.md`, `328` skills en `skills/*/SKILL.md`, `99` comandos en `commands/*.md`, CLI `scripts/ecc.js` y hooks por ciclo de vida en `hooks/hooks.json`).
+
+#### Niveles de conocimiento observados
+
+| Nivel | Hallazgos principales |
+| :--- | :--- |
+| **Declarado** | Se presenta como un harness completo con perfiles de hooks (`minimal`, `standard`, `strict`), memoria persistente entre sesiones y entre harnesses (*ECC Memory Vault* + *Continuous Learning*), subagentes especializados y evaluación dirigida por *evals* (`eval-harness` con métricas `pass@k` y `pass^k`). |
+| **Implementado** | <ul><li>**Arquitectura de hooks (`hooks/hooks.json`):** intercepta 8 eventos del ciclo de vida (`PreToolUse`, `UserPromptSubmit`, `PreCompact`, `SessionStart`, `PostToolUse`, `PostToolUseFailure`, `Stop`, `SessionEnd`) mediante `run-with-flags.js` y dispatchers (`posttooluse-dispatcher.js`, `lifecycle-hook-bootstrap.js`).</li><li>**Control fail-closed selectivo (`scripts/hooks/run-with-flags.js`):** en `GATEGUARD_HOOKS` y `pre:mcp-health-check`, el truncamiento de entrada falla cerrado (*fail-closed*) en lugar de dejar pasar la acción.</li><li>**Sistema dual de memoria:** (1) *Continuous Learning* (`scripts/hooks/observe-runner.js` → `observe.sh` con guarda de *path-traversal* y timeout de 9 s; `scripts/hooks/evaluate-session.js` en `Stop` con `stopNudgeOptIn = false` por defecto); y (2) *ECC Memory Vault* (`scripts/memory.js`, `skills/unified-memory/SKILL.md`, `ecc-memory-mcp`) con documentos Markdown versionados (`ecc.memory.v1`) en `.ecc/memory/{project,team,user}`, CLI (`init`, `save`, `handoff`, `search`, `read`, `doctor`), `.gitignore` *fail-closed* y bandera `ECC_MEMORY_INCOMPLETE`.</li><li>**Evaluación (`skills/eval-harness/SKILL.md`):** framework declarativo de EDD que distingue *Capability* vs. *Regression evals* y calificadores deterministas (*code-based*), por modelo (*model-based*) y humanos.</li></ul> |
+| **Demostrado** | Ejecución manual en esta VM (sin `npm install`, `ECC_TEST_JOBS=4 node tests/run-all.js`): de **62 archivos de prueba** descubiertos, **46 pasaron** y **16 fallaron** por ausencia de dependencias npm en `node_modules` (por ejemplo `Cannot find module 'js-yaml'` en pruebas de `profile`/`sessions`/`work-items` y falta de `ajv` en `skills/module-governance.test.js`). En `skills/rails-security.test.js` pasaron `6` verificaciones y `1` se omitió por no tener Ruby/Rails/ActiveStorage en la VM. |
+| **Inferido** | ECC resuelve la continuidad y la gobernanza operativa **alrededor** del agente (hooks, perfiles de riesgo, memoria de decisiones/handoffs en Markdown y CLI), pero **no** construye un grafo AST determinista de código fuente ni verifica procedencia línea-a-línea o deriva por hash de bloques como `new-personal-mcp`. Sus dos subsistemas de memoria (*Continuous Learning* y *Memory Vault*) cumplen roles distintos: captura de patrones operativos vs. transferencia explícita entre harnesses. |
+
+#### Frontera de responsabilidad
+
+| Dimensión | Qué ocurre en `affaan-m/everything-claude-code` |
+| :--- | :--- |
+| **Responsabilidad interna** | Despacho y filtrado por perfil de hooks (`minimal`/`standard`/`strict`), guardas de seguridad deterministas en scripts (p. ej. `run-with-flags.js`, `observe-runner.js`), CLI `ecc` (`setup`, `install`, `plan`, `catalog`, `consult`, `profile`, `control-pane`, `ito`, `nasiko`, `memory`) y almacenamiento/búsqueda en *ECC Memory Vault*. |
+| **Responsabilidad delegada** | Al harness huésped: invocar los hooks en cada evento del ciclo de vida, respetar bloqueos/salidas de `PreToolUse` y ejecutar subagentes/MCPs. Al modelo: decidir cuándo invocar `ecc memory save/handoff/search` y ejecutar los flujos de `skills/eval-harness`. |
+| **Dependencias externas** | Node.js y dependencias npm (`js-yaml`, `ajv`, etc. tras `npm install`) para el CLI/hooks/tests; harness compatible (Claude Code, OpenCode, Cursor, etc.) que soporte `hooks.json` o el plugin `.opencode/dist/index.js`. |
+| **Supuestos operativos** | El proyecto huésped permite escribir `.ecc/memory/` (y respetar `.gitignore` *fail-closed*) y el entorno expone `CLAUDE_PLUGIN_ROOT` / `CLAUDE_CONFIG_DIR` para resolver rutas de bootstrap. |
+| **Límites de autonomía** | Los hooks `Stop` de aprendizaje continuo (`evaluate-session.js`) mantienen `stopNudgeOptIn = false` por defecto para no bloquear al usuario; las decisiones de perfiles (`minimal`/`standard`/`strict`) y creación de *handoffs* quedan bajo control del usuario/operador. |
+
+---
+
 ## 3. Evaluación frente a `new-personal-mcp` (sin comparación directa de rendimiento)
 
 | Concepto / Mecanismo | Origen | Evaluación frente a `new-personal-mcp` |
@@ -109,3 +136,5 @@ Este documento conserva las **fichas técnicas** de los repositorios externos in
 | **Regla *"No case, no finding"* y orden de severidad** | `DietrichGebert/ponytail` (`ponytail-review`) | **Compatible como criterio de calidad en Etapa 2B:** al registrar `failure_modes` o resolver `discrepancies`, exigir escenario concreto (`trigger` / `rationale` + evidencia) evita hallazgos vagos. |
 | **Marcador `shortcut: <límite>, <cuándo escalar>`** | `DietrichGebert/ponytail` (`SKILL.md`) | **Hipótesis futura (fuera de alcance 2B):** podría estudiarse después como anotación de deuda consciente con condición de expiración. |
 | **Paralelismo en worktrees + merger serializado** | `mattpocock/skills` (`implement-spec`) | **Fuera de alcance del MCP:** pertenece a la capa de orquestación del harness, no al motor de conocimiento `new-personal-mcp`. |
+| **Memoria de *handoff* entre harnesses vs. Conocimiento AST verificable** | `affaan-m/everything-claude-code` (`ECC Memory Vault`) | **Complementarios:** `ECC Memory Vault` (`ecc.memory.v1`) resuelve continuidad operativa y *handoffs* entre harnesses; `new-personal-mcp` resuelve verdad estructural verificable del código (`events.jsonl`, `knowledge.db`, `symbol_identity`, *staleness*). |
+| **Fail-closed selectivo por riesgo + perfiles de ejecución** | `affaan-m/everything-claude-code` (`run-with-flags.js`) | **Patrón útil de referencia:** distingue acciones críticas donde truncar/fallar debe bloquear (*fail-closed* en `GATEGUARD_HOOKS` / `mcp-health-check`) de heurísticas auxiliares, análogo a nuestra política estricta de rutas seguras y `ast_scan_truncated`. |
