@@ -5,7 +5,7 @@ use crate::models::{
 use crate::profile::{init_or_load_profile, load_profile_for_repo};
 use crate::scanner::run_panoramic_scan;
 use crate::storage::KnowledgeStore;
-use crate::twin::sync_twin;
+use crate::twin::{sync_all_twins, sync_twin};
 use serde_json::{json, Value};
 use std::path::Path;
 use uuid::Uuid;
@@ -90,15 +90,16 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "twin_sync",
-            "description": "Genera o audita el archivo gemelo <archivo>.md desde las afirmaciones canónicas vigentes, verificando integridad SHA-256.",
+            "description": "Genera o audita el archivo gemelo <archivo>.md en prosa desde las afirmaciones canónicas vigentes (o todos los archivos fuente con sync_all=true), verificando integridad SHA-256.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "repo_path": { "type": "string" },
                     "target_file": { "type": "string" },
+                    "sync_all": { "type": "boolean", "default": false },
                     "check_only": { "type": "boolean", "default": false }
                 },
-                "required": ["repo_path", "target_file"]
+                "required": ["repo_path"]
             }
         }
     ])
@@ -470,7 +471,10 @@ fn handle_record_claim(args: &Value) -> Result<ToolEnvelope, String> {
 
 fn handle_twin_sync(args: &Value) -> Result<ToolEnvelope, String> {
     let repo_path_str = require_str(args, "repo_path")?;
-    let target_file = require_str(args, "target_file")?;
+    let sync_all = args
+        .get("sync_all")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let check_only = args
         .get("check_only")
         .and_then(|v| v.as_bool())
@@ -480,6 +484,24 @@ fn handle_twin_sync(args: &Value) -> Result<ToolEnvelope, String> {
     let (mut store, _) = KnowledgeStore::open_and_sync(&profile)?;
     let git_ref = current_git_ref(Path::new(&profile.repo_path));
 
+    if sync_all {
+        let res = sync_all_twins(&profile, &mut store, &git_ref, check_only)?;
+        return Ok(ToolEnvelope {
+            ok: true,
+            tool: "twin_sync".into(),
+            project_id: profile.project_id,
+            git_ref,
+            data: res,
+            next_steps: vec![NextStep {
+                tool: "context_resume".into(),
+                reason: "Gemelos sincronizados en lote; consulta el estado global del proyecto.".into(),
+                suggested_args: json!({ "repo_path": profile.repo_path }),
+            }],
+            warnings: vec![],
+        });
+    }
+
+    let target_file = require_str(args, "target_file")?;
     let res = sync_twin(&profile, &mut store, target_file, &git_ref, check_only)?;
     let is_stale = res["validity"].as_str() == Some("stale");
 

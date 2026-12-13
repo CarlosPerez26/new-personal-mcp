@@ -1,5 +1,6 @@
 use crate::git_util::sha256_file;
 use crate::models::{ProjectProfile, StorageMode};
+use crate::scanner::run_panoramic_scan;
 use crate::storage::KnowledgeStore;
 use serde_json::{json, Value};
 use std::fs;
@@ -34,7 +35,6 @@ pub fn sync_twin(
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|_| twin_path.to_string_lossy().to_string());
 
-    // Check existing projection in SQLite
     let existing: Option<(String, String)> = store
         .conn
         .query_row(
@@ -75,41 +75,48 @@ pub fn sync_twin(
 
     let mut md = String::new();
     md.push_str(&format!("# Gemelo Auditable: `{}`\n\n", target_file));
-    md.push_str("> Vista proyectada desde el conocimiento canónico de `new-personal-mcp`. No editar como fuente de verdad independiente.\n\n");
-    md.push_str("## Cabecera de Integridad\n");
-    md.push_str(&format!("- **Ruta fuente:** `{}`\n", target_file));
-    md.push_str(&format!("- **Git ref:** `{}`\n", git_ref));
-    md.push_str(&format!("- **SHA-256 físico:** `{}`\n", current_sha));
-    md.push_str(&format!("- **Estado de vigencia:** `{}`\n", overall_validity));
-    md.push_str(&format!("- **Afirmaciones vinculadas:** {}\n\n", claims.len()));
+    md.push_str(&format!(
+        "Este documento es una vista proyectada en lenguaje natural a partir del conocimiento canónico registrado para `{}` en la referencia Git `{}` (huella física SHA-256 `{}`). Su estado actual de vigencia es `{}` y consolida {} {} vinculadas al código fuente, por lo que no debe editarse como una fuente de verdad independiente.\n\n",
+        target_file,
+        git_ref,
+        current_sha,
+        overall_validity,
+        claims.len(),
+        if claims.len() == 1 { "afirmación" } else { "afirmaciones" }
+    ));
 
-    md.push_str("## Fichas de Unidades y Afirmaciones\n\n");
     let mut units = Vec::new();
     if claims.is_empty() {
-        md.push_str("_Sin afirmaciones registradas todavía para este archivo. Usa `record_claim` para documentar sus capacidades y contratos._\n");
+        md.push_str("## Estado de Documentación\n\n");
+        md.push_str("Todavía no se han registrado afirmaciones ni bloques analizados para este archivo. Una vez que el agente inspeccione su comportamiento y registre evidencia mediante `record_claim`, este gemelo describirá cada unidad en prosa junto con su trazabilidad.\n");
     } else {
+        md.push_str("## Comprensión y Auditoría por Bloques\n\n");
         for c in &claims {
             let cid = c["claim_id"].as_str().unwrap_or("");
             let dim = c["dimension"].as_str().unwrap_or("general");
-            let stmt = c["statement"].as_str().unwrap_or("");
+            let stmt = c["statement"].as_str().unwrap_or("").trim();
             let ekind = c["epistemic_kind"].as_str().unwrap_or("direct_evidence");
             let status = c["status"].as_str().unwrap_or("analyzed");
             let ls = c["line_start"].as_i64().unwrap_or(1);
             let le = c["line_end"].as_i64().unwrap_or(1);
             let sym = c["symbol"].as_str().unwrap_or("bloque");
             let bsha = c["block_sha256"].as_str().unwrap_or(&current_sha);
-            let ev_sum = c["evidence_summary"].as_str().unwrap_or("");
+            let ev_sum = c["evidence_summary"].as_str().unwrap_or("").trim();
 
-            md.push_str(&format!("### `{}` (`L{}-L{}`)\n", sym, ls, le));
-            md.push_str("#### Descripción Objetiva\n");
-            md.push_str(&format!("- **Dimensión:** `{}`\n", dim));
-            md.push_str(&format!("- **Afirmación:** {}\n", stmt));
-            md.push_str(&format!("- **Evidencia directa:** {}\n\n", ev_sum));
-            md.push_str("#### Señales de Auditoría\n");
-            md.push_str(&format!("- **ID canónico:** `{}`\n", cid));
-            md.push_str(&format!("- **Naturaleza epistémica:** `{}`\n", ekind));
-            md.push_str(&format!("- **Estado:** `{}`\n", status));
-            md.push_str(&format!("- **SHA-256 bloque:** `{}`\n\n", bsha));
+            md.push_str(&format!("### `{}` (`L{}-L{}`)\n\n", sym, ls, le));
+            md.push_str(&format!(
+                "Dentro de la dimensión `{}` ({} líneas {}-{}), {} La evidencia directa observada en la implementación muestra que {}\n\n",
+                dim,
+                sym,
+                ls,
+                le,
+                ensure_period(stmt),
+                lowercase_first_or_keep(ensure_period(ev_sum))
+            ));
+            md.push_str(&format!(
+                "En el plano de auditoría, esta unidad corresponde a la afirmación canónica `{}` con naturaleza epistémica `{}` y estado actual `{}`, anclada al bloque mediante el hash SHA-256 `{}`.\n\n",
+                cid, ekind, status, bsha
+            ));
 
             units.push(json!({
                 "claim_id": cid,
@@ -151,4 +158,59 @@ pub fn sync_twin(
         "claims_count": claims.len(),
         "wrote_file": true
     }))
+}
+
+pub fn sync_all_twins(
+    profile: &ProjectProfile,
+    store: &mut KnowledgeStore,
+    git_ref: &str,
+    check_only: bool,
+) -> Result<Value, String> {
+    let report = run_panoramic_scan(profile, 500, true)?;
+    let mut results = Vec::new();
+
+    for f in &report.files {
+        if f.role_hint == "manifest" || f.role_hint == "documentation" {
+            continue;
+        }
+        // Skip dotfiles like .gitignore
+        if f.path.starts_with('.') {
+            continue;
+        }
+        let res = sync_twin(profile, store, &f.path, git_ref, check_only)?;
+        results.push(res);
+    }
+
+    Ok(json!({
+        "synced_count": results.len(),
+        "files": results
+    }))
+}
+
+fn ensure_period(s: &str) -> String {
+    let t = s.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    if t.ends_with('.') || t.ends_with('!') || t.ends_with('?') {
+        t.to_string()
+    } else {
+        format!("{}.", t)
+    }
+}
+
+fn lowercase_first_or_keep(s: String) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) if c.is_uppercase() => {
+            let rest: String = chars.collect();
+            if rest.chars().next().map_or(false, |n| n.is_uppercase()) {
+                // Keep acronyms like SQLite / API / HTTP
+                s
+            } else {
+                format!("{}{}", c.to_lowercase(), rest)
+            }
+        }
+        _ => s,
+    }
 }

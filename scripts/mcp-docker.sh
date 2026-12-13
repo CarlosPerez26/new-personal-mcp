@@ -8,7 +8,11 @@ fi
 
 REPO_PATH="$(cd "$1" && pwd)"
 TOOL="$2"
-ARGS_JSON="${3:-{}}"
+if [ "$#" -ge 3 ]; then
+  ARGS_JSON="$3"
+else
+  ARGS_JSON="{}"
+fi
 
 exec docker run --rm \
   --user "$(id -u):$(id -g)" \
