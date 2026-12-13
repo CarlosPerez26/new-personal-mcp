@@ -74,7 +74,7 @@ pub fn extract_file_blocks(repo_root: &Path, rel_path: &str) -> Result<FileBlock
     let mut unresolved = Vec::new();
     let blocks = match ext.as_str() {
         "svelte" => extract_svelte_blocks(&lines, &mut unresolved),
-        "ts" | "js" | "mts" | "cts" | "rs" | "go" => {
+        "ts" | "tsx" | "js" | "jsx" | "mts" | "cts" | "rs" | "go" => {
             extract_brace_blocks(&lines, &ext, &mut unresolved)
         }
         "py" => extract_python_blocks(&lines),

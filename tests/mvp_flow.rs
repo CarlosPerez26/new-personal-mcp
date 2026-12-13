@@ -498,6 +498,61 @@ fn tampered_events_jsonl_with_path_traversal_does_not_escape_repo() {
     assert!(!stale_list.is_empty());
 }
 
+#[test]
+fn inspect_blocks_uses_evidence_collected_supports_tsx_and_paginates() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("src/Button.tsx"),
+        "export function Button() {\n  return <button>Click</button>;\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/Card.jsx"),
+        "export function Card() {\n  return <div />;\n}\n",
+    )
+    .unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    // Page 1: max_files=1 -> 1 inspected, 1 omitted, has_more=true, status=evidence_collected
+    let page1 = dispatch_tool(
+        "inspect_blocks",
+        &json!({ "repo_path": repo_str, "max_files": 1, "offset": 0 }),
+    )
+    .unwrap();
+    assert_eq!(page1.data["files_inspected"], 1);
+    assert_eq!(page1.data["total_candidate_files"], 2);
+    assert_eq!(page1.data["omitted_files"], 1);
+    assert_eq!(page1.data["has_more"], true);
+    assert_eq!(page1.data["next_offset"], 1);
+    assert_eq!(
+        page1.next_steps[0].suggested_args["status"],
+        "evidence_collected"
+    );
+
+    // Page 2: offset=1 -> remaining file inspected, has_more=false
+    let page2 = dispatch_tool(
+        "inspect_blocks",
+        &json!({ "repo_path": repo_str, "max_files": 1, "offset": 1 }),
+    )
+    .unwrap();
+    assert_eq!(page2.data["files_inspected"], 1);
+    assert_eq!(page2.data["omitted_files"], 0);
+    assert_eq!(page2.data["has_more"], false);
+
+    // Verify TSX extraction specifically
+    let tsx = dispatch_tool(
+        "inspect_blocks",
+        &json!({ "repo_path": repo_str, "file_path": "src/Button.tsx" }),
+    )
+    .unwrap();
+    assert_eq!(tsx.data["files"][0]["blocks"][0]["symbol"], "Button");
+}
+
+
 
 
 

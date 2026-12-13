@@ -62,7 +62,9 @@ pub fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "repo_path": { "type": "string" },
-                    "file_path": { "type": "string", "description": "Archivo relativo a inspeccionar; si se omite, extrae bloques de todos los archivos fuente." }
+                    "file_path": { "type": "string", "description": "Archivo relativo a inspeccionar; si se omite, extrae bloques de todos los archivos fuente." },
+                    "max_files": { "type": "integer", "default": 100, "description": "Límite de archivos fuente por lote cuando se omite file_path" },
+                    "offset": { "type": "integer", "default": 0, "description": "Desplazamiento para paginar lotes en repositorios grandes" }
                 },
                 "required": ["repo_path"]
             }
@@ -373,8 +375,15 @@ fn handle_inspect_blocks(args: &Value) -> Result<ToolEnvelope, String> {
     let git_ref = current_git_ref(repo_root);
 
     let file_path_opt = args.get("file_path").and_then(|v| v.as_str());
+    let max_files = args.get("max_files").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
+    let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+
     let mut reports = Vec::new();
     let mut warnings = Vec::new();
+    let mut total_candidate_files = 1usize;
+    let mut omitted_files = 0usize;
+    let mut has_more = false;
+    let mut next_offset: Option<usize> = None;
 
     if let Some(fp) = file_path_opt {
         let rep = extract_file_blocks(repo_root, fp)?;
@@ -383,14 +392,31 @@ fn handle_inspect_blocks(args: &Value) -> Result<ToolEnvelope, String> {
         }
         reports.push(rep);
     } else {
-        let scan = run_panoramic_scan(&profile, 500, true)?;
-        for f in &scan.files {
-            if f.role_hint == "manifest"
-                || f.role_hint == "documentation"
-                || crate::blocks::is_framework_or_config_file(&f.path)
-            {
-                continue;
-            }
+        let scan = run_panoramic_scan(&profile, 10_000, true)?;
+        let candidates: Vec<_> = scan
+            .files
+            .into_iter()
+            .filter(|f| {
+                f.role_hint != "manifest"
+                    && f.role_hint != "documentation"
+                    && !crate::blocks::is_framework_or_config_file(&f.path)
+            })
+            .collect();
+
+        total_candidate_files = candidates.len();
+        let start = offset.min(total_candidate_files);
+        let end = start.saturating_add(max_files).min(total_candidate_files);
+        omitted_files = total_candidate_files.saturating_sub(end);
+        has_more = omitted_files > 0;
+        if has_more {
+            next_offset = Some(end);
+            warnings.push(format!(
+                "Inspección parcial: {} archivos omitidos tras offset {} (total candidatos: {}). Usa offset={} para continuar.",
+                omitted_files, start, total_candidate_files, end
+            ));
+        }
+
+        for f in &candidates[start..end] {
             let rep = extract_file_blocks(repo_root, &f.path)?;
             for w in &rep.unresolved {
                 warnings.push(format!("{}: {}", f.path, w));
@@ -404,18 +430,19 @@ fn handle_inspect_blocks(args: &Value) -> Result<ToolEnvelope, String> {
         .iter()
         .find_map(|r| r.blocks.first().map(|b| (r.file_path.clone(), b.clone())));
 
-    let next_steps = if let Some((fp, blk)) = first_hint {
-        vec![NextStep {
+    let mut next_steps = Vec::new();
+    if let Some((fp, blk)) = first_hint {
+        next_steps.push(NextStep {
             tool: "record_claim".into(),
             reason: format!(
-                "Analiza el bloque '{}' (L{}-L{}) de '{}' y registra su ficha completa (block_spec) con parámetros, retorno, lógica, efectos y auditoría.",
+                "Inspecciona el bloque '{}' (L{}-L{}) de '{}' y registra evidencia recolectada (evidence_collected) antes de promoverla a analyzed/verified.",
                 blk.symbol, blk.line_start, blk.line_end, fp
             ),
             suggested_args: json!({
                 "repo_path": profile.repo_path,
                 "dimension": "capabilities",
                 "epistemic_kind": "direct_evidence",
-                "status": "verified",
+                "status": "evidence_collected",
                 "evidence": [{
                     "file_path": fp,
                     "line_start": blk.line_start,
@@ -433,10 +460,19 @@ fn handle_inspect_blocks(args: &Value) -> Result<ToolEnvelope, String> {
                     "failure_recovery": "..."
                 }
             }),
-        }]
-    } else {
-        vec![]
-    };
+        });
+    }
+    if let Some(noff) = next_offset {
+        next_steps.push(NextStep {
+            tool: "inspect_blocks".into(),
+            reason: format!("Continúa extrayendo el siguiente lote desde offset {}.", noff),
+            suggested_args: json!({
+                "repo_path": profile.repo_path,
+                "offset": noff,
+                "max_files": max_files
+            }),
+        });
+    }
 
     Ok(ToolEnvelope {
         ok: true,
@@ -445,6 +481,10 @@ fn handle_inspect_blocks(args: &Value) -> Result<ToolEnvelope, String> {
         git_ref,
         data: json!({
             "files_inspected": reports.len(),
+            "total_candidate_files": total_candidate_files,
+            "omitted_files": omitted_files,
+            "has_more": has_more,
+            "next_offset": next_offset,
             "total_blocks": total_blocks,
             "files": reports
         }),
