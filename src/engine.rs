@@ -1,6 +1,7 @@
+use crate::blocks::extract_file_blocks;
 use crate::git_util::{current_git_ref, sha256_file, sha256_line_range};
 use crate::models::{
-    DiscrepancyInput, EvidenceInput, NextStep, RelationInput, StorageMode, ToolEnvelope,
+    BlockSpec, DiscrepancyInput, EvidenceInput, NextStep, RelationInput, StorageMode, ToolEnvelope,
 };
 use crate::profile::{init_or_load_profile, load_profile_for_repo};
 use crate::scanner::run_panoramic_scan;
@@ -54,8 +55,20 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "inspect_blocks",
+            "description": "Extrae de forma determinista los bloques de código (funciones, métodos, clases, bloques Svelte) de un archivo o de todo el proyecto con líneas exactas y SHA-256.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo_path": { "type": "string" },
+                    "file_path": { "type": "string", "description": "Archivo relativo a inspeccionar; si se omite, extrae bloques de todos los archivos fuente." }
+                },
+                "required": ["repo_path"]
+            }
+        },
+        {
             "name": "record_claim",
-            "description": "Registra evidencia directa y una afirmación canónica (con procedencia, relaciones o discrepancias) en events.jsonl y SQLite.",
+            "description": "Registra evidencia directa y una afirmación canónica por bloque (con ficha block_spec, procedencia, relaciones o discrepancias) en events.jsonl y SQLite.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -67,6 +80,20 @@ pub fn tool_definitions() -> Value {
                     "epistemic_kind": { "type": "string", "enum": ["direct_evidence", "architectural_inference"] },
                     "status": { "type": "string", "enum": ["evidence_collected", "analyzed", "hypothesis_pending", "verified", "stale", "invalidated"] },
                     "confidence": { "type": "number", "default": 0.9 },
+                    "block_spec": {
+                        "type": "object",
+                        "description": "Ficha técnica rigurosa del bloque: responsabilidad, parámetros, retorno, lógica/invariantes, modelo de ejecución, efectos secundarios, recuperación ante fallos y auditoría.",
+                        "properties": {
+                            "responsibility": { "type": "string" },
+                            "inputs": { "type": "string" },
+                            "outputs": { "type": "string" },
+                            "logic_and_invariants": { "type": "string" },
+                            "execution_model": { "type": "string" },
+                            "side_effects": { "type": "string" },
+                            "failure_recovery": { "type": "string" },
+                            "audit_notes": { "type": "string" }
+                        }
+                    },
                     "evidence": {
                         "type": "array",
                         "items": {
@@ -110,6 +137,7 @@ pub fn dispatch_tool(tool_name: &str, args: &Value) -> Result<ToolEnvelope, Stri
         "profile_init" => handle_profile_init(args),
         "context_resume" => handle_context_resume(args),
         "panoramic_scan" => handle_panoramic_scan(args),
+        "inspect_blocks" => handle_inspect_blocks(args),
         "record_claim" => handle_record_claim(args),
         "twin_sync" => handle_twin_sync(args),
         _ => Err(format!("Unknown tool: {}", tool_name)),
@@ -266,18 +294,14 @@ fn handle_panoramic_scan(args: &Value) -> Result<ToolEnvelope, String> {
 
     let next_steps = if let Some(target) = &first_target {
         vec![NextStep {
-            tool: "record_claim".into(),
+            tool: "inspect_blocks".into(),
             reason: format!(
-                "Inspecciona '{}' y registra evidencia directa antes de pasar a comprensión arquitectónica.",
+                "Extrae los bloques sintácticos de '{}' (o omite file_path para extraer todos) antes de documentar cada bloque con record_claim.",
                 target
             ),
             suggested_args: json!({
                 "repo_path": profile.repo_path,
-                "session_id": session_id,
-                "dimension": "capabilities",
-                "epistemic_kind": "direct_evidence",
-                "status": "evidence_collected",
-                "evidence": [{ "file_path": target, "line_start": 1, "line_end": 50, "summary": "..." }]
+                "file_path": target
             }),
         }]
     } else {
@@ -311,6 +335,90 @@ fn handle_panoramic_scan(args: &Value) -> Result<ToolEnvelope, String> {
         } else {
             vec![format!("{} elementos no resueltos en el escaneo.", report.unresolved.len())]
         },
+    })
+}
+
+fn handle_inspect_blocks(args: &Value) -> Result<ToolEnvelope, String> {
+    let repo_path_str = require_str(args, "repo_path")?;
+    let profile = load_profile_for_repo(Path::new(repo_path_str))?;
+    let repo_root = Path::new(&profile.repo_path);
+    let git_ref = current_git_ref(repo_root);
+
+    let file_path_opt = args.get("file_path").and_then(|v| v.as_str());
+    let mut reports = Vec::new();
+    let mut warnings = Vec::new();
+
+    if let Some(fp) = file_path_opt {
+        let rep = extract_file_blocks(repo_root, fp)?;
+        for w in &rep.unresolved {
+            warnings.push(format!("{}: {}", fp, w));
+        }
+        reports.push(rep);
+    } else {
+        let scan = run_panoramic_scan(&profile, 500, true)?;
+        for f in &scan.files {
+            if f.role_hint == "manifest" || f.role_hint == "documentation" || f.path.starts_with('.') {
+                continue;
+            }
+            let rep = extract_file_blocks(repo_root, &f.path)?;
+            for w in &rep.unresolved {
+                warnings.push(format!("{}: {}", f.path, w));
+            }
+            reports.push(rep);
+        }
+    }
+
+    let total_blocks: usize = reports.iter().map(|r| r.blocks.len()).sum();
+    let first_hint = reports
+        .iter()
+        .find_map(|r| r.blocks.first().map(|b| (r.file_path.clone(), b.clone())));
+
+    let next_steps = if let Some((fp, blk)) = first_hint {
+        vec![NextStep {
+            tool: "record_claim".into(),
+            reason: format!(
+                "Analiza el bloque '{}' (L{}-L{}) de '{}' y registra su ficha completa (block_spec) con parámetros, retorno, lógica, efectos y auditoría.",
+                blk.symbol, blk.line_start, blk.line_end, fp
+            ),
+            suggested_args: json!({
+                "repo_path": profile.repo_path,
+                "dimension": "capabilities",
+                "epistemic_kind": "direct_evidence",
+                "status": "verified",
+                "evidence": [{
+                    "file_path": fp,
+                    "line_start": blk.line_start,
+                    "line_end": blk.line_end,
+                    "symbol": blk.symbol,
+                    "summary": "..."
+                }],
+                "block_spec": {
+                    "responsibility": "...",
+                    "inputs": "...",
+                    "outputs": "...",
+                    "logic_and_invariants": "...",
+                    "execution_model": "sync",
+                    "side_effects": "...",
+                    "failure_recovery": "..."
+                }
+            }),
+        }]
+    } else {
+        vec![]
+    };
+
+    Ok(ToolEnvelope {
+        ok: true,
+        tool: "inspect_blocks".into(),
+        project_id: profile.project_id,
+        git_ref,
+        data: json!({
+            "files_inspected": reports.len(),
+            "total_blocks": total_blocks,
+            "files": reports
+        }),
+        next_steps,
+        warnings,
     })
 }
 
@@ -373,6 +481,14 @@ fn handle_record_claim(args: &Value) -> Result<ToolEnvelope, String> {
         evidence_ids.push(ev_id);
     }
 
+    let block_spec: Option<BlockSpec> = match args.get("block_spec") {
+        Some(v) if !v.is_null() => Some(
+            serde_json::from_value(v.clone())
+                .map_err(|e| format!("Invalid block_spec: {}", e))?,
+        ),
+        _ => None,
+    };
+
     let claim_id = args
         .get("claim_id")
         .and_then(|v| v.as_str())
@@ -390,7 +506,8 @@ fn handle_record_claim(args: &Value) -> Result<ToolEnvelope, String> {
             "epistemic_kind": epistemic_kind,
             "status": status,
             "confidence": confidence,
-            "evidence_ids": evidence_ids
+            "evidence_ids": evidence_ids,
+            "block_spec": block_spec
         }),
         &git_ref,
     )?;

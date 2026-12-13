@@ -1,3 +1,4 @@
+pub mod blocks;
 pub mod engine;
 pub mod git_util;
 pub mod mcp;

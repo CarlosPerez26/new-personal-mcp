@@ -76,7 +76,8 @@ impl KnowledgeStore {
                 status TEXT NOT NULL,
                 confidence REAL NOT NULL,
                 git_ref TEXT NOT NULL,
-                updated_at TEXT NOT NULL
+                updated_at TEXT NOT NULL,
+                block_spec_json TEXT
             );
             CREATE TABLE IF NOT EXISTS claim_evidence (
                 claim_id TEXT NOT NULL,
@@ -128,7 +129,9 @@ impl KnowledgeStore {
             );
             ",
             )
-            .map_err(|e| format!("Failed to init schema: {}", e))
+            .map_err(|e| format!("Failed to init schema: {}", e))?;
+        let _ = self.conn.execute("ALTER TABLE claims ADD COLUMN block_spec_json TEXT", []);
+        Ok(())
     }
 
     fn sync_from_events_if_needed(&mut self, force_rebuild: bool) -> Result<bool, String> {
@@ -342,10 +345,15 @@ impl KnowledgeStore {
                     .unwrap_or("direct_evidence");
                 let status = ev.payload["status"].as_str().unwrap_or("analyzed");
                 let confidence = ev.payload["confidence"].as_f64().unwrap_or(0.8);
+                let block_spec_json = ev
+                    .payload
+                    .get("block_spec")
+                    .filter(|v| !v.is_null())
+                    .map(|v| v.to_string());
                 self.conn
                     .execute(
-                        "INSERT INTO claims (id, dimension, statement, epistemic_kind, status, confidence, git_ref, updated_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                        "INSERT INTO claims (id, dimension, statement, epistemic_kind, status, confidence, git_ref, updated_at, block_spec_json)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                          ON CONFLICT(id) DO UPDATE SET
                            dimension=excluded.dimension,
                            statement=excluded.statement,
@@ -353,7 +361,8 @@ impl KnowledgeStore {
                            status=excluded.status,
                            confidence=excluded.confidence,
                            git_ref=excluded.git_ref,
-                           updated_at=excluded.updated_at",
+                           updated_at=excluded.updated_at,
+                           block_spec_json=COALESCE(excluded.block_spec_json, claims.block_spec_json)",
                         params![
                             ev.entity_id,
                             dimension,
@@ -362,7 +371,8 @@ impl KnowledgeStore {
                             status,
                             confidence,
                             ev.git_ref,
-                            ev.ts
+                            ev.ts,
+                            block_spec_json
                         ],
                     )
                     .map_err(|e| format!("Failed to apply claim event: {}", e))?;
@@ -648,7 +658,7 @@ impl KnowledgeStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT DISTINCT c.id, c.dimension, c.statement, c.epistemic_kind, c.status, c.confidence, e.line_start, e.line_end, e.symbol, e.block_sha256, e.summary
+                "SELECT DISTINCT c.id, c.dimension, c.statement, c.epistemic_kind, c.status, c.confidence, e.id, e.line_start, e.line_end, e.symbol, e.block_sha256, e.summary, c.block_spec_json
                  FROM claims c
                  JOIN claim_evidence ce ON ce.claim_id = c.id
                  JOIN evidence e ON e.id = ce.evidence_id
@@ -657,26 +667,69 @@ impl KnowledgeStore {
             )
             .map_err(|e| format!("claims_for_file query error: {}", e))?;
 
-        let rows = stmt
+        let raw_rows: Vec<(String, String, String, String, String, f64, String, Option<i64>, Option<i64>, Option<String>, Option<String>, String, Option<String>)> = stmt
             .query_map(params![file_path], |r| {
-                Ok(json!({
-                    "claim_id": r.get::<_, String>(0)?,
-                    "dimension": r.get::<_, String>(1)?,
-                    "statement": r.get::<_, String>(2)?,
-                    "epistemic_kind": r.get::<_, String>(3)?,
-                    "status": r.get::<_, String>(4)?,
-                    "confidence": r.get::<_, f64>(5)?,
-                    "line_start": r.get::<_, Option<i64>>(6)?,
-                    "line_end": r.get::<_, Option<i64>>(7)?,
-                    "symbol": r.get::<_, Option<String>>(8)?,
-                    "block_sha256": r.get::<_, Option<String>>(9)?,
-                    "evidence_summary": r.get::<_, String>(10)?,
-                }))
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                    r.get(11)?,
+                    r.get(12)?,
+                ))
             })
             .map_err(|e| format!("claims_for_file map error: {}", e))?
             .filter_map(|r| r.ok())
             .collect();
+        drop(stmt);
 
-        Ok(rows)
+        let mut out = Vec::new();
+        for (cid, dim, statement, ekind, status, conf, ev_id, ls, le, sym, bsha, ev_sum, spec_str) in raw_rows {
+            let block_spec: Value = spec_str
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or(Value::Null);
+
+            let mut rstmt = self
+                .conn
+                .prepare("SELECT from_ref, to_ref, epistemic_origin, semantic_type FROM relations WHERE evidence_id = ?1")
+                .map_err(|e| format!("relations query error: {}", e))?;
+            let rels: Vec<Value> = rstmt
+                .query_map(params![ev_id], |r| {
+                    Ok(json!({
+                        "from_ref": r.get::<_, String>(0)?,
+                        "to_ref": r.get::<_, String>(1)?,
+                        "epistemic_origin": r.get::<_, String>(2)?,
+                        "semantic_type": r.get::<_, String>(3)?,
+                    }))
+                })
+                .map_err(|e| format!("relations map error: {}", e))?
+                .filter_map(|r| r.ok())
+                .collect();
+
+            out.push(json!({
+                "claim_id": cid,
+                "dimension": dim,
+                "statement": statement,
+                "epistemic_kind": ekind,
+                "status": status,
+                "confidence": conf,
+                "line_start": ls,
+                "line_end": le,
+                "symbol": sym,
+                "block_sha256": bsha,
+                "evidence_summary": ev_sum,
+                "block_spec": block_spec,
+                "relations": rels,
+            }));
+        }
+
+        Ok(out)
     }
 }

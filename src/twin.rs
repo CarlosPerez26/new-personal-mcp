@@ -104,19 +104,84 @@ pub fn sync_twin(
             let ev_sum = c["evidence_summary"].as_str().unwrap_or("").trim();
 
             md.push_str(&format!("### `{}` (`L{}-L{}`)\n\n", sym, ls, le));
-            md.push_str(&format!(
-                "Dentro de la dimensión `{}` ({} líneas {}-{}), {} La evidencia directa observada en la implementación muestra que {}\n\n",
-                dim,
-                sym,
-                ls,
-                le,
-                ensure_period(stmt),
-                lowercase_first_or_keep(ensure_period(ev_sum))
-            ));
-            md.push_str(&format!(
-                "En el plano de auditoría, esta unidad corresponde a la afirmación canónica `{}` con naturaleza epistémica `{}` y estado actual `{}`, anclada al bloque mediante el hash SHA-256 `{}`.\n\n",
-                cid, ekind, status, bsha
-            ));
+
+            let spec = c.get("block_spec").filter(|v| v.is_object());
+            if let Some(sp) = spec {
+                let resp = sp["responsibility"].as_str().unwrap_or(stmt).trim();
+                let inputs = sp["inputs"].as_str().unwrap_or("").trim();
+                let outputs = sp["outputs"].as_str().unwrap_or("").trim();
+                let logic = sp["logic_and_invariants"].as_str().unwrap_or("").trim();
+                let exec_model = sp["execution_model"].as_str().unwrap_or("sync").trim();
+                let side_effects = sp["side_effects"].as_str().unwrap_or("").trim();
+                let failure_rec = sp["failure_recovery"].as_str().unwrap_or("").trim();
+                let audit_notes = sp["audit_notes"].as_str().unwrap_or("").trim();
+
+                md.push_str(&format!(
+                    "Dentro de la dimensión `{}` (bloque `{}` en las líneas {}-{}), {} En cuanto a su contrato de entrada y salida, espera {} y devuelve {}\n\n",
+                    dim,
+                    sym,
+                    ls,
+                    le,
+                    ensure_period(resp),
+                    lowercase_first_or_keep(inputs.to_string()),
+                    lowercase_first_or_keep(ensure_period(outputs))
+                ));
+
+                md.push_str(&format!(
+                    "Respecto a su lógica e invariantes, {} Opera bajo un modelo de ejecución `{}`, produciendo como efectos secundarios {} Frente a condiciones de error, {} La evidencia directa observada confirma que {}\n\n",
+                    ensure_period(logic),
+                    exec_model,
+                    lowercase_first_or_keep(ensure_period(side_effects)),
+                    lowercase_first_or_keep(ensure_period(failure_rec)),
+                    lowercase_first_or_keep(ensure_period(ev_sum))
+                ));
+
+                if let Some(rels) = c.get("relations").and_then(|v| v.as_array()) {
+                    if !rels.is_empty() {
+                        let rel_phrases: Vec<String> = rels
+                            .iter()
+                            .map(|r| {
+                                format!(
+                                    "`{}` → `{}` (`{}` / `{}`)",
+                                    r["from_ref"].as_str().unwrap_or(""),
+                                    r["to_ref"].as_str().unwrap_or(""),
+                                    r["semantic_type"].as_str().unwrap_or(""),
+                                    r["epistemic_origin"].as_str().unwrap_or("")
+                                )
+                            })
+                            .collect();
+                        md.push_str(&format!(
+                            "Sus dependencias trazadas conectan {}.\n\n",
+                            rel_phrases.join(", ")
+                        ));
+                    }
+                }
+
+                let audit_tail = if audit_notes.is_empty() {
+                    String::new()
+                } else {
+                    format!(" Como observación de auditoría adicional: {}", ensure_period(audit_notes))
+                };
+                md.push_str(&format!(
+                    "En el plano de auditoría, esta unidad corresponde a la afirmación canónica `{}` con naturaleza epistémica `{}` y estado actual `{}`, anclada al bloque mediante el hash SHA-256 `{}`.{}",
+                    cid, ekind, status, bsha, audit_tail
+                ));
+                md.push_str("\n\n");
+            } else {
+                md.push_str(&format!(
+                    "Dentro de la dimensión `{}` ({} líneas {}-{}), {} La evidencia directa observada en la implementación muestra que {}\n\n",
+                    dim,
+                    sym,
+                    ls,
+                    le,
+                    ensure_period(stmt),
+                    lowercase_first_or_keep(ensure_period(ev_sum))
+                ));
+                md.push_str(&format!(
+                    "En el plano de auditoría, esta unidad corresponde a la afirmación canónica `{}` con naturaleza epistémica `{}` y estado actual `{}`, anclada al bloque mediante el hash SHA-256 `{}`.\n\n",
+                    cid, ekind, status, bsha
+                ));
+            }
 
             units.push(json!({
                 "claim_id": cid,

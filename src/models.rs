@@ -68,6 +68,18 @@ pub struct EvidenceInput {
     pub analyzer: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BlockSpec {
+    pub responsibility: String,
+    pub inputs: String,
+    pub outputs: String,
+    pub logic_and_invariants: String,
+    pub execution_model: String,
+    pub side_effects: String,
+    pub failure_recovery: String,
+    pub audit_notes: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelationInput {
     pub from_ref: String,

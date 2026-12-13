@@ -1,0 +1,349 @@
+use crate::git_util::{sha256_bytes, sha256_file};
+use serde::Serialize;
+use std::fs;
+use std::path::Path;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExtractedBlock {
+    pub symbol: String,
+    pub kind: String,
+    pub line_start: usize,
+    pub line_end: usize,
+    pub block_sha256: String,
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FileBlocksReport {
+    pub analyzer: String,
+    pub file_path: String,
+    pub file_sha256: String,
+    pub total_lines: usize,
+    pub blocks: Vec<ExtractedBlock>,
+    pub unresolved: Vec<String>,
+}
+
+pub fn extract_file_blocks(repo_root: &Path, rel_path: &str) -> Result<FileBlocksReport, String> {
+    let full = repo_root.join(rel_path);
+    if !full.exists() {
+        return Err(format!("File does not exist: {}", rel_path));
+    }
+    let file_sha256 = sha256_file(&full)?;
+    let content = fs::read_to_string(&full)
+        .map_err(|e| format!("Failed to read {}: {}", rel_path, e))?;
+    let lines: Vec<&str> = content.lines().collect();
+    let total_lines = lines.len();
+
+    let ext = Path::new(rel_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    let mut unresolved = Vec::new();
+    let blocks = match ext.as_str() {
+        "svelte" => extract_svelte_blocks(&lines, &mut unresolved),
+        "ts" | "js" | "mts" | "cts" | "rs" | "go" => {
+            extract_brace_blocks(&lines, &ext, &mut unresolved)
+        }
+        "py" => extract_python_blocks(&lines),
+        _ => {
+            unresolved.push(format!(
+                "Sin extractor sintáctico específico para '.{}'; se reporta el archivo como unidad única.",
+                ext
+            ));
+            if lines.is_empty() {
+                vec![]
+            } else {
+                vec![make_block(&lines, "file_unit", "module", 1, lines.len())]
+            }
+        }
+    };
+
+    Ok(FileBlocksReport {
+        analyzer: "block_extractor_v1".to_string(),
+        file_path: rel_path.to_string(),
+        file_sha256,
+        total_lines,
+        blocks,
+        unresolved,
+    })
+}
+
+fn make_block(lines: &[&str], symbol: &str, kind: &str, start: usize, end: usize) -> ExtractedBlock {
+    let s = start.saturating_sub(1).min(lines.len());
+    let e = end.min(lines.len());
+    let slice = lines[s..e].join("\n");
+    let sig = lines.get(s).copied().unwrap_or("").trim().to_string();
+    ExtractedBlock {
+        symbol: symbol.to_string(),
+        kind: kind.to_string(),
+        line_start: start,
+        line_end: end,
+        block_sha256: sha256_bytes(slice.as_bytes()),
+        signature: sig,
+    }
+}
+
+fn brace_delta(line: &str) -> i32 {
+    let mut delta = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+    let mut prev = '\0';
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if !in_single && !in_double && !in_backtick && c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            break;
+        }
+        if c == '\'' && !in_double && !in_backtick && prev != '\\' {
+            in_single = !in_single;
+        } else if c == '"' && !in_single && !in_backtick && prev != '\\' {
+            in_double = !in_double;
+        } else if c == '`' && !in_single && !in_double && prev != '\\' {
+            in_backtick = !in_backtick;
+        } else if !in_single && !in_double && !in_backtick {
+            if c == '{' {
+                delta += 1;
+            } else if c == '}' {
+                delta -= 1;
+            }
+        }
+        prev = c;
+        i += 1;
+    }
+    delta
+}
+
+fn extract_ident_after(s: &str, prefix: &str) -> Option<String> {
+    let rest = s.strip_prefix(prefix)?.trim_start();
+    let ident: String = rest
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
+        .collect();
+    if ident.is_empty() {
+        None
+    } else {
+        Some(ident)
+    }
+}
+
+fn detect_ts_or_rust_header(trimmed: &str, ext: &str, depth: i32, current_class: Option<&str>) -> Option<(String, String)> {
+    if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*') {
+        return None;
+    }
+
+    if ext == "rs" {
+        if depth == 0 {
+            for (pat, kind) in [
+                ("pub async fn ", "function"),
+                ("async fn ", "function"),
+                ("pub fn ", "function"),
+                ("fn ", "function"),
+                ("pub struct ", "struct"),
+                ("struct ", "struct"),
+                ("pub enum ", "enum"),
+                ("enum ", "enum"),
+                ("impl ", "impl"),
+            ] {
+                if let Some(id) = extract_ident_after(trimmed, pat) {
+                    return Some((id, kind.to_string()));
+                }
+            }
+        }
+        return None;
+    }
+
+    // TypeScript / JavaScript / Go
+    if depth == 0 {
+        for (pat, kind) in [
+            ("export async function ", "function"),
+            ("export function ", "function"),
+            ("async function ", "function"),
+            ("function ", "function"),
+            ("export class ", "class"),
+            ("class ", "class"),
+            ("export interface ", "interface"),
+            ("interface ", "interface"),
+            ("export type ", "type"),
+            ("type ", "type"),
+            ("func ", "function"),
+        ] {
+            if let Some(id) = extract_ident_after(trimmed, pat) {
+                return Some((id, kind.to_string()));
+            }
+        }
+        if trimmed.starts_with("const server = http.createServer") || trimmed.starts_with("export const ") || trimmed.starts_with("const ") {
+            if trimmed.contains("=>") || trimmed.contains("createServer") {
+                let prefix = if trimmed.starts_with("export const ") { "export const " } else { "const " };
+                if let Some(id) = extract_ident_after(trimmed, prefix) {
+                    return Some((id, "function_or_handler".to_string()));
+                }
+            }
+        }
+    } else if depth == 1 {
+        if let Some(cls) = current_class {
+            // Class method like: createTable(input: ...): TableDef {
+            let clean = trimmed
+                .strip_prefix("private ")
+                .or_else(|| trimmed.strip_prefix("public "))
+                .or_else(|| trimmed.strip_prefix("protected "))
+                .unwrap_or(trimmed);
+            let clean = clean.strip_prefix("async ").unwrap_or(clean);
+            if clean.contains('(') && trimmed.ends_with('{') && !clean.starts_with("if") && !clean.starts_with("for") && !clean.starts_with("while") && !clean.starts_with("switch") {
+                let method_name: String = clean
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if !method_name.is_empty() {
+                    return Some((format!("{}.{}", cls, method_name), "method".to_string()));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn extract_brace_blocks(lines: &[&str], ext: &str, unresolved: &mut Vec<String>) -> Vec<ExtractedBlock> {
+    let mut blocks = Vec::new();
+    let mut depth = 0i32;
+    let mut current_class: Option<(String, i32)> = None;
+    let mut active_block: Option<(String, String, usize, i32)> = None;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = line.trim();
+        let delta = brace_delta(line);
+
+        if active_block.is_none() {
+            let cls_name = current_class.as_ref().map(|(n, _)| n.as_str());
+            if let Some((sym, kind)) = detect_ts_or_rust_header(trimmed, ext, depth, cls_name) {
+                if kind == "class" || kind == "impl" {
+                    current_class = Some((sym.clone(), depth));
+                    // Also record class/interface/type header or wait for methods
+                    if !trimmed.contains('{') || delta == 0 {
+                        blocks.push(make_block(lines, &sym, &kind, line_no, line_no));
+                    }
+                } else if trimmed.contains('{') && delta == 0 && trimmed.contains('}') {
+                    blocks.push(make_block(lines, &sym, &kind, line_no, line_no));
+                } else if trimmed.contains('{') {
+                    active_block = Some((sym, kind, line_no, depth));
+                } else {
+                    // Single-line type alias or signature
+                    blocks.push(make_block(lines, &sym, &kind, line_no, line_no));
+                }
+            }
+        }
+
+        depth += delta;
+
+        if let Some((ref sym, ref kind, start_line, start_depth)) = active_block {
+            if depth <= start_depth {
+                blocks.push(make_block(lines, sym, kind, start_line, line_no));
+                active_block = None;
+            }
+        }
+
+        if let Some((_, cls_depth)) = &current_class {
+            if depth <= *cls_depth {
+                current_class = None;
+            }
+        }
+    }
+
+    if let Some((sym, kind, start_line, _)) = active_block {
+        unresolved.push(format!("Bloque '{}' ({}) no cerró llaves antes de EOF.", sym, kind));
+        blocks.push(make_block(lines, &sym, &kind, start_line, lines.len()));
+    }
+
+    blocks
+}
+
+fn extract_svelte_blocks(lines: &[&str], unresolved: &mut Vec<String>) -> Vec<ExtractedBlock> {
+    let mut blocks = Vec::new();
+    let mut script_start = None;
+    let mut script_end = None;
+    let mut style_start = None;
+    let mut style_end = None;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        let ln = idx + 1;
+        if t.starts_with("<script") && script_start.is_none() {
+            script_start = Some(ln);
+        } else if t.starts_with("</script>") && script_start.is_some() && script_end.is_none() {
+            script_end = Some(ln);
+        } else if t.starts_with("<style") && style_start.is_none() {
+            style_start = Some(ln);
+        } else if t.starts_with("</style>") && style_start.is_some() && style_end.is_none() {
+            style_end = Some(ln);
+        }
+    }
+
+    if let (Some(ss), Some(se)) = (script_start, script_end) {
+        if se > ss + 1 {
+            let inner = &lines[ss..se - 1];
+            let mut inner_blocks = extract_brace_blocks(inner, "ts", unresolved);
+            if inner_blocks.is_empty() {
+                blocks.push(make_block(lines, "script_state", "script_block", ss, se));
+            } else {
+                for b in &mut inner_blocks {
+                    b.line_start += ss;
+                    b.line_end += ss;
+                }
+                blocks.extend(inner_blocks);
+            }
+        }
+    }
+
+    let tpl_start = script_end.map(|e| e + 1).unwrap_or(1);
+    let tpl_end = style_start.map(|s| s.saturating_sub(1)).unwrap_or(lines.len());
+    if tpl_start <= tpl_end && tpl_start <= lines.len() {
+        let has_content = lines[tpl_start - 1..tpl_end.min(lines.len())]
+            .iter()
+            .any(|l| !l.trim().is_empty());
+        if has_content {
+            blocks.push(make_block(
+                lines,
+                "svelte_template",
+                "template_block",
+                tpl_start,
+                tpl_end.min(lines.len()),
+            ));
+        }
+    }
+
+    if let (Some(sts), Some(ste)) = (style_start, style_end) {
+        blocks.push(make_block(lines, "svelte_style", "style_block", sts, ste));
+    }
+
+    blocks
+}
+
+fn extract_python_blocks(lines: &[&str]) -> Vec<ExtractedBlock> {
+    let mut blocks = Vec::new();
+    let mut starts: Vec<(String, String, usize)> = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let t = line.trim_start();
+        if line.len() == t.len() {
+            for (pat, kind) in [("async def ", "function"), ("def ", "function"), ("class ", "class")] {
+                if let Some(id) = extract_ident_after(t, pat) {
+                    starts.push((id, kind.to_string(), idx + 1));
+                }
+            }
+        }
+    }
+    for i in 0..starts.len() {
+        let (sym, kind, start) = &starts[i];
+        let end = if i + 1 < starts.len() {
+            starts[i + 1].2 - 1
+        } else {
+            lines.len()
+        };
+        blocks.push(make_block(lines, sym, kind, *start, end));
+    }
+    blocks
+}

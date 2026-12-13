@@ -47,7 +47,7 @@ fn end_to_end_mvp_flow_drift_and_rebuild() {
     )
     .expect("panoramic_scan failed");
     assert!(scan_res.ok);
-    assert_eq!(scan_res.next_steps[0].tool, "record_claim");
+    assert_eq!(scan_res.next_steps[0].tool, "inspect_blocks");
     let total_files = scan_res.data["total_scanned_files"].as_u64().unwrap();
     assert!(total_files >= 2);
 
@@ -140,7 +140,70 @@ fn mcp_jsonrpc_initialize_and_tools_list() {
     let list_req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
     let list_resp = handle_jsonrpc_message(list_req).expect("should return tools list");
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 5);
+    assert_eq!(tools.len(), 6);
+}
+
+#[test]
+fn inspect_blocks_and_rigorous_block_spec_prose() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("src/math.ts"),
+        "export function sum(a: number, b: number): number {\n  return a + b;\n}\n",
+    )
+    .unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let blocks_res = dispatch_tool(
+        "inspect_blocks",
+        &json!({ "repo_path": repo_str, "file_path": "src/math.ts" }),
+    )
+    .unwrap();
+    let blocks = blocks_res.data["files"][0]["blocks"].as_array().unwrap();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0]["symbol"], "sum");
+    assert_eq!(blocks[0]["line_start"], 1);
+    assert_eq!(blocks[0]["line_end"], 3);
+
+    dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "dimension": "capabilities",
+            "statement": "Suma dos números.",
+            "epistemic_kind": "direct_evidence",
+            "status": "verified",
+            "evidence": [{
+                "file_path": "src/math.ts",
+                "line_start": 1,
+                "line_end": 3,
+                "symbol": "sum",
+                "summary": "Retorna a + b"
+            }],
+            "block_spec": {
+                "responsibility": "Calcula la suma aritmética de dos valores numéricos.",
+                "inputs": "dos parámetros numéricos obligatorios (a y b)",
+                "outputs": "un número correspondiente a la adición.",
+                "logic_and_invariants": "Opera directamente sin validaciones adicionales de NaN o desbordamiento.",
+                "execution_model": "sync",
+                "side_effects": "ninguno; función pura sin I/O.",
+                "failure_recovery": "no implementa manejo de errores ni valores por defecto."
+            }
+        }),
+    )
+    .unwrap();
+
+    dispatch_tool(
+        "twin_sync",
+        &json!({ "repo_path": repo_str, "target_file": "src/math.ts" }),
+    )
+    .unwrap();
+    let md = fs::read_to_string(repo.join("src/math.ts.md")).unwrap();
+    assert!(md.contains("Calcula la suma aritmética"));
+    assert!(md.contains("dos parámetros numéricos obligatorios"));
+    assert!(md.contains("modelo de ejecución `sync`"));
 }
 
 #[test]
