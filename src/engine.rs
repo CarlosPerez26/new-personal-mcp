@@ -862,56 +862,36 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
     }
 
     // Build bounded cross-file AST index (seed_files first + AST-supported repo files up to max_scan_files)
-    let is_ast_ext = |p: &str| -> bool {
-        Path::new(p)
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| {
-                matches!(
-                    e.to_ascii_lowercase().as_str(),
-                    "rs" | "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "go"
-                )
-            })
-            .unwrap_or(false)
-    };
     let mut seed_vec: Vec<String> = seed_files.iter().cloned().collect();
     seed_vec.sort();
     let mut ast_scan_truncated = false;
     let mut ast_files_omitted: usize = 0;
-    if seed_vec.len() > max_scan_files {
-        ast_files_omitted += seed_vec.len() - max_scan_files;
-        seed_vec.truncate(max_scan_files);
-        ast_scan_truncated = true;
-    }
-    let mut scan_files: Vec<String> = seed_vec;
-    let mut scan_set: HashSet<String> = scan_files.iter().cloned().collect();
-
     let mut scan_warnings: Vec<String> = Vec::new();
-    match run_panoramic_scan(&profile, usize::MAX, true) {
-        Ok(scan) => {
-            let mut extra_ast: Vec<String> = scan
-                .files
-                .into_iter()
-                .map(|sf| sf.path)
-                .filter(|p| is_ast_ext(p) && !scan_set.contains(p))
-                .collect();
-            extra_ast.sort();
-            for p in extra_ast {
-                if scan_files.len() >= max_scan_files {
-                    ast_scan_truncated = true;
-                    ast_files_omitted += 1;
-                } else if scan_set.insert(p.clone()) {
-                    scan_files.push(p);
+    let scan_files: Vec<String> =
+        match crate::scanner::enumerate_ast_candidates(&profile, &seed_vec, max_scan_files) {
+            Ok(enum_res) => {
+                ast_scan_truncated = enum_res.truncated;
+                ast_files_omitted = enum_res.omitted_ast;
+                for u in enum_res.unresolved {
+                    scan_warnings.push(format!("Incidencia en enumeración AST: {}", u));
                 }
+                enum_res.files
             }
-        }
-        Err(e) => {
-            scan_warnings.push(format!("Error al escanear archivos AST del repositorio: {}", e));
-        }
-    }
+            Err(e) => {
+                scan_warnings.push(format!("Error al enumerar archivos AST del repositorio: {}", e));
+                if seed_vec.len() > max_scan_files {
+                    ast_scan_truncated = true;
+                    ast_files_omitted = seed_vec.len() - max_scan_files;
+                    seed_vec.truncate(max_scan_files);
+                }
+                seed_vec
+            }
+        };
     let ast_files_scanned = scan_files.len();
 
     let mut all_symbol_pairs: Vec<(String, String)> = Vec::new();
+    let mut symbol_visibility: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::new();
     let mut raw_static_refs: Vec<crate::ast::StaticReference> = Vec::new();
     let mut imports_by_file: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
@@ -919,12 +899,21 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
         String,
         Vec<(String, Vec<crate::ast::ImportBinding>)>,
     > = std::collections::HashMap::new();
+    let mut reexports_by_file: std::collections::HashMap<
+        String,
+        Vec<(String, Vec<crate::ast::ImportBinding>)>,
+    > = std::collections::HashMap::new();
     let mut go_package_by_file: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
+    let mut go_imports_by_file: std::collections::HashMap<
+        String,
+        Vec<(String, Vec<crate::ast::ImportBinding>)>,
+    > = std::collections::HashMap::new();
 
     for sf in &scan_files {
         if let Ok(rep) = extract_file_blocks(repo_root, sf) {
             for b in rep.blocks {
+                symbol_visibility.insert(b.symbol_identity.clone(), b.visibility);
                 all_symbol_pairs.push((b.symbol, b.symbol_identity));
             }
             for sr in &rep.static_references {
@@ -933,12 +922,22 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
                         .entry(sf.clone())
                         .or_default()
                         .push(sr.to_ref.clone());
-                    if !sr.import_bindings.is_empty() {
+                    if sf.ends_with(".go") {
+                        go_imports_by_file
+                            .entry(sf.clone())
+                            .or_default()
+                            .push((sr.to_ref.clone(), sr.import_bindings.clone()));
+                    } else if !sr.import_bindings.is_empty() {
                         ts_bindings_by_file
                             .entry(sf.clone())
                             .or_default()
                             .push((sr.to_ref.clone(), sr.import_bindings.clone()));
                     }
+                } else if sr.semantic_type == "reexports" {
+                    reexports_by_file
+                        .entry(sf.clone())
+                        .or_default()
+                        .push((sr.to_ref.clone(), sr.import_bindings.clone()));
                 } else if sr.semantic_type == "package_decl" {
                     go_package_by_file.insert(sf.clone(), sr.to_ref.clone());
                 }
@@ -1034,8 +1033,84 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
         false
     };
 
+    fn resolve_ts_exported_in_file(
+        target_file: &str,
+        wanted_name: &str,
+        is_default: bool,
+        all_symbol_pairs: &[(String, String)],
+        symbol_visibility: &std::collections::HashMap<String, Option<String>>,
+        reexports_by_file: &std::collections::HashMap<
+            String,
+            Vec<(String, Vec<crate::ast::ImportBinding>)>,
+        >,
+        ts_module_matches_file: &dyn Fn(&str, &str, &str) -> bool,
+        visited: &mut std::collections::HashSet<String>,
+    ) -> Vec<String> {
+        if !visited.insert(target_file.to_string()) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (sym, id) in all_symbol_pairs {
+            let tf = id.split("::").next().unwrap_or("");
+            if tf != target_file {
+                continue;
+            }
+            let vis = symbol_visibility.get(id).and_then(|v| v.as_deref());
+            if is_default {
+                if vis == Some("export_default") {
+                    out.push(id.clone());
+                }
+            } else if sym == wanted_name && matches!(vis, Some("export") | Some("export_default")) {
+                out.push(id.clone());
+            }
+        }
+        if let Some(reexps) = reexports_by_file.get(target_file) {
+            let candidate_files: Vec<&str> = all_symbol_pairs
+                .iter()
+                .filter_map(|(_, id)| id.split("::").next())
+                .collect();
+            for (spec, bs) in reexps {
+                let mut next_files: Vec<String> = Vec::new();
+                for cf in &candidate_files {
+                    if ts_module_matches_file(target_file, spec, cf) && !next_files.iter().any(|x| x == *cf) {
+                        next_files.push((*cf).to_string());
+                    }
+                }
+                for nf in next_files {
+                    for b in bs {
+                        if b.is_namespace && b.imported_name == "*" {
+                            out.extend(resolve_ts_exported_in_file(
+                                &nf,
+                                wanted_name,
+                                is_default,
+                                all_symbol_pairs,
+                                symbol_visibility,
+                                reexports_by_file,
+                                ts_module_matches_file,
+                                visited,
+                            ));
+                        } else if !is_default && b.local_alias == wanted_name {
+                            let next_is_def = b.imported_name == "default";
+                            out.extend(resolve_ts_exported_in_file(
+                                &nf,
+                                &b.imported_name,
+                                next_is_def,
+                                all_symbol_pairs,
+                                symbol_visibility,
+                                reexports_by_file,
+                                ts_module_matches_file,
+                                visited,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     for sr in raw_static_refs {
-        if sr.semantic_type == "package_decl" {
+        if sr.semantic_type == "package_decl" || sr.semantic_type == "reexports" {
             continue;
         }
         let (res_status, edge_to) = if let Some(tid) = sr.target_identity {
@@ -1043,26 +1118,39 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
         } else if sr.semantic_type == "calls" {
             let from_file = sr.from_ref.split("::").next().unwrap_or("");
             if is_ts_js_file(from_file) {
-                // Precise TS/JS binding-backed resolution
                 let mut resolved_ts: Option<String> = None;
+                let candidate_files: Vec<&str> = all_symbol_pairs
+                    .iter()
+                    .filter_map(|(_, id)| id.split("::").next())
+                    .collect();
                 if let Some(mod_entries) = ts_bindings_by_file.get(from_file) {
                     if let Some((ns, member)) = sr.to_ref.split_once('.') {
-                        let candidates: Vec<String> = mod_entries
-                            .iter()
-                            .filter(|(_, bs)| {
-                                bs.iter().any(|b| b.is_namespace && b.local_alias == ns)
-                            })
-                            .flat_map(|(spec, _)| {
-                                all_symbol_pairs.iter().filter_map(move |(sym, id)| {
-                                    let tf = id.split("::").next().unwrap_or("");
-                                    if sym == member && ts_module_matches_file(from_file, spec, tf) {
-                                        Some(id.clone())
-                                    } else {
-                                        None
+                        let mut candidates: Vec<String> = Vec::new();
+                        for (spec, bs) in mod_entries {
+                            if bs.iter().any(|b| b.is_namespace && b.local_alias == ns) {
+                                let mut matched_files: Vec<String> = Vec::new();
+                                for cf in &candidate_files {
+                                    if ts_module_matches_file(from_file, spec, cf)
+                                        && !matched_files.iter().any(|x| x == *cf)
+                                    {
+                                        matched_files.push((*cf).to_string());
                                     }
-                                })
-                            })
-                            .collect();
+                                }
+                                for tf in matched_files {
+                                    let mut vis_set = HashSet::new();
+                                    candidates.extend(resolve_ts_exported_in_file(
+                                        &tf,
+                                        member,
+                                        false,
+                                        &all_symbol_pairs,
+                                        &symbol_visibility,
+                                        &reexports_by_file,
+                                        &ts_module_matches_file,
+                                        &mut vis_set,
+                                    ));
+                                }
+                            }
+                        }
                         if candidates.len() == 1 {
                             resolved_ts = Some(candidates[0].clone());
                         }
@@ -1071,13 +1159,27 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
                         for (spec, bs) in mod_entries {
                             for b in bs {
                                 if !b.is_namespace && b.local_alias == sr.to_ref {
-                                    for (sym, id) in &all_symbol_pairs {
-                                        let tf = id.split("::").next().unwrap_or("");
-                                        if sym == &b.imported_name
-                                            && ts_module_matches_file(from_file, spec, tf)
+                                    let mut matched_files: Vec<String> = Vec::new();
+                                    for cf in &candidate_files {
+                                        if ts_module_matches_file(from_file, spec, cf)
+                                            && !matched_files.iter().any(|x| x == *cf)
                                         {
-                                            candidates.push(id.clone());
+                                            matched_files.push((*cf).to_string());
                                         }
+                                    }
+                                    let is_def = b.imported_name == "default";
+                                    for tf in matched_files {
+                                        let mut vis_set = HashSet::new();
+                                        candidates.extend(resolve_ts_exported_in_file(
+                                            &tf,
+                                            &b.imported_name,
+                                            is_def,
+                                            &all_symbol_pairs,
+                                            &symbol_visibility,
+                                            &reexports_by_file,
+                                            &ts_module_matches_file,
+                                            &mut vis_set,
+                                        ));
                                     }
                                 }
                             }
@@ -1100,9 +1202,35 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
                     let ok_evidence = if from_file == to_file {
                         true
                     } else if from_file.ends_with(".go") && to_file.ends_with(".go") {
-                        Path::new(from_file).parent() == Path::new(to_file).parent()
+                        let same_pkg = Path::new(from_file).parent() == Path::new(to_file).parent()
                             && go_package_by_file.get(from_file).is_some()
-                            && go_package_by_file.get(from_file) == go_package_by_file.get(to_file)
+                            && go_package_by_file.get(from_file) == go_package_by_file.get(to_file);
+                        let imported_pkg = if let Some((recv, _)) = sr.to_ref.split_once('.') {
+                            let to_pkg = go_package_by_file.get(to_file).map(|s| s.as_str());
+                            go_imports_by_file
+                                .get(from_file)
+                                .map(|imps| {
+                                    imps.iter().any(|(imp_path, bs)| {
+                                        let imp_stem = Path::new(imp_path)
+                                            .file_name()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or("");
+                                        let alias_matches = bs.iter().any(|b| b.local_alias == recv);
+                                        let stem_matches = imp_stem == recv && bs.is_empty();
+                                        (alias_matches || stem_matches)
+                                            && (to_pkg == Some(imp_stem)
+                                                || Path::new(to_file)
+                                                    .parent()
+                                                    .and_then(|p| p.file_name())
+                                                    .and_then(|s| s.to_str())
+                                                    == Some(imp_stem))
+                                    })
+                                })
+                                .unwrap_or(false)
+                        } else {
+                            false
+                        };
+                        same_pkg || imported_pkg
                     } else {
                         has_rust_cross_file_evidence(from_file, to_file, &sr.to_ref)
                     };

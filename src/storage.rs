@@ -575,19 +575,24 @@ impl KnowledgeStore {
                 if !block_unchanged {
                     if let Some(sym) = &symbol {
                         if let Ok(rep) = extract_file_blocks(repo_root, &file_path) {
-                            for b in rep.blocks {
-                                if b.symbol == *sym || b.symbol.ends_with(&format!(".{}", sym)) {
-                                    if &b.block_sha256 == bsha {
+                            let matching: Vec<_> = rep
+                                .blocks
+                                .into_iter()
+                                .filter(|b| {
+                                    b.symbol == *sym || b.symbol.ends_with(&format!(".{}", sym))
+                                })
+                                .collect();
+                            if matching.len() == 1 {
+                                let b = &matching[0];
+                                if &b.block_sha256 == bsha {
+                                    block_unchanged = true;
+                                } else if let Ok(cur_b_range) = sha256_line_range(
+                                    safe_path,
+                                    b.line_start as u64,
+                                    b.line_end as u64,
+                                ) {
+                                    if &cur_b_range == bsha {
                                         block_unchanged = true;
-                                        break;
-                                    }
-                                    if let Ok(cur_b_range) =
-                                        sha256_line_range(safe_path, b.line_start as u64, b.line_end as u64)
-                                    {
-                                        if &cur_b_range == bsha {
-                                            block_unchanged = true;
-                                            break;
-                                        }
                                     }
                                 }
                             }

@@ -154,3 +154,93 @@ pub fn run_panoramic_scan(
         files,
     })
 }
+
+#[derive(Debug, Clone)]
+pub struct AstEnumeration {
+    pub files: Vec<String>,
+    pub omitted_ast: usize,
+    pub truncated: bool,
+    pub unresolved: Vec<String>,
+}
+
+pub fn is_ast_supported_extension(rel_path: &str) -> bool {
+    Path::new(rel_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "rs" | "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "go"
+            )
+        })
+        .unwrap_or(false)
+}
+
+pub fn enumerate_ast_candidates(
+    profile: &ProjectProfile,
+    seed_files: &[String],
+    max_ast_files: usize,
+) -> Result<AstEnumeration, String> {
+    use std::collections::HashSet;
+
+    let repo_root = Path::new(&profile.repo_path);
+    let mut files: Vec<String> = seed_files.to_vec();
+    files.sort();
+    files.dedup();
+    let mut omitted_ast = 0usize;
+    let mut truncated = false;
+    if files.len() > max_ast_files {
+        omitted_ast += files.len() - max_ast_files;
+        files.truncate(max_ast_files);
+        truncated = true;
+    }
+    let mut seen: HashSet<String> = files.iter().cloned().collect();
+    let mut unresolved = Vec::new();
+
+    let walker = WalkDir::new(repo_root)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            let name = e.file_name().to_string_lossy();
+            !should_skip_dir(&name, &profile.exclude_globs)
+        });
+
+    for entry in walker {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(err) => {
+                unresolved.push(format!("walk_error: {}", err));
+                continue;
+            }
+        };
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let rel = path
+            .strip_prefix(repo_root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .to_string();
+        if !is_ast_supported_extension(&rel) || seen.contains(&rel) {
+            continue;
+        }
+        if files.len() >= max_ast_files {
+            truncated = true;
+            omitted_ast += 1;
+        } else if seen.insert(rel.clone()) {
+            files.push(rel);
+        }
+    }
+
+    Ok(AstEnumeration {
+        files,
+        omitted_ast,
+        truncated,
+        unresolved,
+    })
+}
+

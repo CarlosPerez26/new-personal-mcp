@@ -633,6 +633,24 @@ impl AstAdapter for TypeScriptAstAdapter {
     }
 }
 
+fn ts_visibility(node: Node, source: &str) -> Option<String> {
+    let parent = node.parent()?;
+    if parent.kind() == "export_statement" {
+        let mut cursor = parent.walk();
+        for ch in parent.children(&mut cursor) {
+            if ch.kind() == "default" {
+                return Some("export_default".to_string());
+            }
+        }
+        let raw = node_text(parent, source).trim_start();
+        if raw.starts_with("export default") {
+            return Some("export_default".to_string());
+        }
+        return Some("export".to_string());
+    }
+    None
+}
+
 fn walk_ts(
     node: Node,
     source: &str,
@@ -646,6 +664,7 @@ fn walk_ts(
         "function_declaration" => {
             if let Some(name_node) = node.child_by_field_name("name") {
                 let name = node_text(name_node, source).trim().to_string();
+                let vis = ts_visibility(node, source);
                 units.push(build_unit(
                     node,
                     source,
@@ -655,7 +674,7 @@ fn walk_ts(
                     name,
                     "function",
                     parent_class.map(|s| s.to_string()),
-                    None,
+                    vis,
                     seen,
                 ));
             }
@@ -666,6 +685,7 @@ fn walk_ts(
                 .child_by_field_name("name")
                 .map(|n| node_text(n, source).trim().to_string())
                 .unwrap_or_else(|| "AnonymousClass".into());
+            let vis = ts_visibility(node, source);
             units.push(build_unit(
                 node,
                 source,
@@ -675,7 +695,7 @@ fn walk_ts(
                 cname.clone(),
                 "class",
                 None,
-                None,
+                vis,
                 seen,
             ));
             let mut cursor = node.walk();
@@ -752,6 +772,7 @@ fn walk_ts(
                     {
                         if matches!(v.kind(), "arrow_function" | "function_expression" | "call_expression") {
                             let name = node_text(n, source).trim().to_string();
+                            let vis = ts_visibility(node, source);
                             units.push(build_unit(
                                 node,
                                 source,
@@ -761,7 +782,7 @@ fn walk_ts(
                                 name,
                                 "function",
                                 parent_class.map(|s| s.to_string()),
-                                None,
+                                vis,
                                 seen,
                             ));
                             return;
@@ -881,6 +902,55 @@ fn walk_ts_refs(
                         to_ref: target,
                         epistemic_origin: "static_reference".into(),
                         semantic_type: "imports".into(),
+                        resolution_status: "detected".into(),
+                        target_identity: None,
+                        line: node.start_position().row + 1,
+                        import_bindings: bindings,
+                    });
+                }
+            }
+        }
+        "export_statement" => {
+            if let Some(src) = node.child_by_field_name("source") {
+                let target = node_text(src, source)
+                    .trim_matches(&['\'', '"'][..])
+                    .to_string();
+                let from = enclosing_identity(node, units, rel_path);
+                let mut bindings = Vec::new();
+                let mut ec = node.walk();
+                for ch in node.children(&mut ec) {
+                    if ch.kind() == "export_clause" {
+                        let mut sc = ch.walk();
+                        for spec in ch.children(&mut sc) {
+                            if spec.kind() == "export_specifier" {
+                                if let Some(name_n) = spec.child_by_field_name("name") {
+                                    let orig = node_text(name_n, source).trim().to_string();
+                                    let alias = spec
+                                        .child_by_field_name("alias")
+                                        .map(|a| node_text(a, source).trim().to_string())
+                                        .unwrap_or_else(|| orig.clone());
+                                    bindings.push(ImportBinding {
+                                        imported_name: orig,
+                                        local_alias: alias,
+                                        is_namespace: false,
+                                    });
+                                }
+                            }
+                        }
+                    } else if ch.kind() == "*" || ch.kind() == "namespace_export" {
+                        bindings.push(ImportBinding {
+                            imported_name: "*".into(),
+                            local_alias: "*".into(),
+                            is_namespace: true,
+                        });
+                    }
+                }
+                if dedup.insert((from.clone(), target.clone(), "reexports".into())) {
+                    refs.push(StaticReference {
+                        from_ref: from,
+                        to_ref: target,
+                        epistemic_origin: "static_reference".into(),
+                        semantic_type: "reexports".into(),
                         resolution_status: "detected".into(),
                         target_identity: None,
                         line: node.start_position().row + 1,
@@ -1129,6 +1199,22 @@ fn walk_go_refs(
                     .trim_matches('"')
                     .to_string();
                 let from = enclosing_identity(node, units, rel_path);
+                let mut bindings = Vec::new();
+                if let Some(alias_node) = node.child_by_field_name("name") {
+                    let alias = node_text(alias_node, source).trim().to_string();
+                    let pkg_stem = Path::new(&target)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&target)
+                        .to_string();
+                    if !alias.is_empty() && alias != "." && alias != "_" {
+                        bindings.push(ImportBinding {
+                            imported_name: pkg_stem,
+                            local_alias: alias,
+                            is_namespace: true,
+                        });
+                    }
+                }
                 if dedup.insert((from.clone(), target.clone(), "imports".into())) {
                     refs.push(StaticReference {
                         from_ref: from,
@@ -1138,7 +1224,7 @@ fn walk_go_refs(
                         resolution_status: "detected".into(),
                         target_identity: None,
                         line: node.start_position().row + 1,
-                        import_bindings: Vec::new(),
+                        import_bindings: bindings,
                     });
                 }
             }

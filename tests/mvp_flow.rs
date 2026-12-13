@@ -1399,6 +1399,125 @@ fn go_package_verification_and_cross_package_negative() {
         .any(|n| n["ref"] == "src/pkg/other.go::BetaOnly#function"));
 }
 
+#[test]
+fn typescript_visibility_default_export_and_reexports() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+
+    fs::write(
+        repo.join("src/secret.ts"),
+        "function privateSecret() {}\nexport function realExport() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/defaultMod.ts"),
+        "export default function DefaultHandler() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/extra.ts"),
+        "export function starExported() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/barrel.ts"),
+        "export { realExport } from \"./secret\";\nexport * from \"./extra\";\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/consumer.ts"),
+        r#"import MyDefault from "./defaultMod";
+import { privateSecret } from "./secret";
+import { realExport, starExported } from "./barrel";
+export function consume() {
+  MyDefault();
+  privateSecret();
+  realExport();
+  starExported();
+}
+"#,
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    let exp = dispatch_tool(
+        "expand_context",
+        &json!({
+            "repo_path": repo_str,
+            "target": "src/consumer.ts::consume#function",
+            "direction": "outgoing",
+            "depth": 1
+        }),
+    )
+    .unwrap();
+    let nodes = exp.data["nodes"].as_array().unwrap();
+    assert!(
+        nodes.iter().any(|n| n["ref"] == "src/defaultMod.ts::DefaultHandler#function"),
+        "default import must resolve to export default function"
+    );
+    assert!(
+        nodes.iter().any(|n| n["ref"] == "src/secret.ts::realExport#function"),
+        "named re-export must resolve through barrel.ts"
+    );
+    assert!(
+        nodes.iter().any(|n| n["ref"] == "src/extra.ts::starExported#function"),
+        "star re-export must resolve through barrel.ts"
+    );
+
+    // privateSecret is NOT exported in secret.ts -> must stay 'detected'
+    let unresolved = exp.data["unresolved_refs"].as_array().unwrap();
+    assert!(unresolved.iter().any(|u| u.as_str() == Some("privateSecret")));
+    assert!(!nodes.iter().any(|n| n["ref"] == "src/secret.ts::privateSecret#function"));
+}
+
+#[test]
+fn go_test_package_and_aliased_import_resolution() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src/svc")).unwrap();
+
+    fs::write(
+        repo.join("src/svc/svc.go"),
+        "package svc\nfunc PublicSvc() {}\nfunc UnimportedSvc() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/svc/svc_test.go"),
+        "package svc_test\nimport mySvc \"example.com/app/svc\"\nfunc TestSvc() {\n    mySvc.PublicSvc()\n    UnimportedSvc()\n}\n",
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    let exp = dispatch_tool(
+        "expand_context",
+        &json!({
+            "repo_path": repo_str,
+            "target": "src/svc/svc_test.go::TestSvc#test_case",
+            "direction": "outgoing",
+            "depth": 1
+        }),
+    )
+    .unwrap();
+    let nodes = exp.data["nodes"].as_array().unwrap();
+    assert!(
+        nodes.iter().any(|n| n["ref"] == "src/svc/svc.go::PublicSvc#function"),
+        "aliased import mySvc.PublicSvc() must resolve to svc.go::PublicSvc"
+    );
+    // UnimportedSvc() is in package svc (not svc_test), so bare call without alias must stay 'detected'
+    assert!(exp.data["unresolved_refs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|u| u.as_str() == Some("UnimportedSvc")));
+    assert!(!nodes.iter().any(|n| n["ref"] == "src/svc/svc.go::UnimportedSvc#function"));
+}
+
+
 
 
 
