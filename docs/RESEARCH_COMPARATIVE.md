@@ -42,7 +42,7 @@ Este documento conserva las **fichas técnicas** de los repositorios externos in
 | :--- | :--- |
 | **Declarado (por el autor)** | Modo *"lazy senior dev"* (`lite | full | ultra`) que busca minimizar código nuevo, tokens, costo y tiempo sin sacrificar corrección ni seguridad. |
 | **Implementado (en código/archivos)** | Escalera de 6 pasos en `skills/ponytail/SKILL.md`; marcador `shortcut: <límite>, <cuándo escalar>`; inyección de mapa de símbolos en `SessionStart` (`ponytail-map.js`, timeout 3 s, fail-open, presupuesto 2,000 chars); prioridad de revisión `correct -> safe -> scale -> tested -> fast -> lean`; regla *"No case, no finding"*; loop de PR con subagente fresco por ronda (`ponytail-task-to-pr`); detector de deriva entre copias (`scripts/check-rule-copies.js`). |
-| **Demostrado (ejecutado vs. declarado)** | **Pruebas ejecutadas en esta VM** (`node --test tests/*.test.js`): **272/275** pasaron (1 fallo en `tests/correctness.test.js` por ausencia de `pandas` en la VM; 2 omitidas), verificando hooks, persistencia de modo, mapa por regex y sincronización entre copias. **Benchmarks declarados por el autor** (no reproducidos aquí por requerir API keys): `-53% LOC`, `-45% tokens`, `97% hidden checks` en `benchmarks/README.md`. |
+| **Demostrado (ejecutado vs. declarado)** | **Pruebas ejecutadas en esta VM:** `node --test tests/*.test.js` (**272/275** pasaron; 1 fallo en `tests/correctness.test.js` por ausencia de `pandas` en la VM; 2 omitidas) + `npm test --prefix pi-extension` (**30/30** pasaron), verificando hooks, persistencia de modo, mapa por regex, adaptadores y sincronización entre copias. **Benchmarks declarados por el autor** (no reproducidos aquí por requerir API keys): `-53% LOC`, `-45% tokens`, `-26% costo`, `97% hidden checks` en `benchmarks/results/2026-10-07-agentic.md`. |
 | **Inferido (análisis propio)** | Acompañar reglas de comportamiento con un **mapa estructural ligero en el arranque** orienta la reutilización sin búsquedas previas; exigir un **caso concreto por cada hallazgo** reduce ambigüedad en revisiones. |
 
 ### 2.2 Frontera de responsabilidad
@@ -53,6 +53,47 @@ Este documento conserva las **fichas técnicas** de los repositorios externos in
 | **Dependencias externas** | Node.js, `git` (`git ls-files`, `worktree`), `gh` CLI (`ponytail-task-to-pr`), APIs LLM (solo para `benchmarks/`). |
 | **Supuestos operativos** | El repo cabe dentro de `MAX_FILES=4000` / `3 s` para el mapa; convenciones top-level detectables por regex. |
 | **Límites de autonomía** | `ponytail-task-to-pr` exige `disable-model-invocation: true` y confirmación humana antes de pushear o abrir PR; `ponytail ultra` cuestiona alcance antes de implementar. |
+
+### 2.3 Runtime y ciclo de ejecución (`hooks/`)
+1. **`SessionStart` (`hooks/ponytail-activate.js`):** lee modo por defecto (`getDefaultMode()`), escribe flag atómico (`setMode`), filtra `skills/ponytail/SKILL.md` mediante `ponytail-instructions.js` (`filterSkillBodyForMode`), ejecuta `ponytail-map.js` (timeout 3 s, fail-open) si `mode !== 'review' && PONYTAIL_MAP !== '0'`, verifica `statusLine` en `settings.json` (con `isShellSafe`) y emite salida vía `writeHookOutput`.
+2. **`UserPromptSubmit` (`hooks/ponytail-mode-tracker.js`):** lee `stdin` (eliminando BOM UTF-8, con fallback `setTimeout(..., 1000)` por bloqueo de PowerShell `#443/#790`), detecta `/ponytail [lite|full|ultra|off|default|band]` y frases exactas `stop ponytail` / `normal mode`, actualiza estado y emite confirmación o ruleset según host (en Qoder, que carece de `SessionStart`, inyecta el ruleset en cada turno).
+3. **`SubagentStart` (`hooks/ponytail-subagent.js`):** lee `readMode()`; si está activo, inyecta las mismas instrucciones al subagente. Si existe `PONYTAIL_SUBAGENT_MATCHER`, evalúa `agent_type` dentro de `vm.runInNewContext(..., { timeout: 100 })` (fail-open ante error o timeout).
+
+### 2.4 Anatomía de las capacidades (`skills/`)
+* **`ponytail-review`:** lectura de diff + callers + `README`/deploy para estimar carga; 6 categorías en orden estricto (`Bug -> Risk -> Scale -> Missing test -> Speed -> Lean`); regla *"No case, no finding"*; formato de 4 partes por hallazgo; veredicto sin efectos secundarios.
+* **`ponytail-audit`:** auditoría one-shot de repositorio completo (tope 20 hallazgos, mismo orden de severidad); respeta marcadores `shortcut:` salvo si la carga esperada cruza el límite; sin cambios en disco.
+* **`ponytail-debt`:** escaneo determinista con `git grep --no-index --exclude-standard -nE '(#|//|/[*]) ?(shortcut|ponytail):'`; extrae techo (`ceiling`) y disparador (`upgrade`), etiqueta `no-trigger` si falta disparador; solo escribe si el usuario pide persistir (`PONYTAIL-DEBT.md`).
+* **`ponytail-gain`:** tarjeta one-shot con los promedios publicados del benchmark (`benchmarks/results/2026-10-07-agentic.md`); prohíbe inventar ahorros locales por repo (*Honesty boundary*) y remite a `/ponytail-debt` y `/ponytail-audit`.
+* **`ponytail-task-to-pr`:** `disable-model-invocation: true`; requiere `git` + `gh` + `ponytail-review`; crea worktree + rama; implementa y valida tests/linters; abre PR y ejecuta hasta 10 rondas creando un subagente **sin historial** por ronda, publicando comentarios inline vía `gh api`, manteniendo lista de decisiones rechazadas y dejando abiertos los hilos humanos rechazados.
+
+### 2.5 Adaptadores multi-harness y sincronización
+* **Tres niveles de integración (`docs/agent-portability.md`):**
+  1. *Plugin + Hooks:* Claude Code, Codex, Qoder, Cursor, CodeBuddy, OpenCode/Kilo, Pi/OMP, Hermes (`writeHookOutput` adapta JSON/texto por host: `additionalContext`, `hookSpecificOutput`, `additional_context` + `continue: true`, o stdout plano).
+  2. *Plugin/Extension sin hooks:* Gemini CLI, Qwen Code, Kimi Code, Devin, Antigravity CLI, Grok, Goose (`AGENTS.md` + `skills/`/`commands/`).
+  3. *Instruction-tier:* Windsurf, Cline, Copilot, Zed, Amp, Junie, Jules, etc. (`AGENTS.md` o copias compactas).
+* **Control de deriva (`scripts/check-rule-copies.js`):** compara byte a byte `.cursor/rules/ponytail.mdc`, `.windsurf/rules/ponytail.md`, `.clinerules/ponytail.md`, `.agents/rules/ponytail.md`, `.qoder/rules/ponytail.md`, `.github/copilot-instructions.md` y `.kiro/steering/ponytail.md` contra `AGENTS.md`, además de verificar invariantes textuales entre `SKILL.md` y `AGENTS.md`.
+
+### 2.6 Persistencia y ciclo de modos (`off`, `lite`, `full`, `ultra`)
+* **Resolución de default (`ponytail-config.js`):** `PONYTAIL_DEFAULT_MODE` → `$XDG_CONFIG_HOME/ponytail/config.json` (`~/.config/ponytail/config.json` o `%APPDATA%\ponytail\config.json`) → `'full'`.
+* **Persistencia de sesión (`ponytail-runtime.js`):** `writeModeFlag` crea archivo temporal (`0o600`, `wx`) y ejecuta `fs.renameSync`; `readModeFlag` valida `lstatSync` (`<= 64` bytes) + `O_NOFOLLOW`. En Claude Code escribe en `ponytail-modes/<sha256(CLAUDE_PROJECT_DIR)>` (evita colisión entre repos distintos, pero sesiones paralelas en el mismo repo comparten flag) y en `.ponytail-active` compartido (para statusline y hosts sin proyecto).
+* **Desactivación:** `/ponytail off` o mensaje exacto `stop ponytail` / `normal mode` (evita falsos positivos si aparece dentro de una frase) elimina el flag (`clearMode()`, o escribe `'off'` en Qoder).
+
+### 2.7 Clasificación de pruebas (`tests/` y `pi-extension/test/`)
+* **Hooks, runtime y plataforma (4):** `hooks.test.js` (1,037 líneas), `hooks-windows.test.js`, `hook-stdin-utf8.test.js`, `cursor-hooks.test.js`.
+* **Adaptadores multi-harness (10):** `opencode-plugin.test.js`, `hermes-plugin.test.js`, `qoder-plugin.test.js`, `gemini-extension.test.js`, `copilot-plugin.test.js`, `grok-plugin.test.js`, `kimi-plugin.test.js`, `openclaw-skills.test.js`, `pi-extension/test/extension.test.js`, `pi-extension/test/helpers.test.js`.
+* **Mapa y activación (3):** `map.test.js`, `activation-map.test.js`, `commands.test.js`.
+* **Band / Ledger de telemetría (6):** `band-ledger.test.js`, `band-import.test.js`, `band-import-forks.test.js`, `band-import-ledger-read.test.js`, `band-definition-search.test.js`, `band.test.tsx`.
+* **Configuración, empaquetado y benchmarks (7):** `config-atomic-write.test.js`, `package.test.js`, `package-scripts.test.js`, `uninstall.test.js`, `behavior.test.js`, `correctness.test.js`, `loc.test.js`.
+* **No cubierto por tests:** no ejecuta flujos reales end-to-end contra LLMs (`ponytail-review`, `ponytail-audit`, `ponytail-task-to-pr`), ni hay verificación en CI de `gh` GraphQL; `correctness.test.js` requiere `pandas` instalado en el entorno para su caso CSV.
+
+### 2.8 Benchmarks agénticos (`benchmarks/results/2026-10-07-agentic.md`)
+* **Metodología declarada:** 39 tareas (12 tickets en `full-stack-fastapi-template`, 18 tareas quirúrgicas con *hidden checks*, 6 mini-apps, 3 ejemplos) × 5 runs × 3 brazos (`no skill`, `Ponytail v4.13`, `Ponytail 5`) = 585 sesiones `claude -p` (Opus 5.5, Bash deshabilitado por diseño para medir generación sin depuración iterativa), en carpetas temporales aisladas sin `CLAUDE.md`.
+* **Métricas y controles:** media geométrica de medianas por tarea con intervalo bootstrap 95%; juez ciego para completitud (`complete.py`) y respuestas (Sonnet 5.5); inyección de bugs mutados para medir calidad de tests generados (66% vs 46% detectados).
+* **Limitaciones declaradas:** evaluado únicamente en Claude Code (Opus 5.5) sin Bash; en 21 tareas no hay *hidden checks* funcionales; la separación entre **pruebas ejecutadas en VM** (`272/275` + `30/30`) y **resultados declarados del benchmark** (`-53% LOC`, `-45% tokens`, `-26% costo`) se mantiene explícita.
+
+### 2.9 Limitaciones y políticas fail-open
+* **Fail-open deliberado:** `ponytail-map.js` (timeout 3 s), `ponytail-subagent.js` (vm timeout 100 ms + fallback 1,000 ms), `ponytail-mode-tracker.js` (fallback 1,000 ms), errores de escritura/lectura silenciosos para nunca bloquear la sesión del usuario.
+* **Limitaciones estructurales:** mapa por regex (no AST); Cursor con `.cursor/rules/ponytail.mdc` activo bloquea cambios dinámicos de modo; sesiones concurrentes en el mismo repositorio comparten `projectStatePath` (*last write wins*); sin detección de deriva semántica entre código y specs/PRs externos.
 
 ---
 
