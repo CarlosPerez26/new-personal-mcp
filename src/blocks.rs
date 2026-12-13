@@ -58,10 +58,7 @@ pub struct FileBlocksReport {
 }
 
 pub fn extract_file_blocks(repo_root: &Path, rel_path: &str) -> Result<FileBlocksReport, String> {
-    let full = repo_root.join(rel_path);
-    if !full.exists() {
-        return Err(format!("File does not exist: {}", rel_path));
-    }
+    let full = crate::git_util::resolve_safe_read_path(repo_root, rel_path)?;
     let file_sha256 = sha256_file(&full)?;
     let content = fs::read_to_string(&full)
         .map_err(|e| format!("Failed to read {}: {}", rel_path, e))?;
@@ -119,7 +116,7 @@ fn make_block(lines: &[&str], symbol: &str, kind: &str, start: usize, end: usize
     }
 }
 
-fn brace_delta(line: &str) -> i32 {
+fn brace_delta(line: &str, in_block_comment: &mut bool) -> i32 {
     let mut delta = 0i32;
     let mut in_single = false;
     let mut in_double = false;
@@ -129,8 +126,27 @@ fn brace_delta(line: &str) -> i32 {
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
-        if !in_single && !in_double && !in_backtick && c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
-            break;
+        if *in_block_comment {
+            if c == '*' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                *in_block_comment = false;
+                i += 2;
+                prev = '/';
+                continue;
+            }
+            prev = c;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double && !in_backtick && c == '/' && i + 1 < chars.len() {
+            if chars[i + 1] == '/' {
+                break;
+            }
+            if chars[i + 1] == '*' {
+                *in_block_comment = true;
+                i += 2;
+                prev = '*';
+                continue;
+            }
         }
         if c == '\'' && !in_double && !in_backtick && prev != '\\' {
             in_single = !in_single;
@@ -187,12 +203,20 @@ fn detect_ts_or_rust_header(trimmed: &str, ext: &str, depth: i32, current_class:
     if ext == "rs" {
         if depth == 0 {
             for (pat, kind) in [
+                ("pub(crate) async fn ", "function"),
+                ("pub(super) async fn ", "function"),
+                ("pub(crate) fn ", "function"),
+                ("pub(super) fn ", "function"),
+                ("pub unsafe fn ", "function"),
+                ("unsafe fn ", "function"),
                 ("pub async fn ", "function"),
                 ("async fn ", "function"),
                 ("pub fn ", "function"),
                 ("fn ", "function"),
+                ("pub(crate) struct ", "struct"),
                 ("pub struct ", "struct"),
                 ("struct ", "struct"),
+                ("pub(crate) enum ", "enum"),
                 ("pub enum ", "enum"),
                 ("enum ", "enum"),
                 ("impl ", "impl"),
@@ -269,15 +293,17 @@ fn detect_ts_or_rust_header(trimmed: &str, ext: &str, depth: i32, current_class:
 fn extract_brace_blocks(lines: &[&str], ext: &str, unresolved: &mut Vec<String>) -> Vec<ExtractedBlock> {
     let mut blocks = Vec::new();
     let mut depth = 0i32;
+    let mut in_block_comment = false;
     let mut current_class: Option<(String, i32)> = None;
     let mut active_block: Option<(String, String, usize, i32)> = None;
 
     for (idx, line) in lines.iter().enumerate() {
         let line_no = idx + 1;
         let trimmed = line.trim();
-        let delta = brace_delta(line);
+        let was_in_comment = in_block_comment;
+        let delta = brace_delta(line, &mut in_block_comment);
 
-        if active_block.is_none() {
+        if active_block.is_none() && !was_in_comment {
             let cls_name = current_class.as_ref().map(|(n, _)| n.as_str());
             if let Some((sym, kind)) = detect_ts_or_rust_header(trimmed, ext, depth, cls_name) {
                 if kind == "class" || kind == "impl" {

@@ -350,4 +350,70 @@ fn inspect_blocks_detects_test_suites_and_skips_configs() {
     assert_eq!(main_file["blocks"][0]["kind"], "module_bootstrap");
 }
 
+#[test]
+fn path_traversal_is_rejected_and_twin_sync_preserves_stale_on_modified_source() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("src/lib.rs"),
+        "/*\n * comment with { braces }\n */\npub(crate) fn execute() -> i32 {\n    42\n}\n",
+    )
+    .unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    // 1. Security: path traversal and absolute paths must fail
+    assert!(dispatch_tool(
+        "inspect_blocks",
+        &json!({ "repo_path": repo_str, "file_path": "../outside.rs" })
+    )
+    .is_err());
+    assert!(dispatch_tool(
+        "twin_sync",
+        &json!({ "repo_path": repo_str, "target_file": "/etc/passwd" })
+    )
+    .is_err());
+
+    // 2. Multiline comment braces must not break pub(crate) fn extraction
+    let blocks_res = dispatch_tool(
+        "inspect_blocks",
+        &json!({ "repo_path": repo_str, "file_path": "src/lib.rs" }),
+    )
+    .unwrap();
+    let blocks = blocks_res.data["files"][0]["blocks"].as_array().unwrap();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0]["symbol"], "execute");
+    assert_eq!(blocks[0]["line_start"], 4);
+
+    // 3. Record verified claim, then modify source WITHOUT calling context_resume first
+    dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "dimension": "capabilities",
+            "statement": "Retorna 42.",
+            "epistemic_kind": "direct_evidence",
+            "status": "verified",
+            "evidence": [{ "file_path": "src/lib.rs", "line_start": 4, "line_end": 6, "symbol": "execute", "summary": "Retorna 42" }]
+        }),
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("src/lib.rs"),
+        "/*\n * comment with { braces }\n */\npub(crate) fn execute() -> i32 {\n    99\n}\n",
+    )
+    .unwrap();
+
+    let twin = dispatch_tool(
+        "twin_sync",
+        &json!({ "repo_path": repo_str, "target_file": "src/lib.rs" }),
+    )
+    .unwrap();
+    assert_eq!(twin.data["validity"], "stale");
+}
+
+
 

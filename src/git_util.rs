@@ -1,7 +1,7 @@
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 pub fn current_git_ref(repo_path: &Path) -> String {
@@ -71,3 +71,84 @@ pub fn ensure_line_in_file(path: &Path, line: &str) -> Result<bool, String> {
         .map_err(|e| format!("Failed to write {}: {}", path.display(), e))?;
     Ok(true)
 }
+
+fn validate_relative_components(rel_path: &str) -> Result<(), String> {
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty() {
+        return Err("Relative path cannot be empty".to_string());
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        return Err(format!("Absolute paths are not allowed: {}", rel_path));
+    }
+    for comp in p.components() {
+        match comp {
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("Path traversal is not allowed: {}", rel_path));
+            }
+            Component::CurDir | Component::Normal(_) => {}
+        }
+    }
+    Ok(())
+}
+
+pub fn resolve_safe_read_path(root: &Path, rel_path: &str) -> Result<PathBuf, String> {
+    validate_relative_components(rel_path)?;
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| format!("Invalid root {}: {}", root.display(), e))?;
+    let joined = canon_root.join(rel_path);
+    let canon_target = fs::canonicalize(&joined)
+        .map_err(|e| format!("File does not exist or cannot be resolved ({}): {}", rel_path, e))?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err(format!(
+            "Security error: '{}' escapes authorized root '{}'",
+            rel_path,
+            canon_root.display()
+        ));
+    }
+    Ok(canon_target)
+}
+
+pub fn resolve_safe_write_path(root: &Path, rel_path: &str) -> Result<PathBuf, String> {
+    validate_relative_components(rel_path)?;
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| format!("Invalid root {}: {}", root.display(), e))?;
+    let joined = canon_root.join(rel_path);
+
+    if let Ok(meta) = fs::symlink_metadata(&joined) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Security error: refusing to write through symlink '{}'",
+                rel_path
+            ));
+        }
+        let canon_target = fs::canonicalize(&joined)
+            .map_err(|e| format!("Cannot resolve target {}: {}", rel_path, e))?;
+        if !canon_target.starts_with(&canon_root) {
+            return Err(format!(
+                "Security error: '{}' escapes authorized root",
+                rel_path
+            ));
+        }
+        return Ok(canon_target);
+    }
+
+    let mut ancestor = joined.parent();
+    while let Some(dir) = ancestor {
+        if dir.exists() {
+            let canon_anc = fs::canonicalize(dir)
+                .map_err(|e| format!("Cannot resolve parent dir: {}", e))?;
+            if !canon_anc.starts_with(&canon_root) {
+                return Err(format!(
+                    "Security error: parent of '{}' escapes authorized root",
+                    rel_path
+                ));
+            }
+            return Ok(joined);
+        }
+        ancestor = dir.parent();
+    }
+
+    Err(format!("No valid ancestor directory for '{}'", rel_path))
+}
+

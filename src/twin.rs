@@ -1,4 +1,4 @@
-use crate::git_util::sha256_file;
+use crate::git_util::{resolve_safe_read_path, resolve_safe_write_path, sha256_file};
 use crate::models::{ProjectProfile, StorageMode};
 use crate::scanner::run_panoramic_scan;
 use crate::storage::KnowledgeStore;
@@ -6,12 +6,16 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub fn resolve_twin_path(profile: &ProjectProfile, target_file: &str) -> PathBuf {
+pub fn resolve_twin_path(profile: &ProjectProfile, target_file: &str) -> Result<PathBuf, String> {
+    let twin_rel = format!("{}.md", target_file);
     match profile.storage_mode {
-        StorageMode::InRepo => Path::new(&profile.repo_path).join(format!("{}.md", target_file)),
-        StorageMode::External => Path::new(&profile.storage_dir)
-            .join("twins")
-            .join(format!("{}.md", target_file)),
+        StorageMode::InRepo => resolve_safe_write_path(Path::new(&profile.repo_path), &twin_rel),
+        StorageMode::External => {
+            let twins_root = Path::new(&profile.storage_dir).join("twins");
+            fs::create_dir_all(&twins_root)
+                .map_err(|e| format!("Failed to create twins dir: {}", e))?;
+            resolve_safe_write_path(&twins_root, &twin_rel)
+        }
     }
 }
 
@@ -23,13 +27,10 @@ pub fn sync_twin(
     check_only: bool,
 ) -> Result<Value, String> {
     let repo_root = Path::new(&profile.repo_path);
-    let source_path = repo_root.join(target_file);
-    if !source_path.exists() {
-        return Err(format!("Target file does not exist: {}", target_file));
-    }
+    let source_path = resolve_safe_read_path(repo_root, target_file)?;
 
     let current_sha = sha256_file(&source_path)?;
-    let twin_path = resolve_twin_path(profile, target_file);
+    let twin_path = resolve_twin_path(profile, target_file)?;
     let twin_rel = twin_path
         .strip_prefix(repo_root)
         .map(|p| p.to_string_lossy().to_string())
@@ -44,6 +45,10 @@ pub fn sync_twin(
         )
         .ok();
 
+    if !check_only {
+        let _ = store.detect_and_mark_stale(profile, git_ref)?;
+    }
+
     let claims = store.claims_for_file(target_file)?;
     let has_stale_claim = claims
         .iter()
@@ -54,7 +59,7 @@ pub fn sync_twin(
         None => false,
     };
 
-    let overall_validity = if has_stale_claim || (check_only && drift_detected) {
+    let overall_validity = if has_stale_claim || drift_detected {
         "stale"
     } else {
         "fresh"

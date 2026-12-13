@@ -457,7 +457,7 @@ fn handle_record_claim(args: &Value) -> Result<ToolEnvelope, String> {
         if primary_file.is_empty() {
             primary_file = ev.file_path.clone();
         }
-        let full_path = repo_root.join(&ev.file_path);
+        let full_path = crate::git_util::resolve_safe_read_path(repo_root, &ev.file_path)?;
         let file_sha = sha256_file(&full_path)?;
         let block_sha = match (ev.line_start, ev.line_end) {
             (Some(s), Some(e)) => Some(sha256_line_range(&full_path, s, e)?),
