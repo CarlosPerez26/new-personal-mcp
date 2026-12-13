@@ -74,10 +74,8 @@ pub fn run_panoramic_scan(
                 return true;
             }
             let name = e.file_name().to_string_lossy();
-            if e.file_type().is_dir() {
-                if should_skip_dir(&name, &profile.exclude_globs) {
-                    return false;
-                }
+            if should_skip_dir(&name, &profile.exclude_globs) {
+                return false;
             }
             true
         });

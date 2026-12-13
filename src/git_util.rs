@@ -6,7 +6,7 @@ use std::process::Command;
 
 pub fn current_git_ref(repo_path: &Path) -> String {
     let output = Command::new("git")
-        .args(["rev-parse", "--short", "HEAD"])
+        .args(["-c", "safe.directory=*", "rev-parse", "--short", "HEAD"])
         .current_dir(repo_path)
         .output();
 

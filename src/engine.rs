@@ -19,6 +19,7 @@ pub fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "repo_path": { "type": "string", "description": "Ruta al repositorio objetivo" },
+                    "project_id": { "type": "string", "description": "Identificador opcional del proyecto (por defecto se infiere de package.json/Cargo.toml)" },
                     "storage_mode": { "type": "string", "enum": ["in_repo", "external"], "default": "in_repo" },
                     "external_dir": { "type": "string", "description": "Ruta externa opcional si storage_mode=external" },
                     "exclude_globs": { "type": "array", "items": { "type": "string" } },
@@ -129,6 +130,7 @@ fn handle_profile_init(args: &Value) -> Result<ToolEnvelope, String> {
         _ => StorageMode::InRepo,
     };
     let external_dir = args.get("external_dir").and_then(|v| v.as_str());
+    let explicit_project_id = args.get("project_id").and_then(|v| v.as_str());
     let use_git_info_exclude = args
         .get("use_git_info_exclude")
         .and_then(|v| v.as_bool())
@@ -149,6 +151,7 @@ fn handle_profile_init(args: &Value) -> Result<ToolEnvelope, String> {
         external_dir,
         exclude_globs,
         use_git_info_exclude,
+        explicit_project_id,
     )?;
     let (store, rebuilt) = KnowledgeStore::open_and_sync(&profile)?;
     let events_count: i64 = store

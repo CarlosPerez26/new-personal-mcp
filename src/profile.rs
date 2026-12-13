@@ -64,21 +64,54 @@ pub fn load_profile_for_repo(repo_path: &Path) -> Result<ProjectProfile, String>
     ))
 }
 
+fn infer_project_id(repo_path: &Path, explicit_id: Option<&str>) -> String {
+    if let Some(id) = explicit_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return id.to_string();
+    }
+
+    let pkg = repo_path.join("package.json");
+    if let Ok(raw) = fs::read_to_string(&pkg) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(name) = val.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                return name.to_string();
+            }
+        }
+    }
+
+    let cargo = repo_path.join("Cargo.toml");
+    if let Ok(raw) = fs::read_to_string(&cargo) {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("name") && trimmed.contains('=') {
+                if let Some(rhs) = trimmed.split('=').nth(1) {
+                    let clean = rhs.trim().trim_matches('"').trim_matches('\'');
+                    if !clean.is_empty() {
+                        return clean.to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    repo_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("project")
+        .to_string()
+}
+
 pub fn init_or_load_profile(
     repo_path: &Path,
     storage_mode: StorageMode,
     external_dir: Option<&str>,
     exclude_globs: Vec<String>,
     use_git_info_exclude: bool,
+    explicit_project_id: Option<&str>,
 ) -> Result<(ProjectProfile, bool), String> {
     let canon_repo = fs::canonicalize(repo_path)
         .map_err(|e| format!("Invalid repo_path {}: {}", repo_path.display(), e))?;
 
-    let project_id = canon_repo
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("project")
-        .to_string();
+    let project_id = infer_project_id(&canon_repo, explicit_project_id);
 
     let storage_dir = match storage_mode {
         StorageMode::InRepo => canon_repo.join(".personal-mcp"),
@@ -104,6 +137,7 @@ pub fn init_or_load_profile(
             .map_err(|e| format!("Failed to read {}: {}", profile_file.display(), e))?;
         let mut prev: ProjectProfile =
             serde_json::from_str(&raw).map_err(|e| format!("Invalid profile JSON: {}", e))?;
+        prev.project_id = project_id;
         prev.detected_manifests = manifests;
         if !exclude_globs.is_empty() {
             prev.exclude_globs = exclude_globs;
@@ -116,9 +150,14 @@ pub fn init_or_load_profile(
                 ".git".into(),
                 "target".into(),
                 "node_modules".into(),
+                "dist".into(),
+                "build".into(),
+                "coverage".into(),
                 ".venv".into(),
                 "__pycache__".into(),
                 ".personal-mcp".into(),
+                "package-lock.json".into(),
+                "Cargo.lock".into(),
             ]
         } else {
             exclude_globs
