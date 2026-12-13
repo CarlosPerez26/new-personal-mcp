@@ -41,3 +41,19 @@ En lugar de mezclar errores o silenciar zonas ciegas, los adaptadores clasificar
 
 1. **Los 4 problemas de la línea base quedaron resueltos y medidos:** recuperación de `5,262` métodos `impl` en Rust (`cadcraft`), `430` métodos con *receiver* en Go (`gin`), `0` abortos de lote ante archivos binarios no-UTF8 y soporte completo para `external_dir` personalizado.
 2. **Grafo navegable listo:** junto con `expand_context` ([src/engine.rs](../src/engine.rs)), las referencias estáticas extraídas (`static_reference` con `detected` / `resolved_static`) y las relaciones almacenadas en SQLite ya permiten navegación acotada por vecindad con detección de ciclos y desambiguación explícita.
+
+---
+
+## 4. Consolidación de Etapa 2: Coste normalizado y resolución sin ambigüedad
+
+Tras aplicar la fase de consolidación (resolución estática estricta sin falsos positivos en homónimos, puente `target_identity` en `expand_context`, validación de límites/vigencia y pruebas E2E en `stdio`, `HTTP` y `CLI`), se midió el coste normalizado por unidad y referencia extraída:
+
+| Repositorio | Bloques | Referencias (`resolved_static`) | Tiempo total | `ms / bloque` | `ms / (bloque + ref)` |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`OpenGeometry`** (`7beed5c`) | 7,293 | 44,386 (`5,416`, `-23` homónimos) | `3,427.1 ms` | `0.470 ms` | **`0.066 ms`** |
+| **`cadcraft`** (`8273ef2`) | 25,455 | 210,577 (`25,132`, `-1,037` homónimos) | `17,104.0 ms` | `0.672 ms` | **`0.072 ms`** |
+| **`gin`** (`be25bc2`) | 1,541 | 6,927 (`738`, `-12` homónimos) | `510.0 ms` | `0.331 ms` | **`0.060 ms`** |
+
+* La reducción de `resolved_static` (`-23` en `OpenGeometry`, `-1,037` en `cadcraft`, `-12` en `gin`) corresponde exactamente a llamadas a nombres homónimos que ahora se conservan en estado `detected` en lugar de resolverse de forma ambigua.
+* El coste normalizado se mantiene consistente entre **`0.060 ms` y `0.072 ms`** por unidad o referencia extraída en los tres ecosistemas.
+

@@ -750,6 +750,12 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
         .get("direction")
         .and_then(|v| v.as_str())
         .unwrap_or("both");
+    if !matches!(direction, "outgoing" | "incoming" | "both") {
+        return Err(format!(
+            "direction inválido '{}': debe ser 'outgoing', 'incoming' o 'both'",
+            direction
+        ));
+    }
     let depth_limit = args
         .get("depth")
         .and_then(|v| v.as_u64())
@@ -759,12 +765,12 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
         .get("max_nodes")
         .and_then(|v| v.as_u64())
         .unwrap_or(50)
-        .max(1) as usize;
+        .clamp(1, 500) as usize;
     let max_relations = args
         .get("max_relations")
         .and_then(|v| v.as_u64())
         .unwrap_or(100)
-        .max(1) as usize;
+        .clamp(1, 1000) as usize;
     let epistemic_filter = args.get("epistemic_filter").and_then(|v| v.as_str());
     let include_stale = args
         .get("include_stale")
@@ -796,24 +802,7 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
         .collect();
     drop(rstmt);
 
-    // If target looks like a relative file inside repo, also enrich with AST static_references
-    let mut resolved_file_target: Option<String> = None;
-    if let Ok(_) = crate::git_util::resolve_safe_read_path(repo_root, target) {
-        resolved_file_target = Some(target.to_string());
-        if let Ok(rep) = extract_file_blocks(repo_root, target) {
-            for sr in rep.static_references {
-                all_edges.push((
-                    sr.from_ref,
-                    sr.to_ref,
-                    sr.epistemic_origin,
-                    sr.semantic_type,
-                    sr.resolution_status,
-                ));
-            }
-        }
-    }
-
-    // Load claims joined with evidence for symbol/file matching
+    // Load claims joined with evidence for symbol/file matching and staleness tracking
     let mut cstmt = store
         .conn
         .prepare(
@@ -840,6 +829,44 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
             .filter_map(|r| r.ok())
             .collect();
     drop(cstmt);
+
+    // Determine seed files for AST static_references enrichment (file target, symbol_identity, or claim_id)
+    let mut resolved_file_target: Option<String> = None;
+    let mut seed_files: HashSet<String> = HashSet::new();
+    if crate::git_util::resolve_safe_read_path(repo_root, target).is_ok() {
+        resolved_file_target = Some(target.to_string());
+        seed_files.insert(target.to_string());
+    } else if let Some(file_prefix) = target.split("::").next() {
+        if !file_prefix.is_empty()
+            && target.contains("::")
+            && crate::git_util::resolve_safe_read_path(repo_root, file_prefix).is_ok()
+        {
+            seed_files.insert(file_prefix.to_string());
+        }
+    }
+    for (cid, _dim, _stmt, _ekind, _status, fp, _sym) in &claim_rows {
+        if cid == target {
+            if let Some(f) = fp {
+                if crate::git_util::resolve_safe_read_path(repo_root, f).is_ok() {
+                    seed_files.insert(f.clone());
+                }
+            }
+        }
+    }
+    for sf in &seed_files {
+        if let Ok(rep) = extract_file_blocks(repo_root, sf) {
+            for sr in rep.static_references {
+                let edge_to = sr.target_identity.unwrap_or(sr.to_ref);
+                all_edges.push((
+                    sr.from_ref,
+                    edge_to,
+                    sr.epistemic_origin,
+                    sr.semantic_type,
+                    sr.resolution_status,
+                ));
+            }
+        }
+    }
 
     // Check explicit disambiguation for bare symbol names
     let is_qualified = target.contains("::") || target.starts_with("clm-") || resolved_file_target.is_some();
@@ -934,6 +961,23 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
         }
     }
 
+    let mut stale_refs: HashSet<String> = HashSet::new();
+    for (cid, _dim, _stmt, _ekind, status, fp, sym) in &claim_rows {
+        if status == "stale" {
+            stale_refs.insert(cid.clone());
+            if let Some(f) = fp {
+                stale_refs.insert(f.clone());
+                if let Some(s) = sym {
+                    stale_refs.insert(format!("{}::{}", f, s));
+                }
+            }
+        }
+    }
+    let ref_is_stale = |r: &str| -> bool {
+        let file_part = r.split("::").next().unwrap_or(r);
+        stale_refs.contains(r) || stale_refs.contains(file_part)
+    };
+
     while let Some((curr, d)) = queue.pop_front() {
         if d >= depth_limit {
             continue;
@@ -942,6 +986,10 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
             let match_out = (direction == "outgoing" || direction == "both") && node_matches(from_r, &curr);
             let match_in = (direction == "incoming" || direction == "both") && node_matches(to_r, &curr);
             if !match_out && !match_in {
+                continue;
+            }
+            let edge_stale = ref_is_stale(from_r) || ref_is_stale(to_r);
+            if !include_stale && edge_stale {
                 continue;
             }
             if !emitted_edges.insert((from_r.clone(), to_r.clone(), sem.clone(), ep.clone())) {
@@ -957,6 +1005,7 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
                 "epistemic_origin": ep,
                 "semantic_type": sem,
                 "resolution_status": res_st,
+                "stale": edge_stale,
                 "depth": d + 1
             }));
             if res_st == "detected" && !unresolved_refs.contains(to_r) {

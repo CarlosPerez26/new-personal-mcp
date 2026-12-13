@@ -121,7 +121,6 @@ fn collect_syntax_errors(node: Node, unresolved: &mut Vec<UnresolvedItem>, count
                 line_end: node.end_position().row + 1,
             });
         }
-        return;
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
@@ -202,8 +201,22 @@ fn resolve_target_identity(
     units: &[NormalizedUnit],
 ) -> (String, Option<String>) {
     let simple = callee.rsplit(&['.', ':'][..]).next().unwrap_or(callee);
-    if let Some(u) = units.iter().find(|u| u.symbol == callee || u.symbol.ends_with(&format!(".{}", simple))) {
-        return ("resolved_static".to_string(), Some(u.symbol_identity.clone()));
+    let exact_matches: Vec<&NormalizedUnit> = units
+        .iter()
+        .filter(|u| u.symbol == callee)
+        .collect();
+    if exact_matches.len() == 1 {
+        return ("resolved_static".to_string(), Some(exact_matches[0].symbol_identity.clone()));
+    }
+    if exact_matches.len() > 1 {
+        return ("detected".to_string(), None);
+    }
+    let suffix_matches: Vec<&NormalizedUnit> = units
+        .iter()
+        .filter(|u| u.symbol.ends_with(&format!(".{}", simple)))
+        .collect();
+    if suffix_matches.len() == 1 {
+        return ("resolved_static".to_string(), Some(suffix_matches[0].symbol_identity.clone()));
     }
     ("detected".to_string(), None)
 }
@@ -368,12 +381,19 @@ fn walk_rust(
                 .child_by_field_name("type")
                 .map(|n| node_text(n, source).trim().to_string())
                 .unwrap_or_else(|| "impl".to_string());
-            let clean_impl = type_name
+            let clean_type = type_name
                 .split('<')
                 .next()
                 .unwrap_or(&type_name)
                 .trim()
                 .to_string();
+            let clean_impl = if let Some(trait_node) = node.child_by_field_name("trait") {
+                let trait_raw = node_text(trait_node, source).trim();
+                let clean_trait = trait_raw.split('<').next().unwrap_or(trait_raw).trim();
+                format!("{} for {}", clean_trait, clean_type)
+            } else {
+                clean_type
+            };
             units.push(build_unit(
                 node,
                 source,
@@ -905,7 +925,9 @@ fn walk_go(
         "function_declaration" => {
             if let Some(name_node) = node.child_by_field_name("name") {
                 let name = node_text(name_node, source).trim().to_string();
-                let kind = if name.starts_with("Test") || name.starts_with("Benchmark") {
+                let kind = if rel_path.ends_with("_test.go")
+                    && (name.starts_with("Test") || name.starts_with("Benchmark"))
+                {
                     "test_case"
                 } else {
                     "function"

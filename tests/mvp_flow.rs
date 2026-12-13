@@ -664,6 +664,248 @@ fn expand_context_navigates_cycles_and_reports_ambiguity() {
     assert_eq!(exp.data["claims"].as_array().unwrap().len(), 2);
 }
 
+#[test]
+fn stage2_consolidation_ast_graph_bridge_and_ambiguity() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("src/lib.rs"),
+        r#"
+pub struct Foo;
+pub trait Display { fn fmt(&self); }
+pub trait Debug { fn fmt(&self); }
+impl Display for Foo { fn fmt(&self) {} }
+impl Debug for Foo { fn fmt(&self) {} }
+
+pub struct A;
+pub struct B;
+impl A { pub fn init() {} }
+impl B { pub fn init() {} }
+
+pub fn caller() {
+    init();
+    helper();
+}
+fn helper() {
+    leaf();
+}
+fn leaf() {}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/app.go"),
+        "package app\nfunc TestNotATest() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/app_test.go"),
+        "package app\nfunc TestReal() {}\n",
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    let insp = dispatch_tool("inspect_blocks", &json!({ "repo_path": repo_str })).unwrap();
+    let files = insp.data["files"].as_array().unwrap();
+
+    // 1. Rust: trait impls disambiguated, homonym init() stays 'detected', helper()/leaf() are 'resolved_static'
+    let rs = files.iter().find(|f| f["file_path"] == "src/lib.rs").unwrap();
+    let rs_blocks = rs["blocks"].as_array().unwrap();
+    let fmt_ids: Vec<&str> = rs_blocks
+        .iter()
+        .filter(|b| b["symbol"].as_str().map(|s| s.ends_with(".fmt")).unwrap_or(false))
+        .filter_map(|b| b["symbol_identity"].as_str())
+        .collect();
+    assert_eq!(fmt_ids.len(), 2);
+    assert!(fmt_ids.iter().any(|id| id.contains("Display for Foo")));
+    assert!(fmt_ids.iter().any(|id| id.contains("Debug for Foo")));
+
+    let rs_refs = rs["static_references"].as_array().unwrap();
+    let init_ref = rs_refs.iter().find(|r| r["to_ref"] == "init").unwrap();
+    assert_eq!(
+        init_ref["resolution_status"], "detected",
+        "homonymous init() must NOT be falsely resolved_static"
+    );
+    let helper_ref = rs_refs.iter().find(|r| r["to_ref"] == "helper").unwrap();
+    assert_eq!(helper_ref["resolution_status"], "resolved_static");
+    assert_eq!(helper_ref["target_identity"], "src/lib.rs::helper#function");
+
+    // 2. Go: TestNotATest in app.go is 'function', TestReal in app_test.go is 'test_case'
+    let go_app = files.iter().find(|f| f["file_path"] == "src/app.go").unwrap();
+    assert_eq!(go_app["blocks"][0]["kind"], "function");
+    let go_test = files.iter().find(|f| f["file_path"] == "src/app_test.go").unwrap();
+    assert_eq!(go_test["blocks"][0]["kind"], "test_case");
+
+    // 3. expand_context starting from symbol_identity follows target_identity across depth=2 (caller -> helper -> leaf)
+    let exp = dispatch_tool(
+        "expand_context",
+        &json!({
+            "repo_path": repo_str,
+            "target": "src/lib.rs::caller#function",
+            "direction": "outgoing",
+            "depth": 2
+        }),
+    )
+    .unwrap();
+    let nodes = exp.data["nodes"].as_array().unwrap();
+    assert!(
+        nodes.iter().any(|n| n["ref"] == "src/lib.rs::leaf#function" && n["depth"] == 2),
+        "BFS must reach leaf#function at depth 2 via target_identity"
+    );
+
+    // 4. Invalid direction is rejected
+    let bad_dir = dispatch_tool(
+        "expand_context",
+        &json!({ "repo_path": repo_str, "target": "src/lib.rs", "direction": "sideways" }),
+    );
+    assert!(bad_dir.is_err());
+
+    // 5. Relation staleness propagation
+    dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "dimension": "capabilities",
+            "statement": "caller invokes helper",
+            "epistemic_kind": "direct_evidence",
+            "status": "analyzed",
+            "evidence": [{ "file_path": "src/lib.rs", "line_start": 13, "line_end": 16, "symbol": "caller", "summary": "caller" }]
+        }),
+    )
+    .unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn caller() { helper(); }\nfn helper() { leaf(); }\nfn leaf() {}\n// changed\n").unwrap();
+    dispatch_tool("context_resume", &json!({ "repo_path": repo_str })).unwrap();
+
+    let with_stale = dispatch_tool(
+        "expand_context",
+        &json!({ "repo_path": repo_str, "target": "src/lib.rs::caller#function", "include_stale": true }),
+    )
+    .unwrap();
+    assert!(with_stale.data["relations"].as_array().unwrap().iter().all(|r| r["stale"] == true));
+
+    let without_stale = dispatch_tool(
+        "expand_context",
+        &json!({ "repo_path": repo_str, "target": "src/lib.rs::caller#function", "include_stale": false }),
+    )
+    .unwrap();
+    assert_eq!(without_stale.data["relations"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn expand_context_e2e_across_stdio_http_and_cli() {
+    use new_personal_mcp::mcp::{handle_jsonrpc_message, serve_http_with_server};
+    use serde_json::Value;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::process::Command;
+    use std::thread;
+    use tiny_http::Server;
+
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/main.rs"), "fn main() { greet(); }\nfn greet() {}\n").unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    // 1. stdio JSON-RPC handler
+    let stdio_req = json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "tools/call",
+        "params": {
+            "name": "expand_context",
+            "arguments": { "repo_path": repo_str, "target": "src/main.rs::main#function", "direction": "outgoing" }
+        }
+    })
+    .to_string();
+    let stdio_resp: Value = handle_jsonrpc_message(&stdio_req).unwrap();
+    assert!(stdio_resp["error"].is_null());
+    let stdio_text = stdio_resp["result"]["content"][0]["text"].as_str().unwrap();
+    let stdio_env: Value = serde_json::from_str(stdio_text).unwrap();
+    assert_eq!(stdio_env["tool"], "expand_context");
+    assert!(stdio_env["data"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|n| n["ref"] == "src/main.rs::greet#function"));
+
+    // 2. Streamable HTTP transport
+    let server = Server::http("127.0.0.1:0").expect("bind ephemeral port");
+    let addr = server.server_addr().to_ip().unwrap();
+    let handle = thread::spawn(move || {
+        serve_http_with_server(server, Some(2)).unwrap();
+    });
+    let send_http = |req_str: &str| -> String {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.write_all(req_str.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        resp
+    };
+    let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+    let init_resp = send_http(&format!(
+        "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        init_body.len(),
+        init_body
+    ));
+    let sid = init_resp
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("mcp-session-id:"))
+        .unwrap()
+        .split(':')
+        .nth(1)
+        .unwrap()
+        .trim()
+        .to_string();
+    let call_body = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "expand_context",
+            "arguments": { "repo_path": repo_str, "target": "src/main.rs::main#function", "direction": "outgoing" }
+        }
+    })
+    .to_string();
+    let http_resp = send_http(&format!(
+        "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nMcp-Session-Id: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        sid,
+        call_body.len(),
+        call_body
+    ));
+    assert!(http_resp.contains("200 OK"));
+    assert!(http_resp.contains("src/main.rs::greet#function"));
+    handle.join().unwrap();
+
+    // 3. CLI --json binary invocation
+    let bin = env!("CARGO_BIN_EXE_new-personal-mcp");
+    let args_json = json!({
+        "repo_path": repo_str,
+        "target": "src/main.rs::main#function",
+        "direction": "outgoing"
+    })
+    .to_string();
+    let out = Command::new(bin)
+        .args(["call", "expand_context", &args_json])
+        .output()
+        .expect("run cli binary");
+    assert!(out.status.success(), "cli stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let cli_env: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(cli_env["ok"], true);
+    assert_eq!(cli_env["tool"], "expand_context");
+    assert!(cli_env["data"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|n| n["ref"] == "src/main.rs::greet#function"));
+}
+
 
 
 
