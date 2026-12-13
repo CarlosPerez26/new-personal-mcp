@@ -189,10 +189,18 @@ pub fn init_or_load_profile(
             let _ = ensure_line_in_file(&ignore_target, ".personal-mcp/");
         }
         if ignore_twins_in_git {
-            let _ = ensure_line_in_file(&ignore_target, "*.md");
-            let _ = ensure_line_in_file(&ignore_target, "!README.md");
-            let _ = ensure_line_in_file(&ignore_target, "!docs/*.md");
-            let _ = ensure_line_in_file(&ignore_target, "!docs/**/*.md");
+            for pattern in [
+                "**/*.ts.md",
+                "**/*.tsx.md",
+                "**/*.js.md",
+                "**/*.jsx.md",
+                "**/*.svelte.md",
+                "**/*.rs.md",
+                "**/*.py.md",
+                "**/*.go.md",
+            ] {
+                let _ = ensure_line_in_file(&ignore_target, pattern);
+            }
         }
     }
 

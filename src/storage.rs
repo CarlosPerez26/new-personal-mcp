@@ -1,4 +1,4 @@
-use crate::git_util::sha256_file;
+use crate::git_util::{resolve_safe_read_path, sha256_file};
 use crate::models::{HistoryEvent, ProjectProfile};
 use chrono::Utc;
 use rusqlite::{params, Connection};
@@ -516,8 +516,10 @@ impl KnowledgeStore {
             if marked_claims.contains_key(&claim_id) {
                 continue;
             }
-            let full = repo_root.join(&file_path);
-            let current_sha = sha256_file(&full).unwrap_or_else(|_| "MISSING".to_string());
+            let current_sha = match resolve_safe_read_path(repo_root, &file_path) {
+                Ok(safe_path) => sha256_file(&safe_path).unwrap_or_else(|_| "MISSING".to_string()),
+                Err(_) => "UNSAFE_OR_MISSING".to_string(),
+            };
             if current_sha != recorded_sha {
                 marked_claims.insert(claim_id.clone(), true);
                 newly_stale.push(format!("claim:{} (file {} changed)", claim_id, file_path));
@@ -554,8 +556,10 @@ impl KnowledgeStore {
         drop(tstmt);
 
         for (src, twin_path, recorded_sha, units_json) in trows {
-            let full = repo_root.join(&src);
-            let current_sha = sha256_file(&full).unwrap_or_else(|_| "MISSING".to_string());
+            let current_sha = match resolve_safe_read_path(repo_root, &src) {
+                Ok(safe_path) => sha256_file(&safe_path).unwrap_or_else(|_| "MISSING".to_string()),
+                Err(_) => "UNSAFE_OR_MISSING".to_string(),
+            };
             if current_sha != recorded_sha {
                 newly_stale.push(format!("twin:{} (source {} changed)", twin_path, src));
                 let units: Value = serde_json::from_str(&units_json).unwrap_or(json!([]));

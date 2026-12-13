@@ -429,9 +429,9 @@ fn ignore_twins_in_git_and_ondemand_regeneration_hint() {
     )
     .unwrap();
     let gitignore = fs::read_to_string(repo.join(".gitignore")).unwrap();
-    assert!(gitignore.contains("*.md"));
-    assert!(gitignore.contains("!README.md"));
-    assert!(gitignore.contains("!docs/**/*.md"));
+    assert!(gitignore.contains("**/*.ts.md"));
+    assert!(gitignore.contains("**/*.rs.md"));
+    assert!(!gitignore.contains("\n*.md\n"));
 
     dispatch_tool(
         "record_claim",
@@ -460,6 +460,44 @@ fn ignore_twins_in_git_and_ondemand_regeneration_hint() {
     dispatch_tool("twin_sync", &json!({ "repo_path": repo_str, "sync_all": true })).unwrap();
     assert!(repo.join("src/app.ts.md").exists());
 }
+
+#[test]
+fn tampered_events_jsonl_with_path_traversal_does_not_escape_repo() {
+    let outside = TempDir::new().expect("create outside dir");
+    let secret_file = outside.path().join("secret.txt");
+    fs::write(&secret_file, "TOP_SECRET").unwrap();
+
+    let tmp = TempDir::new().expect("create repo dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "dimension": "capabilities",
+            "statement": "ok",
+            "epistemic_kind": "direct_evidence",
+            "status": "verified",
+            "evidence": [{ "file_path": "src/lib.rs", "line_start": 1, "line_end": 1, "symbol": "ok", "summary": "ok" }]
+        }),
+    )
+    .unwrap();
+
+    // Tamper events.jsonl directly replacing src/lib.rs with ../outside/secret.txt
+    let events_path = repo.join(".personal-mcp/events.jsonl");
+    let raw = fs::read_to_string(&events_path).unwrap();
+    let tampered = raw.replace("src/lib.rs", "../secret.txt");
+    fs::write(&events_path, tampered).unwrap();
+
+    let resume = dispatch_tool("context_resume", &json!({ "repo_path": repo_str })).unwrap();
+    let stale_list = resume.data["newly_marked_stale"].as_array().unwrap();
+    assert!(!stale_list.is_empty());
+}
+
 
 
 
