@@ -957,6 +957,45 @@ fn walk_ts_refs(
                         import_bindings: bindings,
                     });
                 }
+            } else {
+                let from = enclosing_identity(node, units, rel_path);
+                let mut bindings = Vec::new();
+                let mut ec = node.walk();
+                for ch in node.children(&mut ec) {
+                    if ch.kind() == "export_clause" {
+                        let mut sc = ch.walk();
+                        for spec in ch.children(&mut sc) {
+                            if spec.kind() == "export_specifier" {
+                                if let Some(name_n) = spec.child_by_field_name("name") {
+                                    let orig = node_text(name_n, source).trim().to_string();
+                                    let alias = spec
+                                        .child_by_field_name("alias")
+                                        .map(|a| node_text(a, source).trim().to_string())
+                                        .unwrap_or_else(|| orig.clone());
+                                    bindings.push(ImportBinding {
+                                        imported_name: orig,
+                                        local_alias: alias,
+                                        is_namespace: false,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                if !bindings.is_empty()
+                    && dedup.insert((from.clone(), "__local__".into(), "local_exports".into()))
+                {
+                    refs.push(StaticReference {
+                        from_ref: from,
+                        to_ref: "__local__".into(),
+                        epistemic_origin: "static_reference".into(),
+                        semantic_type: "local_exports".into(),
+                        resolution_status: "detected".into(),
+                        target_identity: None,
+                        line: node.start_position().row + 1,
+                        import_bindings: bindings,
+                    });
+                }
             }
         }
         "call_expression" => {

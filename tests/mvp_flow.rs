@@ -1517,6 +1517,153 @@ fn go_test_package_and_aliased_import_resolution() {
     assert!(!nodes.iter().any(|n| n["ref"] == "src/svc/svc.go::UnimportedSvc#function"));
 }
 
+#[test]
+fn typescript_export_star_does_not_reexport_default_and_local_exports_work() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+
+    fs::write(
+        repo.join("src/defMod.ts"),
+        "export default function DefaultFn() {}\nexport function namedFn() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/barrel.ts"),
+        "export * from \"./defMod\";\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/localExp.ts"),
+        "function calculate() {}\nfunction internal() {}\nexport { calculate, internal as pubHidden };\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/app.ts"),
+        r#"import BadDefault, { namedFn } from "./barrel";
+import { calculate, pubHidden } from "./localExp";
+export function run() {
+  BadDefault();
+  namedFn();
+  calculate();
+  pubHidden();
+}
+"#,
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    let exp = dispatch_tool(
+        "expand_context",
+        &json!({
+            "repo_path": repo_str,
+            "target": "src/app.ts::run#function",
+            "direction": "outgoing",
+            "depth": 1
+        }),
+    )
+    .unwrap();
+    let nodes = exp.data["nodes"].as_array().unwrap();
+    assert!(nodes.iter().any(|n| n["ref"] == "src/defMod.ts::namedFn#function"));
+    assert!(nodes.iter().any(|n| n["ref"] == "src/localExp.ts::calculate#function"));
+    assert!(nodes.iter().any(|n| n["ref"] == "src/localExp.ts::internal#function"));
+
+    // export * must NOT propagate default export
+    assert!(exp.data["unresolved_refs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|u| u.as_str() == Some("BadDefault")));
+    assert!(!nodes.iter().any(|n| n["ref"] == "src/defMod.ts::DefaultFn#function"));
+}
+
+#[test]
+fn persistent_symbol_identity_detects_user_save_replaced_by_admin_save() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("src/models.rs"),
+        "pub struct User;\nimpl User {\n    pub fn save(&self) { let ok = true; }\n}\n",
+    )
+    .unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let rec = dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "dimension": "capabilities",
+            "statement": "User.save persists user",
+            "epistemic_kind": "direct_evidence",
+            "status": "analyzed",
+            "evidence": [{ "file_path": "src/models.rs", "line_start": 3, "line_end": 3, "symbol": "save", "summary": "User.save" }]
+        }),
+    )
+    .unwrap();
+    let cid = rec.data["claim_id"].as_str().unwrap().to_string();
+
+    // Replace User.save with Admin.save having an IDENTICAL body at the exact same lines
+    fs::write(
+        repo.join("src/models.rs"),
+        "pub struct Admin;\nimpl Admin {\n    pub fn save(&self) { let ok = true; }\n}\n",
+    )
+    .unwrap();
+
+    let res = dispatch_tool("context_resume", &json!({ "repo_path": repo_str })).unwrap();
+    assert_eq!(res.data["newly_marked_stale"].as_array().unwrap().len(), 1);
+    let claims = res.data["summary"]["recent_claims"].as_array().unwrap();
+    assert_eq!(
+        claims.iter().find(|c| c["id"] == cid).unwrap()["status"],
+        "stale",
+        "User.save replaced by Admin.save with identical body must be marked stale via symbol_identity"
+    );
+}
+
+#[test]
+fn go_ambiguous_subtree_packages_stay_detected() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src/sub1/pkg")).unwrap();
+    fs::create_dir_all(repo.join("src/sub2/pkg")).unwrap();
+
+    fs::write(repo.join("src/sub1/pkg/x.go"), "package pkg\nfunc Run() {}\n").unwrap();
+    fs::write(repo.join("src/sub2/pkg/x.go"), "package pkg\nfunc Run() {}\n").unwrap();
+    fs::write(
+        repo.join("src/main.go"),
+        "package main\nimport \"app/sub1/pkg\"\nfunc main() { pkg.Run() }\n",
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    let exp = dispatch_tool(
+        "expand_context",
+        &json!({
+            "repo_path": repo_str,
+            "target": "src/main.go::main#function",
+            "direction": "outgoing",
+            "depth": 1
+        }),
+    )
+    .unwrap();
+    assert!(exp.data["unresolved_refs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|u| u.as_str() == Some("pkg.Run")));
+    assert!(!exp.data["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|n| n["ref"].as_str().unwrap_or("").contains("Run#function")));
+}
+
+
 
 
 

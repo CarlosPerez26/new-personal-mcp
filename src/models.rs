@@ -64,6 +64,8 @@ pub struct EvidenceInput {
     pub line_start: Option<u64>,
     pub line_end: Option<u64>,
     pub symbol: Option<String>,
+    #[serde(default)]
+    pub symbol_identity: Option<String>,
     pub summary: String,
     pub analyzer: Option<String>,
 }

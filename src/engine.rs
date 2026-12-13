@@ -551,6 +551,21 @@ fn handle_record_claim(args: &Value) -> Result<ToolEnvelope, String> {
             (Some(s), Some(e)) => Some(sha256_line_range(&full_path, s, e)?),
             _ => None,
         };
+        let mut resolved_symbol_identity = ev.symbol_identity.clone();
+        if resolved_symbol_identity.is_none() {
+            if let Some(sym) = &ev.symbol {
+                if let Ok(rep) = extract_file_blocks(repo_root, &ev.file_path) {
+                    let matches: Vec<_> = rep
+                        .blocks
+                        .into_iter()
+                        .filter(|b| b.symbol == *sym || b.symbol.ends_with(&format!(".{}", sym)))
+                        .collect();
+                    if matches.len() == 1 {
+                        resolved_symbol_identity = Some(matches[0].symbol_identity.clone());
+                    }
+                }
+            }
+        }
         let ev_id = format!("ev-{}", Uuid::new_v4());
         store.record_event(
             session_id,
@@ -560,6 +575,7 @@ fn handle_record_claim(args: &Value) -> Result<ToolEnvelope, String> {
             json!({
                 "file_path": ev.file_path,
                 "symbol": ev.symbol,
+                "symbol_identity": resolved_symbol_identity,
                 "line_start": ev.line_start,
                 "line_end": ev.line_end,
                 "file_sha256": file_sha,
@@ -903,6 +919,10 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
         String,
         Vec<(String, Vec<crate::ast::ImportBinding>)>,
     > = std::collections::HashMap::new();
+    let mut local_exports_by_file: std::collections::HashMap<
+        String,
+        Vec<crate::ast::ImportBinding>,
+    > = std::collections::HashMap::new();
     let mut go_package_by_file: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
     let mut go_imports_by_file: std::collections::HashMap<
@@ -938,6 +958,11 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
                         .entry(sf.clone())
                         .or_default()
                         .push((sr.to_ref.clone(), sr.import_bindings.clone()));
+                } else if sr.semantic_type == "local_exports" {
+                    local_exports_by_file
+                        .entry(sf.clone())
+                        .or_default()
+                        .extend(sr.import_bindings.clone());
                 } else if sr.semantic_type == "package_decl" {
                     go_package_by_file.insert(sf.clone(), sr.to_ref.clone());
                 }
@@ -1039,6 +1064,7 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
         is_default: bool,
         all_symbol_pairs: &[(String, String)],
         symbol_visibility: &std::collections::HashMap<String, Option<String>>,
+        local_exports_by_file: &std::collections::HashMap<String, Vec<crate::ast::ImportBinding>>,
         reexports_by_file: &std::collections::HashMap<
             String,
             Vec<(String, Vec<crate::ast::ImportBinding>)>,
@@ -1064,6 +1090,20 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
                 out.push(id.clone());
             }
         }
+        if !is_default {
+            if let Some(lexps) = local_exports_by_file.get(target_file) {
+                for b in lexps {
+                    if b.local_alias == wanted_name {
+                        for (sym, id) in all_symbol_pairs {
+                            let tf = id.split("::").next().unwrap_or("");
+                            if tf == target_file && sym == &b.imported_name && !out.contains(id) {
+                                out.push(id.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if let Some(reexps) = reexports_by_file.get(target_file) {
             let candidate_files: Vec<&str> = all_symbol_pairs
                 .iter()
@@ -1079,16 +1119,20 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
                 for nf in next_files {
                     for b in bs {
                         if b.is_namespace && b.imported_name == "*" {
-                            out.extend(resolve_ts_exported_in_file(
-                                &nf,
-                                wanted_name,
-                                is_default,
-                                all_symbol_pairs,
-                                symbol_visibility,
-                                reexports_by_file,
-                                ts_module_matches_file,
-                                visited,
-                            ));
+                            // In JS/TS, export * NEVER re-exports default
+                            if !is_default {
+                                out.extend(resolve_ts_exported_in_file(
+                                    &nf,
+                                    wanted_name,
+                                    false,
+                                    all_symbol_pairs,
+                                    symbol_visibility,
+                                    local_exports_by_file,
+                                    reexports_by_file,
+                                    ts_module_matches_file,
+                                    visited,
+                                ));
+                            }
                         } else if !is_default && b.local_alias == wanted_name {
                             let next_is_def = b.imported_name == "default";
                             out.extend(resolve_ts_exported_in_file(
@@ -1097,6 +1141,7 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
                                 next_is_def,
                                 all_symbol_pairs,
                                 symbol_visibility,
+                                local_exports_by_file,
                                 reexports_by_file,
                                 ts_module_matches_file,
                                 visited,
@@ -1110,7 +1155,10 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
     }
 
     for sr in raw_static_refs {
-        if sr.semantic_type == "package_decl" || sr.semantic_type == "reexports" {
+        if matches!(
+            sr.semantic_type.as_str(),
+            "package_decl" | "reexports" | "local_exports"
+        ) {
             continue;
         }
         let (res_status, edge_to) = if let Some(tid) = sr.target_identity {
@@ -1144,6 +1192,7 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
                                         false,
                                         &all_symbol_pairs,
                                         &symbol_visibility,
+                                        &local_exports_by_file,
                                         &reexports_by_file,
                                         &ts_module_matches_file,
                                         &mut vis_set,
@@ -1176,6 +1225,7 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
                                             is_def,
                                             &all_symbol_pairs,
                                             &symbol_visibility,
+                                            &local_exports_by_file,
                                             &reexports_by_file,
                                             &ts_module_matches_file,
                                             &mut vis_set,

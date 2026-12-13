@@ -487,7 +487,7 @@ impl KnowledgeStore {
             .conn
             .prepare(
                 "SELECT DISTINCT c.id, c.dimension, c.statement, c.epistemic_kind, c.status, c.confidence,
-                                 e.file_path, e.file_sha256, e.block_sha256, e.symbol, e.line_start, e.line_end
+                                 e.file_path, e.file_sha256, e.block_sha256, e.symbol, e.line_start, e.line_end, e.raw_json
                  FROM claims c
                  JOIN claim_evidence ce ON ce.claim_id = c.id
                  JOIN evidence e ON e.id = ce.evidence_id
@@ -508,6 +508,7 @@ impl KnowledgeStore {
             Option<String>,
             Option<i64>,
             Option<i64>,
+            Option<String>,
         )> = stmt
             .query_map([], |r| {
                 Ok((
@@ -523,6 +524,7 @@ impl KnowledgeStore {
                     r.get(9)?,
                     r.get(10)?,
                     r.get(11)?,
+                    r.get(12)?,
                 ))
             })
             .map_err(|e| format!("Query map error: {}", e))?
@@ -544,6 +546,7 @@ impl KnowledgeStore {
             symbol,
             line_start,
             line_end,
+            payload_json,
         ) in rows
         {
             if marked_claims.contains_key(&claim_id) {
@@ -558,41 +561,64 @@ impl KnowledgeStore {
                 continue;
             }
 
-            // File hash changed; if evidence has a block_sha256, check whether the specific block/symbol actually changed
+            let recorded_symbol_identity = payload_json
+                .as_deref()
+                .and_then(|pj| serde_json::from_str::<Value>(pj).ok())
+                .and_then(|v| v.get("symbol_identity").and_then(|s| s.as_str()).map(|s| s.to_string()));
+
+            // File hash changed; if evidence has a block_sha256, check whether the specific block/identity actually changed
             let mut block_unchanged = false;
             if let (Some(safe_path), Some(bsha)) = (&safe_opt, &recorded_block_sha) {
-                if let (Some(ls), Some(le)) = (line_start, line_end) {
-                    if ls > 0 && le >= ls {
-                        if let Ok(cur_range_sha) =
-                            sha256_line_range(safe_path, ls as u64, le as u64)
-                        {
-                            if &cur_range_sha == bsha {
+                if let Some(sid) = &recorded_symbol_identity {
+                    if let Ok(rep) = extract_file_blocks(repo_root, &file_path) {
+                        if let Some(b) = rep.blocks.into_iter().find(|b| &b.symbol_identity == sid) {
+                            if &b.block_sha256 == bsha {
                                 block_unchanged = true;
+                            } else if let Ok(cur_b_range) = sha256_line_range(
+                                safe_path,
+                                b.line_start as u64,
+                                b.line_end as u64,
+                            ) {
+                                if &cur_b_range == bsha {
+                                    block_unchanged = true;
+                                }
                             }
                         }
                     }
-                }
-                if !block_unchanged {
-                    if let Some(sym) = &symbol {
-                        if let Ok(rep) = extract_file_blocks(repo_root, &file_path) {
-                            let matching: Vec<_> = rep
-                                .blocks
-                                .into_iter()
-                                .filter(|b| {
-                                    b.symbol == *sym || b.symbol.ends_with(&format!(".{}", sym))
-                                })
-                                .collect();
-                            if matching.len() == 1 {
-                                let b = &matching[0];
-                                if &b.block_sha256 == bsha {
+                } else {
+                    if let (Some(ls), Some(le)) = (line_start, line_end) {
+                        if ls > 0 && le >= ls {
+                            if let Ok(cur_range_sha) =
+                                sha256_line_range(safe_path, ls as u64, le as u64)
+                            {
+                                if &cur_range_sha == bsha {
                                     block_unchanged = true;
-                                } else if let Ok(cur_b_range) = sha256_line_range(
-                                    safe_path,
-                                    b.line_start as u64,
-                                    b.line_end as u64,
-                                ) {
-                                    if &cur_b_range == bsha {
+                                }
+                            }
+                        }
+                    }
+                    if !block_unchanged {
+                        if let Some(sym) = &symbol {
+                            if let Ok(rep) = extract_file_blocks(repo_root, &file_path) {
+                                let matching: Vec<_> = rep
+                                    .blocks
+                                    .into_iter()
+                                    .filter(|b| {
+                                        b.symbol == *sym || b.symbol.ends_with(&format!(".{}", sym))
+                                    })
+                                    .collect();
+                                if matching.len() == 1 {
+                                    let b = &matching[0];
+                                    if &b.block_sha256 == bsha {
                                         block_unchanged = true;
+                                    } else if let Ok(cur_b_range) = sha256_line_range(
+                                        safe_path,
+                                        b.line_start as u64,
+                                        b.line_end as u64,
+                                    ) {
+                                        if &cur_b_range == bsha {
+                                            block_unchanged = true;
+                                        }
                                     }
                                 }
                             }
