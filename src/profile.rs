@@ -1,0 +1,160 @@
+use crate::git_util::ensure_line_in_file;
+use crate::models::{ProjectProfile, StorageMode};
+use chrono::Utc;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const KNOWN_MANIFESTS: &[&str] = &[
+    "Cargo.toml",
+    "package.json",
+    "pyproject.toml",
+    "requirements.txt",
+    "go.mod",
+    "pom.xml",
+    "build.gradle",
+    "Dockerfile",
+    "Makefile",
+];
+
+pub fn detect_manifests(repo_path: &Path) -> Vec<String> {
+    KNOWN_MANIFESTS
+        .iter()
+        .filter(|name| repo_path.join(name).exists())
+        .map(|s| s.to_string())
+        .collect()
+}
+
+pub fn default_external_base() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME") {
+        PathBuf::from(home).join(".personal-mcp").join("projects")
+    } else {
+        PathBuf::from("/tmp").join("personal-mcp").join("projects")
+    }
+}
+
+pub fn profile_path_in_repo(repo_path: &Path) -> PathBuf {
+    repo_path.join(".personal-mcp").join("profile.json")
+}
+
+pub fn load_profile_for_repo(repo_path: &Path) -> Result<ProjectProfile, String> {
+    let in_repo_profile = profile_path_in_repo(repo_path);
+    if in_repo_profile.exists() {
+        let raw = fs::read_to_string(&in_repo_profile)
+            .map_err(|e| format!("Failed to read {}: {}", in_repo_profile.display(), e))?;
+        return serde_json::from_str(&raw)
+            .map_err(|e| format!("Invalid profile JSON: {}", e));
+    }
+
+    let project_id = repo_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("project")
+        .to_string();
+    let ext_profile = default_external_base().join(&project_id).join("profile.json");
+    if ext_profile.exists() {
+        let raw = fs::read_to_string(&ext_profile)
+            .map_err(|e| format!("Failed to read {}: {}", ext_profile.display(), e))?;
+        return serde_json::from_str(&raw)
+            .map_err(|e| format!("Invalid external profile JSON: {}", e));
+    }
+
+    Err(format!(
+        "No profile found for {}. Run profile_init first.",
+        repo_path.display()
+    ))
+}
+
+pub fn init_or_load_profile(
+    repo_path: &Path,
+    storage_mode: StorageMode,
+    external_dir: Option<&str>,
+    exclude_globs: Vec<String>,
+    use_git_info_exclude: bool,
+) -> Result<(ProjectProfile, bool), String> {
+    let canon_repo = fs::canonicalize(repo_path)
+        .map_err(|e| format!("Invalid repo_path {}: {}", repo_path.display(), e))?;
+
+    let project_id = canon_repo
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("project")
+        .to_string();
+
+    let storage_dir = match storage_mode {
+        StorageMode::InRepo => canon_repo.join(".personal-mcp"),
+        StorageMode::External => {
+            if let Some(dir) = external_dir {
+                PathBuf::from(dir)
+            } else {
+                default_external_base().join(&project_id)
+            }
+        }
+    };
+
+    fs::create_dir_all(&storage_dir)
+        .map_err(|e| format!("Failed to create storage_dir {}: {}", storage_dir.display(), e))?;
+
+    let profile_file = storage_dir.join("profile.json");
+    let existed = profile_file.exists();
+    let now = Utc::now().to_rfc3339();
+    let manifests = detect_manifests(&canon_repo);
+
+    let mut profile = if existed {
+        let raw = fs::read_to_string(&profile_file)
+            .map_err(|e| format!("Failed to read {}: {}", profile_file.display(), e))?;
+        let mut prev: ProjectProfile =
+            serde_json::from_str(&raw).map_err(|e| format!("Invalid profile JSON: {}", e))?;
+        prev.detected_manifests = manifests;
+        if !exclude_globs.is_empty() {
+            prev.exclude_globs = exclude_globs;
+        }
+        prev.updated_at = now;
+        prev
+    } else {
+        let default_excludes = if exclude_globs.is_empty() {
+            vec![
+                ".git".into(),
+                "target".into(),
+                "node_modules".into(),
+                ".venv".into(),
+                "__pycache__".into(),
+                ".personal-mcp".into(),
+            ]
+        } else {
+            exclude_globs
+        };
+
+        ProjectProfile {
+            project_id,
+            repo_path: canon_repo.to_string_lossy().to_string(),
+            storage_mode: storage_mode.clone(),
+            storage_dir: storage_dir.to_string_lossy().to_string(),
+            db_path: storage_dir.join("knowledge.db").to_string_lossy().to_string(),
+            events_path: storage_dir.join("events.jsonl").to_string_lossy().to_string(),
+            detected_manifests: manifests,
+            exclude_globs: default_excludes,
+            created_at: now.clone(),
+            updated_at: now,
+        }
+    };
+
+    if profile.storage_mode == StorageMode::InRepo {
+        let ignore_target = if use_git_info_exclude && canon_repo.join(".git").is_dir() {
+            canon_repo.join(".git").join("info").join("exclude")
+        } else {
+            canon_repo.join(".gitignore")
+        };
+        let _ = ensure_line_in_file(&ignore_target, ".personal-mcp/knowledge.db*");
+        if use_git_info_exclude {
+            let _ = ensure_line_in_file(&ignore_target, ".personal-mcp/");
+        }
+    }
+
+    profile.repo_path = canon_repo.to_string_lossy().to_string();
+    let serialized = serde_json::to_string_pretty(&profile)
+        .map_err(|e| format!("Failed to serialize profile: {}", e))?;
+    fs::write(&profile_file, serialized)
+        .map_err(|e| format!("Failed to write {}: {}", profile_file.display(), e))?;
+
+    Ok((profile, existed))
+}

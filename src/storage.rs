@@ -1,0 +1,646 @@
+use crate::git_util::sha256_file;
+use crate::models::{HistoryEvent, ProjectProfile};
+use chrono::Utc;
+use rusqlite::{params, Connection};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use uuid::Uuid;
+
+pub struct KnowledgeStore {
+    pub conn: Connection,
+    pub events_path: String,
+}
+
+impl KnowledgeStore {
+    pub fn open_and_sync(profile: &ProjectProfile) -> Result<(Self, bool), String> {
+        let db_path = Path::new(&profile.db_path);
+        let db_existed = db_path.exists();
+
+        if let Some(parent) = db_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create db parent dir: {}", e))?;
+        }
+
+        let conn = Connection::open(db_path)
+            .map_err(|e| format!("Failed to open SQLite {}: {}", db_path.display(), e))?;
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(|e| format!("Failed to enable WAL: {}", e))?;
+
+        let mut store = Self {
+            conn,
+            events_path: profile.events_path.clone(),
+        };
+        store.init_schema()?;
+
+        let rebuilt = store.sync_from_events_if_needed(!db_existed)?;
+        Ok((store, rebuilt))
+    }
+
+    fn init_schema(&self) -> Result<(), String> {
+        self.conn
+            .execute_batch(
+                "
+            CREATE TABLE IF NOT EXISTS sessions (
+                id TEXT PRIMARY KEY,
+                mode TEXT NOT NULL,
+                goal TEXT NOT NULL,
+                success_criteria TEXT NOT NULL,
+                git_ref TEXT NOT NULL,
+                status TEXT NOT NULL,
+                next_steps_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS evidence (
+                id TEXT PRIMARY KEY,
+                file_path TEXT NOT NULL,
+                symbol TEXT,
+                line_start INTEGER,
+                line_end INTEGER,
+                git_ref TEXT NOT NULL,
+                file_sha256 TEXT NOT NULL,
+                block_sha256 TEXT,
+                analyzer TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                raw_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS claims (
+                id TEXT PRIMARY KEY,
+                dimension TEXT NOT NULL,
+                statement TEXT NOT NULL,
+                epistemic_kind TEXT NOT NULL,
+                status TEXT NOT NULL,
+                confidence REAL NOT NULL,
+                git_ref TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS claim_evidence (
+                claim_id TEXT NOT NULL,
+                evidence_id TEXT NOT NULL,
+                PRIMARY KEY (claim_id, evidence_id)
+            );
+            CREATE TABLE IF NOT EXISTS relations (
+                id TEXT PRIMARY KEY,
+                from_ref TEXT NOT NULL,
+                to_ref TEXT NOT NULL,
+                epistemic_origin TEXT NOT NULL,
+                semantic_type TEXT NOT NULL,
+                evidence_id TEXT,
+                git_ref TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS discrepancies (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                claim_a_id TEXT NOT NULL,
+                claim_b_id TEXT,
+                description TEXT NOT NULL,
+                status TEXT NOT NULL,
+                resolution_note TEXT,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS twin_projections (
+                source_path TEXT PRIMARY KEY,
+                twin_path TEXT NOT NULL,
+                git_ref TEXT NOT NULL,
+                file_sha256 TEXT NOT NULL,
+                units_json TEXT NOT NULL,
+                validity TEXT NOT NULL,
+                synced_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS history_events (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id TEXT UNIQUE NOT NULL,
+                session_id TEXT NOT NULL,
+                entity_type TEXT NOT NULL,
+                entity_id TEXT NOT NULL,
+                action TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                git_ref TEXT NOT NULL,
+                ts TEXT NOT NULL
+            );
+            ",
+            )
+            .map_err(|e| format!("Failed to init schema: {}", e))
+    }
+
+    fn sync_from_events_if_needed(&mut self, force_rebuild: bool) -> Result<bool, String> {
+        let events_file = Path::new(&self.events_path);
+        if !events_file.exists() {
+            return Ok(false);
+        }
+
+        let db_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM history_events", [], |r| r.get(0))
+            .map_err(|e| format!("Failed to count history_events: {}", e))?;
+
+        let file = fs::File::open(events_file)
+            .map_err(|e| format!("Failed to open {}: {}", events_file.display(), e))?;
+        let reader = BufReader::new(file);
+        let mut events = Vec::new();
+        for (idx, line) in reader.lines().enumerate() {
+            let line = line.map_err(|e| format!("Error reading events.jsonl line {}: {}", idx + 1, e))?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let ev: HistoryEvent = serde_json::from_str(trimmed)
+                .map_err(|e| format!("Invalid event JSON on line {}: {}", idx + 1, e))?;
+            events.push(ev);
+        }
+
+        if !force_rebuild && (events.len() as i64) == db_count {
+            return Ok(false);
+        }
+
+        // Rebuild cleanly from events.jsonl
+        self.conn
+            .execute_batch(
+                "
+                DELETE FROM sessions;
+                DELETE FROM evidence;
+                DELETE FROM claims;
+                DELETE FROM claim_evidence;
+                DELETE FROM relations;
+                DELETE FROM discrepancies;
+                DELETE FROM twin_projections;
+                DELETE FROM history_events;
+                ",
+            )
+            .map_err(|e| format!("Failed to clear tables for rebuild: {}", e))?;
+
+        for ev in &events {
+            self.apply_event_to_db(ev)?;
+        }
+
+        Ok(true)
+    }
+
+    pub fn record_event(
+        &mut self,
+        session_id: &str,
+        entity_type: &str,
+        entity_id: &str,
+        action: &str,
+        payload: Value,
+        git_ref: &str,
+    ) -> Result<HistoryEvent, String> {
+        let ev = HistoryEvent {
+            event_id: Uuid::new_v4().to_string(),
+            session_id: session_id.to_string(),
+            entity_type: entity_type.to_string(),
+            entity_id: entity_id.to_string(),
+            action: action.to_string(),
+            payload,
+            git_ref: git_ref.to_string(),
+            ts: Utc::now().to_rfc3339(),
+        };
+
+        let line = serde_json::to_string(&ev)
+            .map_err(|e| format!("Failed to serialize event: {}", e))?;
+
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.events_path)
+            .map_err(|e| format!("Failed to open {} for append: {}", self.events_path, e))?;
+        writeln!(file, "{}", line)
+            .map_err(|e| format!("Failed to append event: {}", e))?;
+
+        self.apply_event_to_db(&ev)?;
+        Ok(ev)
+    }
+
+    fn apply_event_to_db(&self, ev: &HistoryEvent) -> Result<(), String> {
+        let payload_str = serde_json::to_string(&ev.payload)
+            .map_err(|e| format!("Serialize payload error: {}", e))?;
+
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO history_events (event_id, session_id, entity_type, entity_id, action, payload_json, git_ref, ts)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    ev.event_id,
+                    ev.session_id,
+                    ev.entity_type,
+                    ev.entity_id,
+                    ev.action,
+                    payload_str,
+                    ev.git_ref,
+                    ev.ts
+                ],
+            )
+            .map_err(|e| format!("Failed to insert history_event: {}", e))?;
+
+        match ev.entity_type.as_str() {
+            "session" => {
+                let mode = ev.payload["mode"].as_str().unwrap_or("panoramic");
+                let goal = ev.payload["goal"].as_str().unwrap_or("");
+                let success_criteria = ev.payload["success_criteria"].as_str().unwrap_or("");
+                let status = ev.payload["status"].as_str().unwrap_or("active");
+                let next_steps = ev.payload["next_steps"].to_string();
+                self.conn
+                    .execute(
+                        "INSERT INTO sessions (id, mode, goal, success_criteria, git_ref, status, next_steps_json, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
+                         ON CONFLICT(id) DO UPDATE SET
+                           mode=excluded.mode,
+                           goal=excluded.goal,
+                           success_criteria=excluded.success_criteria,
+                           git_ref=excluded.git_ref,
+                           status=excluded.status,
+                           next_steps_json=excluded.next_steps_json,
+                           updated_at=excluded.updated_at",
+                        params![
+                            ev.entity_id,
+                            mode,
+                            goal,
+                            success_criteria,
+                            ev.git_ref,
+                            status,
+                            next_steps,
+                            ev.ts
+                        ],
+                    )
+                    .map_err(|e| format!("Failed to apply session event: {}", e))?;
+            }
+            "evidence" => {
+                let file_path = ev.payload["file_path"].as_str().unwrap_or("");
+                let symbol = ev.payload["symbol"].as_str();
+                let line_start = ev.payload["line_start"].as_i64();
+                let line_end = ev.payload["line_end"].as_i64();
+                let file_sha256 = ev.payload["file_sha256"].as_str().unwrap_or("");
+                let block_sha256 = ev.payload["block_sha256"].as_str();
+                let analyzer = ev.payload["analyzer"].as_str().unwrap_or("agent_reading");
+                let summary = ev.payload["summary"].as_str().unwrap_or("");
+                self.conn
+                    .execute(
+                        "INSERT OR REPLACE INTO evidence (id, file_path, symbol, line_start, line_end, git_ref, file_sha256, block_sha256, analyzer, summary, raw_json, created_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                        params![
+                            ev.entity_id,
+                            file_path,
+                            symbol,
+                            line_start,
+                            line_end,
+                            ev.git_ref,
+                            file_sha256,
+                            block_sha256,
+                            analyzer,
+                            summary,
+                            payload_str,
+                            ev.ts
+                        ],
+                    )
+                    .map_err(|e| format!("Failed to apply evidence event: {}", e))?;
+            }
+            "claim" => {
+                let dimension = ev.payload["dimension"].as_str().unwrap_or("general");
+                let statement = ev.payload["statement"].as_str().unwrap_or("");
+                let epistemic_kind = ev.payload["epistemic_kind"]
+                    .as_str()
+                    .unwrap_or("direct_evidence");
+                let status = ev.payload["status"].as_str().unwrap_or("analyzed");
+                let confidence = ev.payload["confidence"].as_f64().unwrap_or(0.8);
+                self.conn
+                    .execute(
+                        "INSERT INTO claims (id, dimension, statement, epistemic_kind, status, confidence, git_ref, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                         ON CONFLICT(id) DO UPDATE SET
+                           dimension=excluded.dimension,
+                           statement=excluded.statement,
+                           epistemic_kind=excluded.epistemic_kind,
+                           status=excluded.status,
+                           confidence=excluded.confidence,
+                           git_ref=excluded.git_ref,
+                           updated_at=excluded.updated_at",
+                        params![
+                            ev.entity_id,
+                            dimension,
+                            statement,
+                            epistemic_kind,
+                            status,
+                            confidence,
+                            ev.git_ref,
+                            ev.ts
+                        ],
+                    )
+                    .map_err(|e| format!("Failed to apply claim event: {}", e))?;
+
+                if let Some(ev_ids) = ev.payload["evidence_ids"].as_array() {
+                    for eid in ev_ids {
+                        if let Some(eid_str) = eid.as_str() {
+                            self.conn
+                                .execute(
+                                    "INSERT OR IGNORE INTO claim_evidence (claim_id, evidence_id) VALUES (?1, ?2)",
+                                    params![ev.entity_id, eid_str],
+                                )
+                                .map_err(|e| format!("Failed to link claim_evidence: {}", e))?;
+                        }
+                    }
+                }
+            }
+            "relation" => {
+                let from_ref = ev.payload["from_ref"].as_str().unwrap_or("");
+                let to_ref = ev.payload["to_ref"].as_str().unwrap_or("");
+                let epistemic_origin = ev.payload["epistemic_origin"]
+                    .as_str()
+                    .unwrap_or("static_reference");
+                let semantic_type = ev.payload["semantic_type"].as_str().unwrap_or("depends_on");
+                let evidence_id = ev.payload["evidence_id"].as_str();
+                self.conn
+                    .execute(
+                        "INSERT OR REPLACE INTO relations (id, from_ref, to_ref, epistemic_origin, semantic_type, evidence_id, git_ref)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        params![
+                            ev.entity_id,
+                            from_ref,
+                            to_ref,
+                            epistemic_origin,
+                            semantic_type,
+                            evidence_id,
+                            ev.git_ref
+                        ],
+                    )
+                    .map_err(|e| format!("Failed to apply relation event: {}", e))?;
+            }
+            "discrepancy" => {
+                let kind = ev.payload["kind"].as_str().unwrap_or("ambiguity");
+                let claim_a_id = ev.payload["claim_a_id"].as_str().unwrap_or("");
+                let claim_b_id = ev.payload["claim_b_id"].as_str();
+                let description = ev.payload["description"].as_str().unwrap_or("");
+                let status = ev.payload["status"].as_str().unwrap_or("open");
+                let resolution_note = ev.payload["resolution_note"].as_str();
+                self.conn
+                    .execute(
+                        "INSERT OR REPLACE INTO discrepancies (id, kind, claim_a_id, claim_b_id, description, status, resolution_note, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                        params![
+                            ev.entity_id,
+                            kind,
+                            claim_a_id,
+                            claim_b_id,
+                            description,
+                            status,
+                            resolution_note,
+                            ev.ts
+                        ],
+                    )
+                    .map_err(|e| format!("Failed to apply discrepancy event: {}", e))?;
+            }
+            "twin_projection" => {
+                let twin_path = ev.payload["twin_path"].as_str().unwrap_or("");
+                let file_sha256 = ev.payload["file_sha256"].as_str().unwrap_or("");
+                let units_json = ev.payload["units"].to_string();
+                let validity = ev.payload["validity"].as_str().unwrap_or("fresh");
+                self.conn
+                    .execute(
+                        "INSERT OR REPLACE INTO twin_projections (source_path, twin_path, git_ref, file_sha256, units_json, validity, synced_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        params![
+                            ev.entity_id,
+                            twin_path,
+                            ev.git_ref,
+                            file_sha256,
+                            units_json,
+                            validity,
+                            ev.ts
+                        ],
+                    )
+                    .map_err(|e| format!("Failed to apply twin_projection event: {}", e))?;
+            }
+            _ => {}
+        }
+
+        Ok(())
+    }
+
+    pub fn detect_and_mark_stale(
+        &mut self,
+        profile: &ProjectProfile,
+        git_ref: &str,
+    ) -> Result<Vec<String>, String> {
+        let repo_root = Path::new(&profile.repo_path);
+        let mut newly_stale = Vec::new();
+
+        // 1. Check claims backed by evidence files
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT DISTINCT c.id, c.dimension, c.statement, c.epistemic_kind, c.status, c.confidence, e.file_path, e.file_sha256
+                 FROM claims c
+                 JOIN claim_evidence ce ON ce.claim_id = c.id
+                 JOIN evidence e ON e.id = ce.evidence_id
+                 WHERE c.status NOT IN ('stale', 'invalidated')",
+            )
+            .map_err(|e| format!("Query error: {}", e))?;
+
+        let rows: Vec<(String, String, String, String, String, f64, String, String)> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            })
+            .map_err(|e| format!("Query map error: {}", e))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Row collect error: {}", e))?;
+        drop(stmt);
+
+        let mut marked_claims = HashMap::new();
+        for (claim_id, dim, statement, ekind, _status, conf, file_path, recorded_sha) in rows {
+            if marked_claims.contains_key(&claim_id) {
+                continue;
+            }
+            let full = repo_root.join(&file_path);
+            let current_sha = sha256_file(&full).unwrap_or_else(|_| "MISSING".to_string());
+            if current_sha != recorded_sha {
+                marked_claims.insert(claim_id.clone(), true);
+                newly_stale.push(format!("claim:{} (file {} changed)", claim_id, file_path));
+                self.record_event(
+                    "system-drift-check",
+                    "claim",
+                    &claim_id,
+                    "status_changed",
+                    json!({
+                        "dimension": dim,
+                        "statement": statement,
+                        "epistemic_kind": ekind,
+                        "status": "stale",
+                        "confidence": conf,
+                        "reason": format!("Source file {} hash changed", file_path)
+                    }),
+                    git_ref,
+                )?;
+            }
+        }
+
+        // 2. Check twin_projections
+        let mut tstmt = self
+            .conn
+            .prepare(
+                "SELECT source_path, twin_path, file_sha256, units_json FROM twin_projections WHERE validity = 'fresh'",
+            )
+            .map_err(|e| format!("Twin query error: {}", e))?;
+        let trows: Vec<(String, String, String, String)> = tstmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map_err(|e| format!("Twin map error: {}", e))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Twin collect error: {}", e))?;
+        drop(tstmt);
+
+        for (src, twin_path, recorded_sha, units_json) in trows {
+            let full = repo_root.join(&src);
+            let current_sha = sha256_file(&full).unwrap_or_else(|_| "MISSING".to_string());
+            if current_sha != recorded_sha {
+                newly_stale.push(format!("twin:{} (source {} changed)", twin_path, src));
+                let units: Value = serde_json::from_str(&units_json).unwrap_or(json!([]));
+                self.record_event(
+                    "system-drift-check",
+                    "twin_projection",
+                    &src,
+                    "status_changed",
+                    json!({
+                        "twin_path": twin_path,
+                        "file_sha256": recorded_sha,
+                        "units": units,
+                        "validity": "stale"
+                    }),
+                    git_ref,
+                )?;
+            }
+        }
+
+        Ok(newly_stale)
+    }
+
+    pub fn resume_summary(&self) -> Result<Value, String> {
+        let mut status_counts: HashMap<String, i64> = HashMap::new();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT status, COUNT(*) FROM claims GROUP BY status")
+            .map_err(|e| format!("Count claims error: {}", e))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .map_err(|e| format!("Map claims error: {}", e))?;
+        for row in rows {
+            let (st, cnt) = row.map_err(|e| format!("Row error: {}", e))?;
+            status_counts.insert(st, cnt);
+        }
+
+        let evidence_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM evidence", [], |r| r.get(0))
+            .unwrap_or(0);
+        let relations_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM relations", [], |r| r.get(0))
+            .unwrap_or(0);
+        let open_discrepancies: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM discrepancies WHERE status = 'open'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let total_events: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM history_events", [], |r| r.get(0))
+            .unwrap_or(0);
+
+        let mut cstmt = self
+            .conn
+            .prepare(
+                "SELECT id, dimension, statement, epistemic_kind, status, git_ref FROM claims ORDER BY updated_at DESC LIMIT 25",
+            )
+            .map_err(|e| format!("Claims list error: {}", e))?;
+        let active_claims: Vec<Value> = cstmt
+            .query_map([], |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "dimension": r.get::<_, String>(1)?,
+                    "statement": r.get::<_, String>(2)?,
+                    "epistemic_kind": r.get::<_, String>(3)?,
+                    "status": r.get::<_, String>(4)?,
+                    "git_ref": r.get::<_, String>(5)?,
+                }))
+            })
+            .map_err(|e| format!("Map active claims error: {}", e))?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        let mut tstmt = self
+            .conn
+            .prepare("SELECT source_path, twin_path, validity, git_ref FROM twin_projections")
+            .map_err(|e| format!("Twins list error: {}", e))?;
+        let twins: Vec<Value> = tstmt
+            .query_map([], |r| {
+                Ok(json!({
+                    "source_path": r.get::<_, String>(0)?,
+                    "twin_path": r.get::<_, String>(1)?,
+                    "validity": r.get::<_, String>(2)?,
+                    "git_ref": r.get::<_, String>(3)?,
+                }))
+            })
+            .map_err(|e| format!("Map twins error: {}", e))?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        Ok(json!({
+            "total_events": total_events,
+            "evidence_count": evidence_count,
+            "relations_count": relations_count,
+            "open_discrepancies": open_discrepancies,
+            "claims_by_status": status_counts,
+            "recent_claims": active_claims,
+            "twin_projections": twins,
+        }))
+    }
+
+    pub fn claims_for_file(&self, file_path: &str) -> Result<Vec<Value>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT DISTINCT c.id, c.dimension, c.statement, c.epistemic_kind, c.status, c.confidence, e.line_start, e.line_end, e.symbol, e.block_sha256, e.summary
+                 FROM claims c
+                 JOIN claim_evidence ce ON ce.claim_id = c.id
+                 JOIN evidence e ON e.id = ce.evidence_id
+                 WHERE e.file_path = ?1
+                 ORDER BY COALESCE(e.line_start, 0) ASC",
+            )
+            .map_err(|e| format!("claims_for_file query error: {}", e))?;
+
+        let rows = stmt
+            .query_map(params![file_path], |r| {
+                Ok(json!({
+                    "claim_id": r.get::<_, String>(0)?,
+                    "dimension": r.get::<_, String>(1)?,
+                    "statement": r.get::<_, String>(2)?,
+                    "epistemic_kind": r.get::<_, String>(3)?,
+                    "status": r.get::<_, String>(4)?,
+                    "confidence": r.get::<_, f64>(5)?,
+                    "line_start": r.get::<_, Option<i64>>(6)?,
+                    "line_end": r.get::<_, Option<i64>>(7)?,
+                    "symbol": r.get::<_, Option<String>>(8)?,
+                    "block_sha256": r.get::<_, Option<String>>(9)?,
+                    "evidence_summary": r.get::<_, String>(10)?,
+                }))
+            })
+            .map_err(|e| format!("claims_for_file map error: {}", e))?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        Ok(rows)
+    }
+}
