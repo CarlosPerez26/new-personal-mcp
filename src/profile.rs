@@ -107,6 +107,7 @@ pub fn init_or_load_profile(
     exclude_globs: Vec<String>,
     use_git_info_exclude: bool,
     explicit_project_id: Option<&str>,
+    ignore_twins_in_git: bool,
 ) -> Result<(ProjectProfile, bool), String> {
     let canon_repo = fs::canonicalize(repo_path)
         .map_err(|e| format!("Invalid repo_path {}: {}", repo_path.display(), e))?;
@@ -186,6 +187,12 @@ pub fn init_or_load_profile(
         let _ = ensure_line_in_file(&ignore_target, ".personal-mcp/knowledge.db*");
         if use_git_info_exclude {
             let _ = ensure_line_in_file(&ignore_target, ".personal-mcp/");
+        }
+        if ignore_twins_in_git {
+            let _ = ensure_line_in_file(&ignore_target, "*.md");
+            let _ = ensure_line_in_file(&ignore_target, "!README.md");
+            let _ = ensure_line_in_file(&ignore_target, "!docs/*.md");
+            let _ = ensure_line_in_file(&ignore_target, "!docs/**/*.md");
         }
     }
 

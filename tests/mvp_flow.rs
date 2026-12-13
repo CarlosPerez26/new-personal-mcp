@@ -415,5 +415,52 @@ fn path_traversal_is_rejected_and_twin_sync_preserves_stale_on_modified_source()
     assert_eq!(twin.data["validity"], "stale");
 }
 
+#[test]
+fn ignore_twins_in_git_and_ondemand_regeneration_hint() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/app.ts"), "export function ping() { return 'pong'; }\n").unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    dispatch_tool(
+        "profile_init",
+        &json!({ "repo_path": repo_str, "ignore_twins_in_git": true }),
+    )
+    .unwrap();
+    let gitignore = fs::read_to_string(repo.join(".gitignore")).unwrap();
+    assert!(gitignore.contains("*.md"));
+    assert!(gitignore.contains("!README.md"));
+    assert!(gitignore.contains("!docs/**/*.md"));
+
+    dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "dimension": "capabilities",
+            "statement": "Retorna pong.",
+            "epistemic_kind": "direct_evidence",
+            "status": "verified",
+            "evidence": [{ "file_path": "src/app.ts", "line_start": 1, "line_end": 1, "symbol": "ping", "summary": "Retorna pong" }]
+        }),
+    )
+    .unwrap();
+    dispatch_tool("twin_sync", &json!({ "repo_path": repo_str, "sync_all": true })).unwrap();
+    assert!(repo.join("src/app.ts.md").exists());
+
+    // Simulate fresh session where .md twin was not committed to Git
+    fs::remove_file(repo.join("src/app.ts.md")).unwrap();
+    let resume = dispatch_tool("context_resume", &json!({ "repo_path": repo_str })).unwrap();
+    let missing = resume.data["missing_twins_on_disk"].as_array().unwrap();
+    assert_eq!(missing.len(), 1);
+    assert_eq!(resume.next_steps[0].tool, "twin_sync");
+    assert_eq!(resume.next_steps[0].suggested_args["sync_all"], true);
+
+    // Regenerate on demand
+    dispatch_tool("twin_sync", &json!({ "repo_path": repo_str, "sync_all": true })).unwrap();
+    assert!(repo.join("src/app.ts.md").exists());
+}
+
+
 
 

@@ -24,7 +24,8 @@ pub fn tool_definitions() -> Value {
                     "storage_mode": { "type": "string", "enum": ["in_repo", "external"], "default": "in_repo" },
                     "external_dir": { "type": "string", "description": "Ruta externa opcional si storage_mode=external" },
                     "exclude_globs": { "type": "array", "items": { "type": "string" } },
-                    "use_git_info_exclude": { "type": "boolean", "default": false }
+                    "use_git_info_exclude": { "type": "boolean", "default": false },
+                    "ignore_twins_in_git": { "type": "boolean", "default": false, "description": "Ignora *.md en Git (excepto README.md y docs/) para conservar solo events.jsonl" }
                 },
                 "required": ["repo_path"]
             }
@@ -164,6 +165,10 @@ fn handle_profile_init(args: &Value) -> Result<ToolEnvelope, String> {
         .get("use_git_info_exclude")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let ignore_twins_in_git = args
+        .get("ignore_twins_in_git")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let exclude_globs: Vec<String> = args
         .get("exclude_globs")
         .and_then(|v| v.as_array())
@@ -181,6 +186,7 @@ fn handle_profile_init(args: &Value) -> Result<ToolEnvelope, String> {
         exclude_globs,
         use_git_info_exclude,
         explicit_project_id,
+        ignore_twins_in_git,
     )?;
     let (store, rebuilt) = KnowledgeStore::open_and_sync(&profile)?;
     let events_count: i64 = store
@@ -228,12 +234,33 @@ fn handle_context_resume(args: &Value) -> Result<ToolEnvelope, String> {
     let newly_stale = store.detect_and_mark_stale(&profile, &git_ref)?;
     let summary = store.resume_summary()?;
 
+    let repo_root = Path::new(&profile.repo_path);
+    let missing_twins: Vec<String> = summary["twin_projections"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| t["twin_path"].as_str())
+                .filter(|tp| !repo_root.join(tp).exists() && !Path::new(tp).exists())
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+
     let mut next_steps = Vec::new();
     if !newly_stale.is_empty() {
         next_steps.push(NextStep {
             tool: "panoramic_scan".into(),
             reason: "Se detectaron archivos modificados (stale); reescanea para obtener hashes y estructura actual.".into(),
             suggested_args: json!({ "repo_path": profile.repo_path }),
+        });
+    } else if !missing_twins.is_empty() {
+        next_steps.push(NextStep {
+            tool: "twin_sync".into(),
+            reason: format!(
+                "{} gemelos .md no están en disco; puedes regenerarlos bajo demanda desde events.jsonl.",
+                missing_twins.len()
+            ),
+            suggested_args: json!({ "repo_path": profile.repo_path, "sync_all": true }),
         });
     } else if summary["total_events"].as_i64().unwrap_or(0) == 0 {
         next_steps.push(NextStep {
@@ -257,6 +284,7 @@ fn handle_context_resume(args: &Value) -> Result<ToolEnvelope, String> {
         data: json!({
             "db_rebuilt_from_events": rebuilt,
             "newly_marked_stale": newly_stale,
+            "missing_twins_on_disk": missing_twins,
             "summary": summary
         }),
         next_steps,
