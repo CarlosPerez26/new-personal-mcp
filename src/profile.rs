@@ -37,12 +37,20 @@ pub fn profile_path_in_repo(repo_path: &Path) -> PathBuf {
 }
 
 pub fn load_profile_for_repo(repo_path: &Path) -> Result<ProjectProfile, String> {
-    let in_repo_profile = profile_path_in_repo(repo_path);
+    let canon_repo = fs::canonicalize(repo_path)
+        .map_err(|e| format!("Invalid repo_path {}: {}", repo_path.display(), e))?;
+    let in_repo_profile = profile_path_in_repo(&canon_repo);
     if in_repo_profile.exists() {
         let raw = fs::read_to_string(&in_repo_profile)
             .map_err(|e| format!("Failed to read {}: {}", in_repo_profile.display(), e))?;
-        return serde_json::from_str(&raw)
-            .map_err(|e| format!("Invalid profile JSON: {}", e));
+        let mut prof: ProjectProfile = serde_json::from_str(&raw)
+            .map_err(|e| format!("Invalid profile JSON: {}", e))?;
+        let storage_dir = canon_repo.join(".personal-mcp");
+        prof.repo_path = canon_repo.to_string_lossy().to_string();
+        prof.storage_dir = storage_dir.to_string_lossy().to_string();
+        prof.db_path = storage_dir.join("knowledge.db").to_string_lossy().to_string();
+        prof.events_path = storage_dir.join("events.jsonl").to_string_lossy().to_string();
+        return Ok(prof);
     }
 
     let project_id = repo_path
