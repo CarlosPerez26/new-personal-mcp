@@ -1,7 +1,9 @@
 use crate::engine::{dispatch_tool, tool_definitions};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::io::{self, BufRead, Write};
-use tiny_http::{Header, Method, Response, Server, StatusCode};
+use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+use uuid::Uuid;
 
 pub fn handle_jsonrpc_message(raw: &str) -> Option<Value> {
     let req: Value = match serde_json::from_str(raw) {
@@ -109,12 +111,40 @@ pub fn run_stdio() -> Result<(), String> {
     Ok(())
 }
 
+fn header_value<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
+    request
+        .headers()
+        .iter()
+        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
+        .map(|h| h.value.as_str())
+}
+
+fn prefers_sse(accept: Option<&str>) -> bool {
+    match accept {
+        Some(val) => {
+            let lower = val.to_lowercase();
+            lower.contains("text/event-stream") && !lower.contains("application/json")
+        }
+        None => false,
+    }
+}
+
 pub fn run_http(bind_addr: &str) -> Result<(), String> {
     let server = Server::http(bind_addr)
         .map_err(|e| format!("Failed to bind HTTP server on {}: {}", bind_addr, e))?;
-    eprintln!("new-personal-mcp Streamable HTTP listening on http://{}/mcp", bind_addr);
+    eprintln!(
+        "new-personal-mcp Streamable HTTP listening on http://{}/mcp",
+        bind_addr
+    );
+    serve_http_with_server(server, None)
+}
+
+pub fn serve_http_with_server(server: Server, max_requests: Option<usize>) -> Result<(), String> {
+    let mut sessions: HashSet<String> = HashSet::new();
+    let mut handled = 0usize;
 
     for mut request in server.incoming_requests() {
+        handled += 1;
         let url = request.url().to_string();
         let method = request.method().clone();
 
@@ -122,34 +152,111 @@ pub fn run_http(bind_addr: &str) -> Result<(), String> {
             let body = r#"{"status":"ok","service":"new-personal-mcp"}"#;
             let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
             let _ = request.respond(Response::from_string(body).with_header(header));
-            continue;
-        }
+        } else if method == Method::Get && (url == "/mcp" || url == "/") {
+            // Server does not push unsolicited SSE notifications; per MCP Streamable HTTP spec, return 405.
+            let body = r#"{"error":"Method Not Allowed: server-initiated GET SSE stream is not enabled in MVP"}"#;
+            let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
+            let _ = request.respond(
+                Response::from_string(body)
+                    .with_status_code(StatusCode(405))
+                    .with_header(header),
+            );
+        } else if method == Method::Delete && (url == "/mcp" || url == "/") {
+            let sid = header_value(&request, "Mcp-Session-Id").map(|s| s.to_string());
+            match sid {
+                Some(id) if sessions.remove(&id) => {
+                    let _ = request.respond(Response::empty(StatusCode(200)));
+                }
+                _ => {
+                    let _ = request.respond(Response::empty(StatusCode(404)));
+                }
+            }
+        } else if method == Method::Post && (url == "/mcp" || url == "/") {
+            let incoming_sid = header_value(&request, "Mcp-Session-Id").map(|s| s.to_string());
+            let want_sse = prefers_sse(header_value(&request, "Accept"));
 
-        if method == Method::Post && (url == "/mcp" || url == "/") {
             let mut body = String::new();
             if let Err(e) = request.as_reader().read_to_string(&mut body) {
                 let _ = request.respond(
                     Response::from_string(format!("{{\"error\":\"{}\"}}", e))
                         .with_status_code(StatusCode(400)),
                 );
+                if max_requests.map_or(false, |m| handled >= m) {
+                    break;
+                }
                 continue;
             }
 
-            match handle_jsonrpc_message(body.trim()) {
-                Some(resp) => {
-                    let json_str = serde_json::to_string(&resp).unwrap_or_default();
-                    let header =
-                        Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
-                    let _ = request.respond(Response::from_string(json_str).with_header(header));
-                }
-                None => {
-                    let _ = request.respond(Response::empty(StatusCode(202)));
+            let trimmed = body.trim();
+            let parsed_req: Option<Value> = serde_json::from_str(trimmed).ok();
+            let is_initialize = parsed_req
+                .as_ref()
+                .and_then(|v| v.get("method"))
+                .and_then(|m| m.as_str())
+                == Some("initialize");
+
+            // Validate session if client sent Mcp-Session-Id on non-initialize request
+            if !is_initialize {
+                if let Some(ref sid) = incoming_sid {
+                    if !sessions.contains(sid) {
+                        let _ = request.respond(Response::empty(StatusCode(404)));
+                        if max_requests.map_or(false, |m| handled >= m) {
+                            break;
+                        }
+                        continue;
+                    }
                 }
             }
-            continue;
+
+            let active_sid = if is_initialize {
+                let new_sid = Uuid::new_v4().to_string();
+                sessions.insert(new_sid.clone());
+                Some(new_sid)
+            } else {
+                incoming_sid
+            };
+
+            match handle_jsonrpc_message(trimmed) {
+                Some(resp) => {
+                    let json_str = serde_json::to_string(&resp).unwrap_or_default();
+                    let mut response = if want_sse {
+                        let sse_body = format!("event: message\ndata: {}\n\n", json_str);
+                        let ct = Header::from_bytes(
+                            &b"Content-Type"[..],
+                            &b"text/event-stream; charset=utf-8"[..],
+                        )
+                        .unwrap();
+                        Response::from_string(sse_body).with_header(ct)
+                    } else {
+                        let ct = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
+                            .unwrap();
+                        Response::from_string(json_str).with_header(ct)
+                    };
+
+                    if let Some(sid) = active_sid {
+                        if let Ok(sh) = Header::from_bytes(&b"Mcp-Session-Id"[..], sid.as_bytes()) {
+                            response = response.with_header(sh);
+                        }
+                    }
+                    let _ = request.respond(response);
+                }
+                None => {
+                    let mut response = Response::empty(StatusCode(202));
+                    if let Some(sid) = active_sid {
+                        if let Ok(sh) = Header::from_bytes(&b"Mcp-Session-Id"[..], sid.as_bytes()) {
+                            response = response.with_header(sh);
+                        }
+                    }
+                    let _ = request.respond(response);
+                }
+            }
+        } else {
+            let _ = request.respond(Response::empty(StatusCode(404)));
         }
 
-        let _ = request.respond(Response::empty(StatusCode(404)));
+        if max_requests.map_or(false, |m| handled >= m) {
+            break;
+        }
     }
 
     Ok(())

@@ -122,6 +122,10 @@ impl KnowledgeStore {
                 git_ref TEXT NOT NULL,
                 ts TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS sync_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             ",
             )
             .map_err(|e| format!("Failed to init schema: {}", e))
@@ -132,6 +136,16 @@ impl KnowledgeStore {
         if !events_file.exists() {
             return Ok(false);
         }
+
+        let current_sha = sha256_file(events_file)?;
+        let stored_sha: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM sync_meta WHERE key = 'events_sha256'",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
 
         let db_count: i64 = self
             .conn
@@ -153,7 +167,10 @@ impl KnowledgeStore {
             events.push(ev);
         }
 
-        if !force_rebuild && (events.len() as i64) == db_count {
+        if !force_rebuild
+            && stored_sha.as_deref() == Some(current_sha.as_str())
+            && (events.len() as i64) == db_count
+        {
             return Ok(false);
         }
 
@@ -169,6 +186,7 @@ impl KnowledgeStore {
                 DELETE FROM discrepancies;
                 DELETE FROM twin_projections;
                 DELETE FROM history_events;
+                DELETE FROM sync_meta;
                 ",
             )
             .map_err(|e| format!("Failed to clear tables for rebuild: {}", e))?;
@@ -176,6 +194,13 @@ impl KnowledgeStore {
         for ev in &events {
             self.apply_event_to_db(ev)?;
         }
+
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('events_sha256', ?1)",
+                params![current_sha],
+            )
+            .map_err(|e| format!("Failed to update sync_meta: {}", e))?;
 
         Ok(true)
     }
@@ -210,8 +235,19 @@ impl KnowledgeStore {
             .map_err(|e| format!("Failed to open {} for append: {}", self.events_path, e))?;
         writeln!(file, "{}", line)
             .map_err(|e| format!("Failed to append event: {}", e))?;
+        file.flush()
+            .map_err(|e| format!("Failed to flush event: {}", e))?;
 
         self.apply_event_to_db(&ev)?;
+
+        let updated_sha = sha256_file(Path::new(&self.events_path))?;
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('events_sha256', ?1)",
+                params![updated_sha],
+            )
+            .map_err(|e| format!("Failed to update sync_meta after append: {}", e))?;
+
         Ok(ev)
     }
 

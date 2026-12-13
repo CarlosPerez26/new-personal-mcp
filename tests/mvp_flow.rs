@@ -142,3 +142,116 @@ fn mcp_jsonrpc_initialize_and_tools_list() {
     let tools = list_resp["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 5);
 }
+
+#[test]
+fn sqlite_rebuilds_when_events_jsonl_modified_with_same_line_count() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn add(a: i32, b: i32) -> i32 { a + b }\n").unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "dimension": "capabilities",
+            "statement": "ORIGINAL_STATEMENT",
+            "epistemic_kind": "direct_evidence",
+            "status": "verified",
+            "evidence": [{ "file_path": "src/lib.rs", "line_start": 1, "line_end": 1, "summary": "add fn" }]
+        }),
+    )
+    .unwrap();
+
+    // Modify events.jsonl in place keeping exact same line count
+    let events_path = repo.join(".personal-mcp/events.jsonl");
+    let original = fs::read_to_string(&events_path).unwrap();
+    let modified = original.replace("ORIGINAL_STATEMENT", "UPDATED_STATEMENT_VIA_GIT_MERGE");
+    assert_eq!(original.lines().count(), modified.lines().count());
+    fs::write(&events_path, modified).unwrap();
+
+    // context_resume must detect hash mismatch and rebuild SQLite without deleting knowledge.db
+    let resume = dispatch_tool("context_resume", &json!({ "repo_path": repo_str })).unwrap();
+    assert_eq!(resume.data["db_rebuilt_from_events"], true);
+    let claims = resume.data["summary"]["recent_claims"].as_array().unwrap();
+    assert_eq!(claims[0]["statement"], "UPDATED_STATEMENT_VIA_GIT_MERGE");
+}
+
+#[test]
+fn http_streamable_session_and_sse_framing() {
+    use new_personal_mcp::mcp::serve_http_with_server;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::thread;
+    use tiny_http::Server;
+
+    let server = Server::http("127.0.0.1:0").expect("bind ephemeral port");
+    let addr = server.server_addr().to_ip().unwrap();
+
+    let handle = thread::spawn(move || {
+        serve_http_with_server(server, Some(4)).unwrap();
+    });
+
+    let send_http = |req_str: &str| -> String {
+        let mut stream = TcpStream::connect(addr).expect("connect to test server");
+        stream.write_all(req_str.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        resp
+    };
+
+    // 1. initialize -> gets Mcp-Session-Id header
+    let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+    let init_req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        init_body.len(),
+        init_body
+    );
+    let init_resp = send_http(&init_req);
+    assert!(init_resp.contains("200 OK"));
+    let sid = init_resp
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("mcp-session-id:"))
+        .expect("Mcp-Session-Id header missing")
+        .split(':')
+        .nth(1)
+        .unwrap()
+        .trim()
+        .to_string();
+
+    // 2. tools/list with Accept: text/event-stream -> SSE framing
+    let list_body = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
+    let list_req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nMcp-Session-Id: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        sid,
+        list_body.len(),
+        list_body
+    );
+    let list_resp = send_http(&list_req);
+    assert!(list_resp.to_ascii_lowercase().contains("text/event-stream"));
+    assert!(list_resp.contains("event: message\ndata: "));
+
+    // 3. DELETE /mcp -> terminates session (200 OK)
+    let del_req = format!(
+        "DELETE /mcp HTTP/1.1\r\nHost: localhost\r\nMcp-Session-Id: {}\r\nConnection: close\r\n\r\n",
+        sid
+    );
+    let del_resp = send_http(&del_req);
+    assert!(del_resp.contains("200 OK"));
+
+    // 4. Subsequent POST with terminated session -> 404 Not Found
+    let post_after = format!(
+        "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nMcp-Session-Id: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        sid,
+        list_body.len(),
+        list_body
+    );
+    let after_resp = send_http(&post_after);
+    assert!(after_resp.contains("404"));
+
+    handle.join().unwrap();
+}
+
