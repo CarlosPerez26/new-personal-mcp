@@ -140,7 +140,7 @@ fn mcp_jsonrpc_initialize_and_tools_list() {
     let list_req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
     let list_resp = handle_jsonrpc_message(list_req).expect("should return tools list");
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 7);
 }
 
 #[test]
@@ -551,6 +551,119 @@ fn inspect_blocks_uses_evidence_collected_supports_tsx_and_paginates() {
     .unwrap();
     assert_eq!(tsx.data["files"][0]["blocks"][0]["symbol"], "Button");
 }
+
+#[test]
+fn treesitter_adapters_extract_rust_impl_methods_go_receivers_and_skip_non_utf8() {
+    let ext_dir = TempDir::new().expect("create external dir");
+    let tmp = TempDir::new().expect("create repo dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("src/engine.rs"),
+        "pub struct Engine;\nimpl Engine {\n    pub(crate) fn run(&self) { helper(); }\n}\nfn helper() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/server.go"),
+        "package main\ntype Server struct{}\nfunc (s *Server) Start() {\n    initRoutes()\n}\nfunc initRoutes() {}\n",
+    )
+    .unwrap();
+    // Non-UTF8 binary file with unknown extension must NOT abort batch inspect_blocks
+    fs::write(repo.join("src/asset.bin"), &[0xff, 0xfe, 0x00, 0x81]).unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    let ext_str = ext_dir.path().to_string_lossy().to_string();
+
+    dispatch_tool(
+        "profile_init",
+        &json!({
+            "repo_path": repo_str,
+            "project_id": "stage2-custom-ext",
+            "storage_mode": "external",
+            "external_dir": ext_str
+        }),
+    )
+    .unwrap();
+
+    let res = dispatch_tool("inspect_blocks", &json!({ "repo_path": repo_str })).unwrap();
+    assert!(res.ok);
+    let files = res.data["files"].as_array().unwrap();
+    assert_eq!(files.len(), 3);
+
+    let rs = files.iter().find(|f| f["file_path"] == "src/engine.rs").unwrap();
+    assert_eq!(rs["analyzer"], "treesitter_rust_v1");
+    let rs_blocks = rs["blocks"].as_array().unwrap();
+    assert!(rs_blocks.iter().any(|b| b["symbol"] == "Engine.run" && b["kind"] == "method"));
+    assert!(rs["static_references"].as_array().unwrap().iter().any(|r| r["to_ref"] == "helper" && r["resolution_status"] == "resolved_static"));
+
+    let go = files.iter().find(|f| f["file_path"] == "src/server.go").unwrap();
+    assert_eq!(go["analyzer"], "treesitter_go_v1");
+    let go_blocks = go["blocks"].as_array().unwrap();
+    assert!(go_blocks.iter().any(|b| b["symbol"] == "Server.Start" && b["kind"] == "method"));
+
+    let bin = files.iter().find(|f| f["file_path"] == "src/asset.bin").unwrap();
+    assert_eq!(bin["analyzer"], "binary_skip_v1");
+}
+
+#[test]
+fn expand_context_navigates_cycles_and_reports_ambiguity() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/a.ts"), "export function run() {}\n").unwrap();
+    fs::write(repo.join("src/b.ts"), "export function run() {}\n").unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    // Record colliding symbol 'run' in two files + cyclic relation a -> b -> a
+    dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "dimension": "capabilities",
+            "statement": "Run A",
+            "epistemic_kind": "direct_evidence",
+            "status": "verified",
+            "evidence": [{ "file_path": "src/a.ts", "line_start": 1, "line_end": 1, "symbol": "run", "summary": "run A" }],
+            "relations": [{ "from_ref": "src/a.ts::run", "to_ref": "src/b.ts::run", "epistemic_origin": "static_reference", "semantic_type": "calls" }]
+        }),
+    )
+    .unwrap();
+    dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "dimension": "capabilities",
+            "statement": "Run B",
+            "epistemic_kind": "direct_evidence",
+            "status": "verified",
+            "evidence": [{ "file_path": "src/b.ts", "line_start": 1, "line_end": 1, "symbol": "run", "summary": "run B" }],
+            "relations": [{ "from_ref": "src/b.ts::run", "to_ref": "src/a.ts::run", "epistemic_origin": "static_reference", "semantic_type": "calls" }]
+        }),
+    )
+    .unwrap();
+
+    // Bare 'run' must trigger explicit disambiguation
+    let amb = dispatch_tool(
+        "expand_context",
+        &json!({ "repo_path": repo_str, "target": "run" }),
+    )
+    .unwrap();
+    assert_eq!(amb.data["ambiguous"], true);
+    assert_eq!(amb.data["candidates"].as_array().unwrap().len(), 2);
+
+    // Qualified target expands without infinite loop on cycle
+    let exp = dispatch_tool(
+        "expand_context",
+        &json!({ "repo_path": repo_str, "target": "src/a.ts::run", "depth": 2 }),
+    )
+    .unwrap();
+    assert!(exp.ok);
+    assert_eq!(exp.data["relations"].as_array().unwrap().len(), 2);
+    assert_eq!(exp.data["claims"].as_array().unwrap().len(), 2);
+}
+
 
 
 

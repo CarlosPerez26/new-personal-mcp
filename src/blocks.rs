@@ -1,4 +1,5 @@
-use crate::git_util::{sha256_bytes, sha256_file};
+use crate::ast::{select_ast_adapter, CoverageReport, StaticReference, UnresolvedItem};
+use crate::git_util::sha256_bytes;
 use serde::Serialize;
 use std::fs;
 use std::path::Path;
@@ -6,9 +7,15 @@ use std::path::Path;
 #[derive(Debug, Clone, Serialize)]
 pub struct ExtractedBlock {
     pub symbol: String,
+    pub symbol_identity: String,
     pub kind: String,
+    pub node_type: String,
+    pub parent_symbol: Option<String>,
+    pub visibility: Option<String>,
     pub line_start: usize,
     pub line_end: usize,
+    pub byte_start: usize,
+    pub byte_end: usize,
     pub block_sha256: String,
     pub signature: String,
 }
@@ -32,6 +39,8 @@ pub fn is_framework_or_config_file(rel_path: &str) -> bool {
         || lower.ends_with(".jpeg")
         || lower.ends_with(".gif")
         || lower.ends_with(".ico")
+        || lower.ends_with(".tiff")
+        || lower.ends_with(".tif")
         || lower.ends_with(".woff")
         || lower.ends_with(".woff2")
         || lower.ends_with(".wasm")
@@ -70,17 +79,97 @@ pub struct FileBlocksReport {
     pub file_sha256: String,
     pub total_lines: usize,
     pub blocks: Vec<ExtractedBlock>,
+    pub static_references: Vec<StaticReference>,
+    pub unresolved_items: Vec<UnresolvedItem>,
+    pub coverage: Option<CoverageReport>,
     pub unresolved: Vec<String>,
 }
 
 pub fn extract_file_blocks(repo_root: &Path, rel_path: &str) -> Result<FileBlocksReport, String> {
     let full = crate::git_util::resolve_safe_read_path(repo_root, rel_path)?;
-    let file_sha256 = sha256_file(&full)?;
-    let content = fs::read_to_string(&full)
+    let raw_bytes = fs::read(&full)
         .map_err(|e| format!("Failed to read {}: {}", rel_path, e))?;
+    let file_sha256 = sha256_bytes(&raw_bytes);
+
+    let content = match std::str::from_utf8(&raw_bytes) {
+        Ok(s) => s,
+        Err(_) => {
+            let msg = format!("Archivo binario o no-UTF8 omitido: {}", rel_path);
+            return Ok(FileBlocksReport {
+                analyzer: "binary_skip_v1".to_string(),
+                file_path: rel_path.to_string(),
+                file_sha256,
+                total_lines: 0,
+                blocks: vec![],
+                static_references: vec![],
+                unresolved_items: vec![UnresolvedItem {
+                    category: "parser_unparsed".to_string(),
+                    detail: msg.clone(),
+                    line_start: 0,
+                    line_end: 0,
+                }],
+                coverage: None,
+                unresolved: vec![msg],
+            });
+        }
+    };
+
     let lines: Vec<&str> = content.lines().collect();
     let total_lines = lines.len();
 
+    if let Some(adapter) = select_ast_adapter(rel_path) {
+        if let Ok(tree) = adapter.parse(content, rel_path) {
+            let units = adapter.extract_units(&tree, content, rel_path, &file_sha256);
+            let (static_refs, mut unresolved_items) =
+                adapter.extract_references(&tree, content, rel_path, &units);
+            let coverage = adapter.report_coverage(&tree, &units, &mut unresolved_items);
+            let unresolved: Vec<String> = unresolved_items
+                .iter()
+                .map(|u| format!("[{}] L{}: {}", u.category, u.line_start, u.detail))
+                .collect();
+            let mut blocks: Vec<ExtractedBlock> = units
+                .into_iter()
+                .map(|u| ExtractedBlock {
+                    symbol: u.symbol,
+                    symbol_identity: u.symbol_identity,
+                    kind: u.kind,
+                    node_type: u.node_type,
+                    parent_symbol: u.parent_symbol,
+                    visibility: u.visibility,
+                    line_start: u.line_start,
+                    line_end: u.line_end,
+                    byte_start: u.byte_start,
+                    byte_end: u.byte_end,
+                    block_sha256: u.block_sha256,
+                    signature: u.signature,
+                })
+                .collect();
+
+            if blocks.is_empty()
+                && lines
+                    .iter()
+                    .any(|l| !l.trim().is_empty() && !l.trim().starts_with("//"))
+            {
+                let mut boot = make_block(&lines, "module_bootstrap", "module_bootstrap", 1, lines.len());
+                boot.symbol_identity = format!("{}::module_bootstrap#module_bootstrap", rel_path);
+                blocks.push(boot);
+            }
+
+            return Ok(FileBlocksReport {
+                analyzer: coverage.metadata.analyzer_id.clone(),
+                file_path: rel_path.to_string(),
+                file_sha256,
+                total_lines,
+                blocks,
+                static_references: static_refs,
+                unresolved_items,
+                coverage: Some(coverage),
+                unresolved,
+            });
+        }
+    }
+
+    // Fallback to block_extractor_v1 for .svelte, .py, or unadapted extensions
     let ext = Path::new(rel_path)
         .extension()
         .and_then(|e| e.to_str())
@@ -88,7 +177,7 @@ pub fn extract_file_blocks(repo_root: &Path, rel_path: &str) -> Result<FileBlock
         .to_lowercase();
 
     let mut unresolved = Vec::new();
-    let blocks = match ext.as_str() {
+    let mut blocks = match ext.as_str() {
         "svelte" => extract_svelte_blocks(&lines, &mut unresolved),
         "ts" | "tsx" | "js" | "jsx" | "mts" | "cts" | "rs" | "go" => {
             extract_brace_blocks(&lines, &ext, &mut unresolved)
@@ -107,12 +196,29 @@ pub fn extract_file_blocks(repo_root: &Path, rel_path: &str) -> Result<FileBlock
         }
     };
 
+    for b in &mut blocks {
+        b.symbol_identity = format!("{}::{}#{}", rel_path, b.symbol, b.kind);
+    }
+
+    let unresolved_items: Vec<UnresolvedItem> = unresolved
+        .iter()
+        .map(|msg| UnresolvedItem {
+            category: "unsupported_construct".to_string(),
+            detail: msg.clone(),
+            line_start: 1,
+            line_end: total_lines,
+        })
+        .collect();
+
     Ok(FileBlocksReport {
         analyzer: "block_extractor_v1".to_string(),
         file_path: rel_path.to_string(),
         file_sha256,
         total_lines,
         blocks,
+        static_references: vec![],
+        unresolved_items,
+        coverage: None,
         unresolved,
     })
 }
@@ -124,9 +230,15 @@ fn make_block(lines: &[&str], symbol: &str, kind: &str, start: usize, end: usize
     let sig = lines.get(s).copied().unwrap_or("").trim().to_string();
     ExtractedBlock {
         symbol: symbol.to_string(),
+        symbol_identity: format!("{}#{}", symbol, kind),
         kind: kind.to_string(),
+        node_type: kind.to_string(),
+        parent_symbol: None,
+        visibility: None,
         line_start: start,
         line_end: end,
+        byte_start: 0,
+        byte_end: slice.len(),
         block_sha256: sha256_bytes(slice.as_bytes()),
         signature: sig,
     }

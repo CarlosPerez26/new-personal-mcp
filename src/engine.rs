@@ -131,6 +131,24 @@ pub fn tool_definitions() -> Value {
                 },
                 "required": ["repo_path"]
             }
+        },
+        {
+            "name": "expand_context",
+            "description": "Navega progresivamente el grafo de relaciones, dependencias, invocadores y afirmaciones canónicas a partir de un símbolo, archivo o claim_id con límites explícitos.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo_path": { "type": "string" },
+                    "target": { "type": "string", "description": "claim_id, symbol_identity, file_path o nombre de símbolo" },
+                    "direction": { "type": "string", "enum": ["outgoing", "incoming", "both"], "default": "both" },
+                    "depth": { "type": "integer", "default": 1, "minimum": 1, "maximum": 2 },
+                    "max_nodes": { "type": "integer", "default": 50 },
+                    "max_relations": { "type": "integer", "default": 100 },
+                    "epistemic_filter": { "type": "string", "enum": ["static_reference", "runtime_observed", "semantic_inference"] },
+                    "include_stale": { "type": "boolean", "default": true }
+                },
+                "required": ["repo_path", "target"]
+            }
         }
     ])
 }
@@ -143,6 +161,7 @@ pub fn dispatch_tool(tool_name: &str, args: &Value) -> Result<ToolEnvelope, Stri
         "inspect_blocks" => handle_inspect_blocks(args),
         "record_claim" => handle_record_claim(args),
         "twin_sync" => handle_twin_sync(args),
+        "expand_context" => handle_expand_context(args),
         _ => Err(format!("Unknown tool: {}", tool_name)),
     }
 }
@@ -721,3 +740,299 @@ fn handle_twin_sync(args: &Value) -> Result<ToolEnvelope, String> {
         },
     })
 }
+
+fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
+    use std::collections::{BTreeMap, HashSet, VecDeque};
+
+    let repo_path_str = require_str(args, "repo_path")?;
+    let target = require_str(args, "target")?;
+    let direction = args
+        .get("direction")
+        .and_then(|v| v.as_str())
+        .unwrap_or("both");
+    let depth_limit = args
+        .get("depth")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1)
+        .clamp(1, 2) as usize;
+    let max_nodes = args
+        .get("max_nodes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(50)
+        .max(1) as usize;
+    let max_relations = args
+        .get("max_relations")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(100)
+        .max(1) as usize;
+    let epistemic_filter = args.get("epistemic_filter").and_then(|v| v.as_str());
+    let include_stale = args
+        .get("include_stale")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let profile = load_profile_for_repo(Path::new(repo_path_str))?;
+    let (store, _) = KnowledgeStore::open_and_sync(&profile)?;
+    let repo_root = Path::new(&profile.repo_path);
+    let git_ref = current_git_ref(repo_root);
+
+    // Load stored relations and claims
+    let mut rstmt = store
+        .conn
+        .prepare("SELECT from_ref, to_ref, epistemic_origin, semantic_type FROM relations")
+        .map_err(|e| format!("relations query error: {}", e))?;
+    let mut all_edges: Vec<(String, String, String, String, String)> = rstmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                "stored_relation".to_string(),
+            ))
+        })
+        .map_err(|e| format!("relations map error: {}", e))?
+        .filter_map(|r| r.ok())
+        .collect();
+    drop(rstmt);
+
+    // If target looks like a relative file inside repo, also enrich with AST static_references
+    let mut resolved_file_target: Option<String> = None;
+    if let Ok(_) = crate::git_util::resolve_safe_read_path(repo_root, target) {
+        resolved_file_target = Some(target.to_string());
+        if let Ok(rep) = extract_file_blocks(repo_root, target) {
+            for sr in rep.static_references {
+                all_edges.push((
+                    sr.from_ref,
+                    sr.to_ref,
+                    sr.epistemic_origin,
+                    sr.semantic_type,
+                    sr.resolution_status,
+                ));
+            }
+        }
+    }
+
+    // Load claims joined with evidence for symbol/file matching
+    let mut cstmt = store
+        .conn
+        .prepare(
+            "SELECT c.id, c.dimension, c.statement, c.epistemic_kind, c.status, e.file_path, e.symbol
+             FROM claims c
+             LEFT JOIN claim_evidence ce ON ce.claim_id = c.id
+             LEFT JOIN evidence e ON e.id = ce.evidence_id",
+        )
+        .map_err(|e| format!("claims query error: {}", e))?;
+    let claim_rows: Vec<(String, String, String, String, String, Option<String>, Option<String>)> =
+        cstmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })
+            .map_err(|e| format!("claims map error: {}", e))?
+            .filter_map(|r| r.ok())
+            .collect();
+    drop(cstmt);
+
+    // Check explicit disambiguation for bare symbol names
+    let is_qualified = target.contains("::") || target.starts_with("clm-") || resolved_file_target.is_some();
+    if !is_qualified {
+        let mut candidates: BTreeMap<String, Value> = BTreeMap::new();
+        for (cid, _dim, stmt, _ekind, status, fp, sym) in &claim_rows {
+            if sym.as_deref() == Some(target) {
+                let ref_id = format!("{}::{}", fp.as_deref().unwrap_or(""), target);
+                candidates.entry(ref_id.clone()).or_insert_with(|| {
+                    json!({
+                        "target_ref": ref_id,
+                        "claim_id": cid,
+                        "status": status,
+                        "statement": stmt
+                    })
+                });
+            }
+        }
+        if candidates.len() > 1 {
+            let cand_list: Vec<Value> = candidates.into_values().collect();
+            return Ok(ToolEnvelope {
+                ok: true,
+                tool: "expand_context".into(),
+                project_id: profile.project_id,
+                git_ref,
+                data: json!({
+                    "target": target,
+                    "ambiguous": true,
+                    "candidates": cand_list
+                }),
+                next_steps: vec![NextStep {
+                    tool: "expand_context".into(),
+                    reason: "El símbolo coincide con múltiples ubicaciones; selecciona el target_ref exacto.".into(),
+                    suggested_args: json!({
+                        "repo_path": profile.repo_path,
+                        "target": cand_list[0]["target_ref"]
+                    }),
+                }],
+                warnings: vec![format!("Ambigüedad explícita: '{}' coincide con {} candidatos.", target, cand_list.len())],
+            });
+        }
+    }
+
+    // Resolve seed refs from target (claim_id -> file::symbol, file_path -> file + its symbols, or symbol_identity)
+    let mut seed_refs: Vec<String> = vec![target.to_string()];
+    for (cid, _dim, _stmt, _ekind, _status, fp, sym) in &claim_rows {
+        if cid == target {
+            if let (Some(f), Some(s)) = (fp, sym) {
+                seed_refs.push(format!("{}::{}", f, s));
+            }
+        } else if fp.as_deref() == Some(target) {
+            if let Some(s) = sym {
+                seed_refs.push(format!("{}::{}", target, s));
+            }
+        }
+    }
+
+    // Deduplicate and sort edges deterministically
+    let mut seen_edges: HashSet<(String, String, String, String)> = HashSet::new();
+    let mut deduped_edges: Vec<(String, String, String, String, String)> = Vec::new();
+    for (from_r, to_r, ep, sem, res_st) in all_edges {
+        if let Some(ef) = epistemic_filter {
+            if ep != ef {
+                continue;
+            }
+        }
+        if seen_edges.insert((from_r.clone(), to_r.clone(), sem.clone(), ep.clone())) {
+            deduped_edges.push((from_r, to_r, ep, sem, res_st));
+        }
+    }
+    deduped_edges.sort();
+
+    let node_matches = |edge_ref: &str, node: &str| -> bool {
+        edge_ref == node
+            || edge_ref.starts_with(&format!("{}::", node))
+            || edge_ref.starts_with(&format!("{}#", node))
+            || (!node.contains("::") && edge_ref.ends_with(&format!("::{}", node)))
+    };
+
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut emitted_edges: HashSet<(String, String, String, String)> = HashSet::new();
+    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+    let mut collected_nodes: Vec<Value> = Vec::new();
+    let mut collected_edges: Vec<Value> = Vec::new();
+    let mut unresolved_refs: Vec<String> = Vec::new();
+    let mut truncated = false;
+
+    for s in &seed_refs {
+        if visited.insert(s.clone()) && collected_nodes.len() < max_nodes {
+            queue.push_back((s.clone(), 0));
+            collected_nodes.push(json!({ "ref": s, "depth": 0 }));
+        }
+    }
+
+    while let Some((curr, d)) = queue.pop_front() {
+        if d >= depth_limit {
+            continue;
+        }
+        for (from_r, to_r, ep, sem, res_st) in &deduped_edges {
+            let match_out = (direction == "outgoing" || direction == "both") && node_matches(from_r, &curr);
+            let match_in = (direction == "incoming" || direction == "both") && node_matches(to_r, &curr);
+            if !match_out && !match_in {
+                continue;
+            }
+            if !emitted_edges.insert((from_r.clone(), to_r.clone(), sem.clone(), ep.clone())) {
+                continue;
+            }
+            if collected_edges.len() >= max_relations {
+                truncated = true;
+                break;
+            }
+            collected_edges.push(json!({
+                "from_ref": from_r,
+                "to_ref": to_r,
+                "epistemic_origin": ep,
+                "semantic_type": sem,
+                "resolution_status": res_st,
+                "depth": d + 1
+            }));
+            if res_st == "detected" && !unresolved_refs.contains(to_r) {
+                unresolved_refs.push(to_r.clone());
+            }
+
+            let next_node = if match_out { to_r } else { from_r };
+            if !visited.contains(next_node) {
+                if collected_nodes.len() >= max_nodes {
+                    truncated = true;
+                } else {
+                    visited.insert(next_node.clone());
+                    collected_nodes.push(json!({ "ref": next_node, "depth": d + 1 }));
+                    queue.push_back((next_node.clone(), d + 1));
+                }
+            }
+        }
+        if truncated {
+            break;
+        }
+    }
+
+    // Collect related claims for visited nodes
+    let mut related_claims: Vec<Value> = Vec::new();
+    let mut seen_claims: HashSet<String> = HashSet::new();
+    for (cid, dim, stmt, ekind, status, fp, sym) in &claim_rows {
+        if !include_stale && status == "stale" {
+            continue;
+        }
+        let ref_str = match (fp, sym) {
+            (Some(f), Some(s)) => format!("{}::{}", f, s),
+            (Some(f), None) => f.clone(),
+            _ => String::new(),
+        };
+        let matches_any = cid == target
+            || visited
+                .iter()
+                .any(|v| v == cid || (!ref_str.is_empty() && (node_matches(&ref_str, v) || node_matches(v, &ref_str))));
+        if matches_any && seen_claims.insert(cid.clone()) {
+            related_claims.push(json!({
+                "claim_id": cid,
+                "dimension": dim,
+                "statement": stmt,
+                "epistemic_kind": ekind,
+                "status": status,
+                "file_path": fp,
+                "symbol": sym
+            }));
+        }
+    }
+
+    Ok(ToolEnvelope {
+        ok: true,
+        tool: "expand_context".into(),
+        project_id: profile.project_id,
+        git_ref,
+        data: json!({
+            "target": target,
+            "direction": direction,
+            "depth": depth_limit,
+            "truncated": truncated,
+            "nodes": collected_nodes,
+            "relations": collected_edges,
+            "claims": related_claims,
+            "unresolved_refs": unresolved_refs
+        }),
+        next_steps: vec![NextStep {
+            tool: "record_claim".into(),
+            reason: "Registra nuevas afirmaciones o relaciones verificadas sobre los nodos descubiertos.".into(),
+            suggested_args: json!({ "repo_path": profile.repo_path }),
+        }],
+        warnings: if truncated {
+            vec![format!("Expansión truncada por límite (max_nodes={}, max_relations={}).", max_nodes, max_relations)]
+        } else {
+            vec![]
+        },
+    })
+}
+

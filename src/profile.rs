@@ -36,6 +36,16 @@ pub fn profile_path_in_repo(repo_path: &Path) -> PathBuf {
     repo_path.join(".personal-mcp").join("profile.json")
 }
 
+pub fn external_index_path(canon_repo: &Path) -> PathBuf {
+    let key = crate::git_util::sha256_bytes(canon_repo.to_string_lossy().as_bytes());
+    let base = if let Ok(home) = std::env::var("HOME") {
+        PathBuf::from(home).join(".personal-mcp").join("index")
+    } else {
+        PathBuf::from("/tmp").join("personal-mcp").join("index")
+    };
+    base.join(format!("{}.json", key))
+}
+
 pub fn load_profile_for_repo(repo_path: &Path) -> Result<ProjectProfile, String> {
     let canon_repo = fs::canonicalize(repo_path)
         .map_err(|e| format!("Invalid repo_path {}: {}", repo_path.display(), e))?;
@@ -51,6 +61,23 @@ pub fn load_profile_for_repo(repo_path: &Path) -> Result<ProjectProfile, String>
         prof.db_path = storage_dir.join("knowledge.db").to_string_lossy().to_string();
         prof.events_path = storage_dir.join("events.jsonl").to_string_lossy().to_string();
         return Ok(prof);
+    }
+
+    let idx_path = external_index_path(&canon_repo);
+    if idx_path.exists() {
+        if let Ok(idx_raw) = fs::read_to_string(&idx_path) {
+            if let Ok(idx_val) = serde_json::from_str::<serde_json::Value>(&idx_raw) {
+                if let Some(p) = idx_val.get("profile_path").and_then(|v| v.as_str()) {
+                    let pf = PathBuf::from(p);
+                    if pf.exists() {
+                        let raw = fs::read_to_string(&pf)
+                            .map_err(|e| format!("Failed to read {}: {}", pf.display(), e))?;
+                        return serde_json::from_str(&raw)
+                            .map_err(|e| format!("Invalid external profile JSON: {}", e));
+                    }
+                }
+            }
+        }
     }
 
     let project_id = repo_path
@@ -217,6 +244,18 @@ pub fn init_or_load_profile(
         .map_err(|e| format!("Failed to serialize profile: {}", e))?;
     fs::write(&profile_file, serialized)
         .map_err(|e| format!("Failed to write {}: {}", profile_file.display(), e))?;
+
+    if profile.storage_mode == StorageMode::External {
+        let idx_path = external_index_path(&canon_repo);
+        if let Some(parent) = idx_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let idx_json = serde_json::json!({
+            "repo_path": profile.repo_path,
+            "profile_path": profile_file.to_string_lossy()
+        });
+        let _ = fs::write(&idx_path, idx_json.to_string());
+    }
 
     Ok((profile, existed))
 }
