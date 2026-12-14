@@ -208,11 +208,12 @@ Este documento conserva las **fichas técnicas** de los repositorios externos in
 
 ---
 
-## 5. Ficha #5 — `forrestchang/andrej-karpathy-skills` (Investigación estructural completa)
+## 5. Ficha #5 — `multica-ai/andrej-karpathy-skills` (antes `forrestchang/andrej-karpathy-skills`, investigación cerrada)
 
-* **Repositorio:** `https://github.com/forrestchang/andrej-karpathy-skills`
+* **Repositorio:** `https://github.com/multica-ai/andrej-karpathy-skills` (referencia histórica: `forrestchang/andrej-karpathy-skills`)
+* **Autoría:** Proyecto comunitario creado por `forrestchang`, inspirado en observaciones públicas de Andrej Karpathy (no desarrollado por Andrej Karpathy).
 * **Commit SHA inspeccionado:** `2c606141936f1eeef17fa3043a72095b4765b9c2`
-* **Naturaleza:** Paquete declarativo multi-harness (`9` archivos de documentación/configuración, sin código ejecutable ni tests) que traduce las observaciones de Andrej Karpathy sobre fallos comunes de LLMs en 4 reglas de comportamiento para agentes de programación.
+* **Naturaleza:** Paquete declarativo con integraciones documentadas para **Claude Code y Cursor** (`9` archivos de documentación/configuración, sin código ejecutable ni tests) que traduce observaciones de Andrej Karpathy sobre fallos comunes de LLMs en 4 reglas de comportamiento para agentes de programación.
 
 #### 5.1 Niveles de conocimiento observados
 
@@ -221,17 +222,17 @@ Este documento conserva las **fichas técnicas** de los repositorios externos in
 | **Declarado** | Se presenta como un conjunto de directrices conductuales (`CLAUDE.md`, skill `karpathy-guidelines` y regla Cursor `.mdc`) para reducir asunciones silenciosas, sobreingeniería, ediciones fuera de alcance y criterios de éxito vagos mediante cuatro principios: *Think Before Coding*, *Simplicity First*, *Surgical Changes* y *Goal-Driven Execution*. |
 | **Implementado** | <ul><li>**Núcleo normativo en 3 copias sincronizadas manualmente:** `CLAUDE.md` (`66` líneas), `skills/karpathy-guidelines/SKILL.md` (`68` líneas, expuesto vía `.claude-plugin/plugin.json` y `marketplace.json`) y `.cursor/rules/karpathy-guidelines.mdc` (`71` líneas con `alwaysApply: true`). `CURSOR.md` advierte explícitamente que los contribuyentes deben mantener las 3 copias sincronizadas.</li><li>**Material pedagógico:** `EXAMPLES.md` (`523` líneas) contrasta anti-patrones vs. respuestas esperadas para cada principio; `README.md` y `README.zh.md` documentan instalación y motivación.</li><li>**Ausencia de ejecución:** no existen scripts, hooks (`PreToolUse`/`PostToolUse`), analizadores de diff, herramientas MCP ni suite de pruebas o evaluaciones.</li></ul> |
 | **Demostrado** | Se inspeccionó el contenido completo del repositorio en el commit `2c606141936f1eeef17fa3043a72095b4765b9c2`. Quedó verificado que el repositorio no contiene código ejecutable ni tests automatizados, y que no incluye benchmarks o métricas empíricas que demuestren reducción de errores en diffs reales. |
-| **Inferido** | A diferencia de `everything-claude-code` (hooks con `exitCode = 2`) o `ub-mode` (que delega en `crapper`/`dryer`/`mutator`), `andrej-karpathy-skills` **delega el 100% del cumplimiento en la disciplina del modelo** al leer el prompt. Su valor técnico radica en la **precisión operativa de sus restricciones negativas** (qué no tocar, cuándo detenerse ante ambigüedad y cómo distinguir huérfanos propios de código muerto preexistente). |
+| **Inferido** | A diferencia de `everything-claude-code` (hooks con `exitCode = 2`) o `ub-mode` (que delega en `crapper`/`dryer`/`mutator`), este repositorio **no implementa mecanismos deterministas de *enforcement*; el cumplimiento efectivo depende de que el harness cargue las instrucciones y de que el modelo las respete**. Su valor técnico radica en la **precisión operativa de sus restricciones negativas** y en actuar antes de la acción del agente para reducir errores de razonamiento, sin descubrir hechos del código ni verificar resultados. |
 
 #### 5.2 Frontera de responsabilidad
 
-| Dimensión | Qué ocurre en `forrestchang/andrej-karpathy-skills` |
+| Dimensión | Qué ocurre en `multica-ai/andrej-karpathy-skills` |
 | :--- | :--- |
 | **Responsabilidad interna** | Formular las 4 reglas en prosa compacta y ejemplos contrastivos (`EXAMPLES.md`), más los metadatos de distribución para Claude Code (`.claude-plugin/`) y Cursor (`.cursor/rules/`). |
-| **Responsabilidad delegada** | Al harness huésped: cargar `CLAUDE.md`, la skill o la regla `.mdc` (`alwaysApply: true`) en el contexto del agente. Al modelo: detenerse cuando hay ambigüedad, limitar el diff a lo pedido y ejecutar el bucle plan → verificación. |
+| **Responsabilidad delegada** | Al harness huésped (Claude Code o Cursor): cargar `CLAUDE.md`, la skill o la regla `.mdc` (`alwaysApply: true`) en el contexto del agente. Al modelo: detenerse cuando hay ambigüedad, limitar el diff a lo pedido y ejecutar el bucle plan → verificación. |
 | **Dependencias externas** | Harness compatible con `CLAUDE.md`, `SKILL.md` (Claude Code plugin) o `.cursor/rules/*.mdc` (Cursor); entorno de pruebas del proyecto objetivo para validar el principio 4 (*Goal-Driven Execution*). |
 | **Supuestos operativos** | El modelo atiende y prioriza las instrucciones del sistema/reglas durante toda la sesión sin degradación por tamaño de contexto, y existen pruebas o checks en el proyecto para verificar los criterios de éxito. |
-| **Límites de autonomía** | Sin mecanismos deterministas de bloqueo ni verificación: el repositorio no impide ediciones colaterales, sobreingeniería ni suposiciones silenciosas si el modelo ignora la regla. |
+| **Límites de autonomía** | Sin mecanismos deterministas de bloqueo ni verificación: el repositorio no impide ediciones colaterales, sobreingeniería ni suposiciones silenciosas si el harness no carga la regla o el modelo no la respeta. |
 
 #### 5.3 Cómo convierte principios de razonamiento en restricciones operativas
 
@@ -242,7 +243,34 @@ Este documento conserva las **fichas técnicas** de los repositorios externos in
 
 ---
 
-## 6. Evaluación frente a `new-personal-mcp` (sin comparación directa de rendimiento)
+## 6. Ficha #6 — `ayghri/i-have-adhd` (Investigación estructural profunda)
+
+* **Repositorio:** `https://github.com/ayghri/i-have-adhd`
+* **Commit SHA inspeccionado:** `658a9d0ff51e087300d864d8fa3569426337f997`
+* **Naturaleza:** Skill de estilo de salida y control de interacción para lectores con TDAH (`skills/i-have-adhd/SKILL.md`), empaquetada con hooks `SessionStart` (*always-on* opt-in), plugins/adaptadores para múltiples harnesses (Claude Code, Codex, Copilot, OpenCode, Cursor, Pi, Devin, Gemini, Kimi, Qwen), un harness de evaluación ejecutable con juez ciego (`evals/` + `scripts/`) y `8` archivos de pruebas en `tests/`.
+
+#### 6.1 Niveles de conocimiento observados
+
+| Nivel | Hallazgos principales |
+| :--- | :--- |
+| **Declarado** | Se presenta como una skill persistente de sesión (`/i-have-adhd`, desactivable con `"stop adhd mode"`) que moldea la salida para que un lector con TDAH pueda actuar sobre ella sin perder contexto ni saturarse, respaldada por evaluaciones pareadas con juez ciego y pruebas automatizadas. |
+| **Implementado** | <ul><li>**Contrato de presentación (`skills/i-have-adhd/SKILL.md`, `143` líneas):** 10 reglas de formato/interacción (*Lead with the next action*, *Number multi-step tasks*, *End with one concrete next action*, *Suppress tangents*, *Restate state every turn*, *Give specific time estimates*, *Make completed work visible*, *Matter-of-fact tone for errors*, *Cap lists to 5 items* separando presentación de retención interna, y *No preamble, no recap, no closing pleasantries*), `6` reglas de escape (*When to break the rules*, priorizando seguridad y el *system prompt* del harness) y un *Pre-send check* de 5 puntos.</li><li>**Inyección *always-on* (`hooks/hooks.json`, `hooks/always-on.mjs`):** hook `SessionStart` (`startup\|resume\|clear\|compact`) que busca `.i-have-adhd-always` en el directorio de configuración del cliente y, si existe, inyecta el cuerpo de `SKILL.md` (texto plano para Claude/Codex, JSON `{ additionalContext }` para Copilot); siempre sale con `0` (*fail-open*) para no bloquear el arranque.</li><li>**Plugins y adaptadores:** `.opencode/plugins/i-have-adhd.mjs` (registra skill, comando y hook `context` sobre `event.system`), `extensions/i-have-adhd.ts` (Pi), `com.github.copilot/`, `.cursor/skills/`, `.codex-plugin/`, `.devin-plugin/`, `gemini-extension.json`, `kimi.plugin.json`, `qwen-extension.json`.</li><li>**Harness de evaluación (`scripts/run_evals.py`, `scripts/judge.py`, `scripts/run_scenario_eval.py`):** ejecuta `14` casos (`evals/cases.jsonl`) × `3` ensayos con juez LLM ciego (`grader_rubric` recorta la sección de *release gate* para no filtrar nombres de condiciones) y valida escenarios multi-turno (`evals/scenarios/persistence-topic-switch-stop/`).</li></ul> |
+| **Demostrado** | <ul><li>**Suite de pruebas local ejecutada en esta VM:** `pytest -q /tmp/research/i-have-adhd/tests` aprobó al 100%: **`107 passed, 123 subtests passed in 4.46s`** (cubre hooks `always-on`, plugin OpenCode, plugin Copilot, scripts de evals/juez, paquetes y consistencia documental).</li><li>**Resultados declarados por el autor (`evals/RESULTS.md`, `claude-opus-4-8`, `84` filas):** el puntaje ponderado subió de `4.045` (baseline) a `4.473` (`+0.427`), pero **el *release gate* FALLÓ (`FAILED`)** por mantener `3` *blocking findings* (incluyendo `agent-owned-edit`, imposible de pasar por `--tools ""`, y una regresión de `-0.63` en `partial-success` donde la regla 8 presionó al modelo a afirmar una causa sin evidencia).</li></ul> |
+| **Inferido** | `i-have-adhd` aporta dos lecciones clave para `new-personal-mcp`: (1) **separar presentación acotada de retención completa** (*Regla 9*: limitar lo visible sin truncar el análisis ni el almacenamiento interno), y (2) **el riesgo epistemológico de forzar explicaciones causales** (*Regla 8* en `partial-success`: exigir *"cause, then fix"* sin un estado explícito de incertidumbre induce al modelo a fabricar causas sin evidencia). Además, demuestra cómo construir un harness de *evals* con juez ciego y *release gates* honestos que reportan sus propios fallos. |
+
+#### 6.2 Frontera de responsabilidad
+
+| Dimensión | Qué ocurre en `ayghri/i-have-adhd` |
+| :--- | :--- |
+| **Responsabilidad interna** | Definir las 10 reglas de presentación y 6 excepciones, proveer scripts/plugins de inyección `SessionStart` / `context` (`always-on.mjs`, `.opencode/plugins/`), mantener `107` tests unitarios/integración y el runner/juez ciego de `evals/`. |
+| **Responsabilidad delegada** | Al harness huésped: ejecutar `SessionStart` o el plugin correspondiente e inyectar el texto en el contexto del modelo. Al modelo: aplicar las reglas de formato en cada turno, recordar el estado entre turnos y respetar las excepciones de seguridad/ambigüedad. |
+| **Dependencias externas** | Node.js (para `always-on.mjs` y plugin OpenCode) o `sh`/`pwsh` de respaldo; Python 3 + `pytest` para tests; CLI de LLM (p. ej. Claude Code) para correr `scripts/run_evals.py` / `judge.py`. |
+| **Supuestos operativos** | Para el modo *always-on*, el usuario creó el archivo bandera `.i-have-adhd-always`; el modelo respeta las reglas de escape cuando una regla de brevedad/formato entra en conflicto con el *system prompt* o la falta de evidencia. |
+| **Límites de autonomía** | El hook `SessionStart` es estrictamente *fail-open* (`exit 0`) y no bloquea herramientas; la adherencia al formato y a no fabricar causas sin evidencia sigue dependiendo del modelo en tiempo de inferencia. |
+
+---
+
+## 7. Evaluación frente a `new-personal-mcp` (sin comparación directa de rendimiento)
 
 | Concepto / Mecanismo | Origen | Evaluación frente a `new-personal-mcp` |
 | :--- | :--- | :--- |
@@ -257,4 +285,6 @@ Este documento conserva las **fichas técnicas** de los repositorios externos in
 | **Memoria de *handoff* entre harnesses vs. Conocimiento AST verificable** | `affaan-m/everything-claude-code` (`ECC Memory Vault`) | **Complementarios:** `ECC Memory Vault` (`ecc.memory.v1`) resuelve continuidad operativa y *handoffs* entre harnesses; `new-personal-mcp` resuelve verdad estructural verificable del código (`events.jsonl`, `knowledge.db`, `symbol_identity`, *staleness*). |
 | **Fail-closed selectivo por riesgo + perfiles de ejecución** | `affaan-m/everything-claude-code` (`run-with-flags.js`) | **Patrón útil de referencia:** distingue acciones críticas donde truncar/fallar debe bloquear (*fail-closed* en `GATEGUARD_HOOKS` / `mcp-health-check`) de heurísticas auxiliares, análogo a nuestra política estricta de rutas seguras y `ast_scan_truncated`. |
 | **Separación estricta entre metodología (`SKILL.md`) y *quality gates* deterministas externos** | `unclebob/ub-mode` (`SKILL.md` + `crapper`/`dryer`/`mutator`) | **Muy alineado con nuestra arquitectura:** confirma que las reglas de razonamiento del agente deben vivir separadas de las herramientas deterministas que miden y verifican hechos del código (`new-personal-mcp` en AST/procedencia/deriva; `crapper`/`dryer`/`mutator` en complejidad/duplicación/mutación). |
-| **No desambiguar en silencio + reportar código muerto sin borrarlo** | `forrestchang/andrej-karpathy-skills` (`Think Before Coding`, `Surgical Changes`) | **Ya alineado y reforzado en el contrato de `new-personal-mcp`:** mientras el repo fuente depende solo de obediencia al prompt, `new-personal-mcp` traslada estos principios a estados y datos verificables (`hypothesis_pending`, ambigüedad explícita en resolución estática y trazabilidad de evidencia). |
+| **No desambiguar en silencio + reportar código muerto sin borrarlo** | `multica-ai/andrej-karpathy-skills` (`Think Before Coding`, `Surgical Changes`) | **Capa complementaria (pre-acción vs. verificación):** no intenta descubrir hechos del código ni verificar resultados, sino reducir errores de razonamiento antes de que el agente actúe. `new-personal-mcp` traslada estos principios a estados y datos verificables (`hypothesis_pending`, ambigüedad explícita en resolución estática y trazabilidad de evidencia). |
+| **Separar presentación acotada de retención completa + evitar fabricación causal** | `ayghri/i-have-adhd` (`SKILL.md` Regla 9, `evals/RESULTS.md` `partial-success`) | **Muy relevante para respuestas MCP y Etapa 2B:** respalda devolver vistas paginadas/acotadas sin recortar el índice interno, y confirma empíricamente que exigir causas definitivas sin evidencia induce alucinaciones (justificando `hypothesis_pending` / `unknown` en `new-personal-mcp`). |
+| **Harness de *evals* con juez ciego y *release gate* estricto** | `ayghri/i-have-adhd` (`scripts/judge.py`, `evals/RESULTS.md`) | **Patrón de validación adoptable para el MCP:** aislar al evaluador de nombres de condiciones (*blinding* en `grader_rubric`) y publicar fallos de *gate* sin maquillarlos. |
