@@ -208,7 +208,41 @@ Este documento conserva las **fichas técnicas** de los repositorios externos in
 
 ---
 
-## 5. Evaluación frente a `new-personal-mcp` (sin comparación directa de rendimiento)
+## 5. Ficha #5 — `forrestchang/andrej-karpathy-skills` (Investigación estructural completa)
+
+* **Repositorio:** `https://github.com/forrestchang/andrej-karpathy-skills`
+* **Commit SHA inspeccionado:** `2c606141936f1eeef17fa3043a72095b4765b9c2`
+* **Naturaleza:** Paquete declarativo multi-harness (`9` archivos de documentación/configuración, sin código ejecutable ni tests) que traduce las observaciones de Andrej Karpathy sobre fallos comunes de LLMs en 4 reglas de comportamiento para agentes de programación.
+
+#### 5.1 Niveles de conocimiento observados
+
+| Nivel | Hallazgos principales |
+| :--- | :--- |
+| **Declarado** | Se presenta como un conjunto de directrices conductuales (`CLAUDE.md`, skill `karpathy-guidelines` y regla Cursor `.mdc`) para reducir asunciones silenciosas, sobreingeniería, ediciones fuera de alcance y criterios de éxito vagos mediante cuatro principios: *Think Before Coding*, *Simplicity First*, *Surgical Changes* y *Goal-Driven Execution*. |
+| **Implementado** | <ul><li>**Núcleo normativo en 3 copias sincronizadas manualmente:** `CLAUDE.md` (`66` líneas), `skills/karpathy-guidelines/SKILL.md` (`68` líneas, expuesto vía `.claude-plugin/plugin.json` y `marketplace.json`) y `.cursor/rules/karpathy-guidelines.mdc` (`71` líneas con `alwaysApply: true`). `CURSOR.md` advierte explícitamente que los contribuyentes deben mantener las 3 copias sincronizadas.</li><li>**Material pedagógico:** `EXAMPLES.md` (`523` líneas) contrasta anti-patrones vs. respuestas esperadas para cada principio; `README.md` y `README.zh.md` documentan instalación y motivación.</li><li>**Ausencia de ejecución:** no existen scripts, hooks (`PreToolUse`/`PostToolUse`), analizadores de diff, herramientas MCP ni suite de pruebas o evaluaciones.</li></ul> |
+| **Demostrado** | Se inspeccionó el contenido completo del repositorio en el commit `2c606141936f1eeef17fa3043a72095b4765b9c2`. Quedó verificado que el repositorio no contiene código ejecutable ni tests automatizados, y que no incluye benchmarks o métricas empíricas que demuestren reducción de errores en diffs reales. |
+| **Inferido** | A diferencia de `everything-claude-code` (hooks con `exitCode = 2`) o `ub-mode` (que delega en `crapper`/`dryer`/`mutator`), `andrej-karpathy-skills` **delega el 100% del cumplimiento en la disciplina del modelo** al leer el prompt. Su valor técnico radica en la **precisión operativa de sus restricciones negativas** (qué no tocar, cuándo detenerse ante ambigüedad y cómo distinguir huérfanos propios de código muerto preexistente). |
+
+#### 5.2 Frontera de responsabilidad
+
+| Dimensión | Qué ocurre en `forrestchang/andrej-karpathy-skills` |
+| :--- | :--- |
+| **Responsabilidad interna** | Formular las 4 reglas en prosa compacta y ejemplos contrastivos (`EXAMPLES.md`), más los metadatos de distribución para Claude Code (`.claude-plugin/`) y Cursor (`.cursor/rules/`). |
+| **Responsabilidad delegada** | Al harness huésped: cargar `CLAUDE.md`, la skill o la regla `.mdc` (`alwaysApply: true`) en el contexto del agente. Al modelo: detenerse cuando hay ambigüedad, limitar el diff a lo pedido y ejecutar el bucle plan → verificación. |
+| **Dependencias externas** | Harness compatible con `CLAUDE.md`, `SKILL.md` (Claude Code plugin) o `.cursor/rules/*.mdc` (Cursor); entorno de pruebas del proyecto objetivo para validar el principio 4 (*Goal-Driven Execution*). |
+| **Supuestos operativos** | El modelo atiende y prioriza las instrucciones del sistema/reglas durante toda la sesión sin degradación por tamaño de contexto, y existen pruebas o checks en el proyecto para verificar los criterios de éxito. |
+| **Límites de autonomía** | Sin mecanismos deterministas de bloqueo ni verificación: el repositorio no impide ediciones colaterales, sobreingeniería ni suposiciones silenciosas si el modelo ignora la regla. |
+
+#### 5.3 Cómo convierte principios de razonamiento en restricciones operativas
+
+1. **Parada explícita ante ambigüedad (*Think Before Coding*):** prohíbe elegir una interpretación en silencio (`"don't pick silently"`) y exige enumerar suposiciones, alternativas y compromisos antes de editar.
+2. **Restricciones negativas contra sobreingeniería (*Simplicity First*):** veta explícitamente abstracciones de un solo uso, configurabilidad no pedida y manejo de errores para escenarios imposibles, con heurística de revisión (*"Would a senior engineer say this is overcomplicated?"*).
+3. **Trazabilidad del diff y política de código muerto (*Surgical Changes*):** fija la prueba `"Every changed line should trace directly to the user's request"` y separa dos casos: eliminar huérfanos introducidos por el propio cambio, pero **mencionar sin borrar** el código muerto preexistente.
+4. **Criterios verificables (*Goal-Driven Execution*):** exige transformar verbos ambiguos (*"make it work"*) en objetivos comprobables (`[Step] → verify: [check]`) antes de iterar.
+
+---
+
+## 6. Evaluación frente a `new-personal-mcp` (sin comparación directa de rendimiento)
 
 | Concepto / Mecanismo | Origen | Evaluación frente a `new-personal-mcp` |
 | :--- | :--- | :--- |
@@ -223,3 +257,4 @@ Este documento conserva las **fichas técnicas** de los repositorios externos in
 | **Memoria de *handoff* entre harnesses vs. Conocimiento AST verificable** | `affaan-m/everything-claude-code` (`ECC Memory Vault`) | **Complementarios:** `ECC Memory Vault` (`ecc.memory.v1`) resuelve continuidad operativa y *handoffs* entre harnesses; `new-personal-mcp` resuelve verdad estructural verificable del código (`events.jsonl`, `knowledge.db`, `symbol_identity`, *staleness*). |
 | **Fail-closed selectivo por riesgo + perfiles de ejecución** | `affaan-m/everything-claude-code` (`run-with-flags.js`) | **Patrón útil de referencia:** distingue acciones críticas donde truncar/fallar debe bloquear (*fail-closed* en `GATEGUARD_HOOKS` / `mcp-health-check`) de heurísticas auxiliares, análogo a nuestra política estricta de rutas seguras y `ast_scan_truncated`. |
 | **Separación estricta entre metodología (`SKILL.md`) y *quality gates* deterministas externos** | `unclebob/ub-mode` (`SKILL.md` + `crapper`/`dryer`/`mutator`) | **Muy alineado con nuestra arquitectura:** confirma que las reglas de razonamiento del agente deben vivir separadas de las herramientas deterministas que miden y verifican hechos del código (`new-personal-mcp` en AST/procedencia/deriva; `crapper`/`dryer`/`mutator` en complejidad/duplicación/mutación). |
+| **No desambiguar en silencio + reportar código muerto sin borrarlo** | `forrestchang/andrej-karpathy-skills` (`Think Before Coding`, `Surgical Changes`) | **Ya alineado y reforzado en el contrato de `new-personal-mcp`:** mientras el repo fuente depende solo de obediencia al prompt, `new-personal-mcp` traslada estos principios a estados y datos verificables (`hypothesis_pending`, ambigüedad explícita en resolución estática y trazabilidad de evidencia). |
