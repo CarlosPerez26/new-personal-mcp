@@ -12,7 +12,7 @@ use std::path::Path;
 use uuid::Uuid;
 
 pub fn tool_definitions() -> Value {
-    json!([
+    let mut tools = json!([
         {
             "name": "profile_init",
             "description": "Inicializa o carga el perfil declarativo del proyecto (.personal-mcp/profile.json), detecta manifiestos y configura exclusiones para knowledge.db.",
@@ -151,7 +151,11 @@ pub fn tool_definitions() -> Value {
                 "required": ["repo_path", "target"]
             }
         }
-    ])
+    ]);
+    if let Some(arr) = tools.as_array_mut() {
+        arr.extend(crate::stage2b::stage2b_tool_definitions());
+    }
+    tools
 }
 
 pub fn dispatch_tool(tool_name: &str, args: &Value) -> Result<ToolEnvelope, String> {
@@ -163,6 +167,9 @@ pub fn dispatch_tool(tool_name: &str, args: &Value) -> Result<ToolEnvelope, Stri
         "record_claim" => handle_record_claim(args),
         "twin_sync" => handle_twin_sync(args),
         "expand_context" => handle_expand_context(args),
+        "resolve_discrepancy" => crate::stage2b::handle_resolve_discrepancy(args),
+        "spec_record" => crate::stage2b::handle_spec_record(args),
+        "spec_query" => crate::stage2b::handle_spec_query(args),
         _ => Err(format!("Unknown tool: {}", tool_name)),
     }
 }

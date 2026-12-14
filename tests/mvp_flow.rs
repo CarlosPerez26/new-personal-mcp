@@ -140,7 +140,7 @@ fn mcp_jsonrpc_initialize_and_tools_list() {
     let list_req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
     let list_resp = handle_jsonrpc_message(list_req).expect("should return tools list");
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 7);
+    assert_eq!(tools.len(), 10);
 }
 
 #[test]
@@ -2150,6 +2150,460 @@ fn stage2b_h10_schema_version_validation_and_full_discrepancy_field_preservation
         err_v0
     );
 }
+
+#[test]
+fn stage2b_inc2_resolve_discrepancy_preserves_history_and_validates_inputs() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("src/auth.rs"),
+        "pub fn verify_token(token: &str) -> bool { !token.is_empty() }\n",
+    )
+    .unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    // Crear claim con una discrepancia abierta
+    let rec = dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "dimension": "behavior",
+            "statement": "Token verification checks emptiness",
+            "epistemic_kind": "direct_evidence",
+            "status": "analyzed",
+            "evidence": [{
+                "file_path": "src/auth.rs",
+                "line_start": 1,
+                "line_end": 1,
+                "symbol": "verify_token",
+                "summary": "Reads verify_token"
+            }],
+            "discrepancy": {
+                "kind": "contradiction",
+                "description": "Docs say JWT signature is checked, code only checks non-empty"
+            }
+        }),
+    )
+    .unwrap();
+    assert!(rec.ok);
+
+    // Consultar la discrepancia abierta vía spec_query
+    let q_open = dispatch_tool(
+        "spec_query",
+        &json!({
+            "repo_path": repo_str,
+            "entity_type": "discrepancy",
+            "status": "open"
+        }),
+    )
+    .unwrap();
+    let disc_items = q_open.data["discrepancies"].as_array().unwrap();
+    assert_eq!(disc_items.len(), 1);
+    let disc_id = disc_items[0]["id"].as_str().unwrap().to_string();
+
+    // Rechazar resolución sin rationale o con rationale vacío
+    assert!(dispatch_tool(
+        "resolve_discrepancy",
+        &json!({
+            "repo_path": repo_str,
+            "discrepancy_id": disc_id,
+            "resolution_status": "resolved",
+            "rationale": "   "
+        })
+    )
+    .is_err());
+
+    // Rechazar resolution_status inválido
+    assert!(dispatch_tool(
+        "resolve_discrepancy",
+        &json!({
+            "repo_path": repo_str,
+            "discrepancy_id": disc_id,
+            "resolution_status": "ignored",
+            "rationale": "Some reason"
+        })
+    )
+    .is_err());
+
+    // Rechazar discrepancy_id inexistente
+    assert!(dispatch_tool(
+        "resolve_discrepancy",
+        &json!({
+            "repo_path": repo_str,
+            "discrepancy_id": "disc-missing",
+            "resolution_status": "dismissed",
+            "rationale": "Does not exist"
+        })
+    )
+    .is_err());
+
+    // Resolver formalmente con evidencia resolutiva
+    let res = dispatch_tool(
+        "resolve_discrepancy",
+        &json!({
+            "repo_path": repo_str,
+            "discrepancy_id": disc_id,
+            "resolution_status": "resolved",
+            "rationale": "Confirmed in src/auth.rs:1 that only !token.is_empty() is checked",
+            "evidence": {
+                "file_path": "src/auth.rs",
+                "line_start": 1,
+                "line_end": 1,
+                "symbol": "verify_token",
+                "summary": "Direct inspection of verify_token implementation"
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(res.data["status"], "resolved");
+    assert_eq!(res.data["action"], "resolved");
+
+    // Verificar en events.jsonl que action == resolution_status y que se conserva el evento original
+    let profile = new_personal_mcp::profile::load_profile_for_repo(repo).unwrap();
+    let events_raw = fs::read_to_string(&profile.events_path).unwrap();
+    let disc_events: Vec<serde_json::Value> = events_raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .filter(|v: &serde_json::Value| v["entity_type"] == "discrepancy")
+        .collect();
+    assert_eq!(disc_events.len(), 2);
+    assert_eq!(disc_events[0]["action"], "created");
+    assert_eq!(disc_events[1]["action"], "resolved");
+
+    // Borrar DB y reconstruir vía context_resume: debe conservar claim_a_id, description y resolución
+    let _ = fs::remove_file(&profile.db_path);
+    let resumed = dispatch_tool("context_resume", &json!({ "repo_path": repo_str })).unwrap();
+    assert_eq!(resumed.data["db_rebuilt_from_events"], true);
+
+    let q_resolved = dispatch_tool(
+        "spec_query",
+        &json!({
+            "repo_path": repo_str,
+            "entity_type": "discrepancy",
+            "status": "resolved"
+        }),
+    )
+    .unwrap();
+    let resolved_items = q_resolved.data["discrepancies"].as_array().unwrap();
+    assert_eq!(resolved_items.len(), 1);
+    assert_eq!(
+        resolved_items[0]["description"],
+        "Docs say JWT signature is checked, code only checks non-empty"
+    );
+    assert_eq!(
+        resolved_items[0]["resolution_rationale"],
+        "Confirmed in src/auth.rs:1 that only !token.is_empty() is checked"
+    );
+    assert!(resolved_items[0]["resolving_evidence_id"].as_str().is_some());
+}
+
+#[test]
+fn stage2b_inc2_spec_record_validation_verified_gate_none_observed_invalidated_and_rebuild() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("src/engine.rs"),
+        "pub fn transition(state: &str) -> &'static str {\n    if state == \"open\" { \"closed\" } else { \"open\" }\n}\n\npub fn helper() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    // 1. Nace como "analyzed" por defecto; failure_mode con recovery_status = "none_observed"
+    let fm_none = dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "failure_mode",
+            "symbol_identity": "src/engine.rs::transition#function",
+            "trigger": "Unexpected state string passed to transition",
+            "failure_behavior": "Silently falls back to \"open\"",
+            "recovery_status": "none_observed",
+            "severity": "medium",
+            "evidence": [{
+                "file_path": "src/engine.rs",
+                "line_start": 1,
+                "line_end": 3,
+                "symbol_identity": "src/engine.rs::transition#function",
+                "covers_aspect": "trigger",
+                "summary": "else branch resets silently without error"
+            }]
+        }),
+    )
+    .unwrap();
+    assert_eq!(fm_none.data["status"], "analyzed");
+    let fm_id = fm_none.data["spec_id"].as_str().unwrap().to_string();
+
+    // failure_mode con recovery_status = "implemented" SIN recovery_strategy debe fallar
+    assert!(dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "failure_mode",
+            "symbol_identity": "src/engine.rs::transition#function",
+            "trigger": "Bad input",
+            "failure_behavior": "Returns Err",
+            "recovery_status": "implemented",
+            "severity": "low",
+            "evidence": [{
+                "file_path": "src/engine.rs",
+                "line_start": 1,
+                "line_end": 3,
+                "summary": "evidence"
+            }]
+        })
+    )
+    .is_err());
+
+    // failure_mode con recovery_status = "none_observed" Y recovery_strategy no nulo debe fallar
+    assert!(dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "failure_mode",
+            "symbol_identity": "src/engine.rs::transition#function",
+            "trigger": "Bad input",
+            "failure_behavior": "Panics",
+            "recovery_status": "none_observed",
+            "recovery_strategy": "Invented retry",
+            "severity": "high",
+            "evidence": [{
+                "file_path": "src/engine.rs",
+                "line_start": 1,
+                "line_end": 3,
+                "summary": "evidence"
+            }]
+        })
+    )
+    .is_err());
+
+    // 2. Intentar status = "verified" sin verification_basis/verification_scope debe fallar
+    assert!(dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "state_machine",
+            "name": "DoorFSM",
+            "symbol_identity": "src/engine.rs::transition#function",
+            "states": ["open", "closed"],
+            "transitions": [{ "from": "open", "event": "toggle", "to": "closed" }],
+            "invariants": ["Never stays undefined"],
+            "status": "verified",
+            "evidence": [{
+                "file_path": "src/engine.rs",
+                "line_start": 1,
+                "line_end": 3,
+                "symbol_identity": "src/engine.rs::transition#function",
+                "summary": "Observed transition"
+            }]
+        })
+    )
+    .is_err());
+
+    // Intentar status = "verified" con symbol_identity inexistente en AST debe fallar
+    assert!(dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "state_machine",
+            "name": "GhostFSM",
+            "symbol_identity": "src/engine.rs::nonexistent#function",
+            "states": ["a", "b"],
+            "transitions": [{ "from": "a", "event": "go", "to": "b" }],
+            "invariants": [],
+            "status": "verified",
+            "verification_basis": "test_observed: tests::ghost",
+            "verification_scope": "full_entity",
+            "evidence": [{
+                "file_path": "src/engine.rs",
+                "line_start": 1,
+                "line_end": 3,
+                "summary": "evidence"
+            }]
+        })
+    )
+    .is_err());
+
+    // Intentar status = "stale" manualmente debe fallar
+    assert!(dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "logic_spec",
+            "symbol_identity": "src/engine.rs::helper#function",
+            "title": "Helper returns 1",
+            "given_clause": "No preconditions",
+            "when_clause": "helper() is called",
+            "then_clause": "Returns 1",
+            "status": "stale",
+            "evidence": [{
+                "file_path": "src/engine.rs",
+                "line_start": 5,
+                "line_end": 5,
+                "summary": "helper body"
+            }]
+        })
+    )
+    .is_err());
+
+    // 3. Registrar state_machine como "verified" cumpliendo los 3 criterios (incl. partial_aspect)
+    let sm_verified = dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "state_machine",
+            "name": "DoorFSM",
+            "symbol_identity": "src/engine.rs::transition#function",
+            "related_identities": ["src/engine.rs::helper#function"],
+            "states": ["open", "closed"],
+            "transitions": [
+                { "from": "open", "event": "toggle", "to": "closed" },
+                { "from": "closed", "event": "toggle", "to": "open" }
+            ],
+            "invariants": ["Always returns open or closed"],
+            "status": "verified",
+            "verification_basis": "test_observed: transition_unit_test",
+            "verification_scope": "partial_aspect",
+            "verified_aspects": ["transition:open->closed"],
+            "evidence": [{
+                "file_path": "src/engine.rs",
+                "line_start": 1,
+                "line_end": 3,
+                "symbol_identity": "src/engine.rs::transition#function",
+                "covers_aspect": "transition:open->closed",
+                "summary": "Line 2 implements open->closed"
+            }]
+        }),
+    )
+    .unwrap();
+    assert_eq!(sm_verified.data["status"], "verified");
+    let sm_id = sm_verified.data["spec_id"].as_str().unwrap().to_string();
+
+    // 4. Registrar logic_spec e invalidarlo (terminal); intentar re-verificarlo debe fallar
+    let spec_res = dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "logic_spec",
+            "symbol_identity": "src/engine.rs::helper#function",
+            "title": "Helper returns 1",
+            "given_clause": "Default environment",
+            "when_clause": "helper() runs",
+            "then_clause": "Returns i32 value 1",
+            "evidence": [{
+                "file_path": "src/engine.rs",
+                "line_start": 5,
+                "line_end": 5,
+                "symbol_identity": "src/engine.rs::helper#function",
+                "covers_aspect": "then",
+                "summary": "Body returns 1"
+            }]
+        }),
+    )
+    .unwrap();
+    let spec_id = spec_res.data["spec_id"].as_str().unwrap().to_string();
+
+    // Invalidar sin reason debe fallar
+    assert!(dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "logic_spec",
+            "spec_id": spec_id,
+            "symbol_identity": "src/engine.rs::helper#function",
+            "title": "Helper returns 1",
+            "given_clause": "Default environment",
+            "when_clause": "helper() runs",
+            "then_clause": "Returns i32 value 1",
+            "status": "invalidated",
+            "evidence": [{
+                "file_path": "src/engine.rs",
+                "line_start": 5,
+                "line_end": 5,
+                "summary": "Body returns 1"
+            }]
+        })
+    )
+    .is_err());
+
+    let inv_res = dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "logic_spec",
+            "spec_id": spec_id,
+            "symbol_identity": "src/engine.rs::helper#function",
+            "title": "Helper returns 1",
+            "given_clause": "Default environment",
+            "when_clause": "helper() runs",
+            "then_clause": "Returns i32 value 1",
+            "status": "invalidated",
+            "invalidation_reason": "Superseded by new domain contract",
+            "evidence": [{
+                "file_path": "src/engine.rs",
+                "line_start": 5,
+                "line_end": 5,
+                "summary": "Body returns 1"
+            }]
+        }),
+    )
+    .unwrap();
+    assert_eq!(inv_res.data["status"], "invalidated");
+
+    // Re-verificar una entidad invalidated (terminal) debe fallar
+    assert!(dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "logic_spec",
+            "spec_id": spec_id,
+            "symbol_identity": "src/engine.rs::helper#function",
+            "title": "Helper returns 1",
+            "given_clause": "Default environment",
+            "when_clause": "helper() runs",
+            "then_clause": "Returns i32 value 1",
+            "status": "verified",
+            "verification_basis": "test_observed: x",
+            "verification_scope": "full_entity",
+            "evidence": [{
+                "file_path": "src/engine.rs",
+                "line_start": 5,
+                "line_end": 5,
+                "summary": "Body returns 1"
+            }]
+        })
+    )
+    .is_err());
+
+    // 5. Borrar DB, reconstruir desde events.jsonl y consultar vía spec_query
+    let profile = new_personal_mcp::profile::load_profile_for_repo(repo).unwrap();
+    let _ = fs::remove_file(&profile.db_path);
+    let resumed = dispatch_tool("context_resume", &json!({ "repo_path": repo_str })).unwrap();
+    assert_eq!(resumed.data["db_rebuilt_from_events"], true);
+
+    let q_all = dispatch_tool(
+        "spec_query",
+        &json!({
+            "repo_path": repo_str,
+            "entity_type": "all",
+            "symbol_identity": "src/engine.rs::transition#function"
+        }),
+    )
+    .unwrap();
+    assert_eq!(q_all.data["state_machines"].as_array().unwrap().len(), 1);
+    assert_eq!(q_all.data["state_machines"][0]["id"], sm_id);
+    assert_eq!(q_all.data["failure_modes"].as_array().unwrap().len(), 1);
+    assert_eq!(q_all.data["failure_modes"][0]["id"], fm_id);
+    assert_eq!(q_all.data["failure_modes"][0]["recovery_status"], "none_observed");
+    assert_eq!(q_all.data["logic_specs"].as_array().unwrap().len(), 0);
+}
+
 
 
 

@@ -689,9 +689,224 @@ impl KnowledgeStore {
                     )
                     .map_err(|e| format!("Failed to apply twin_projection event: {}", e))?;
             }
+            "state_machine" => {
+                if matches!(ev.action.as_str(), "status_changed" | "invalidated")
+                    && ev.payload.get("name").is_none()
+                {
+                    let status = ev.payload["status"].as_str().unwrap_or("stale");
+                    let reason = ev.payload["invalidation_reason"].as_str();
+                    self.conn
+                        .execute(
+                            "UPDATE state_machines SET status = ?2, invalidation_reason = COALESCE(?3, invalidation_reason), updated_at = ?4 WHERE id = ?1",
+                            params![ev.entity_id, status, reason, ev.ts],
+                        )
+                        .map_err(|e| format!("Failed to update state_machine status: {}", e))?;
+                } else {
+                    let name = ev.payload["name"].as_str().unwrap_or("");
+                    let symbol_identity = ev.payload["symbol_identity"].as_str().unwrap_or("");
+                    let related_json = ev.payload.get("related_identities").map(|v| v.to_string());
+                    let states_json = ev.payload.get("states").map(|v| v.to_string()).unwrap_or_else(|| "[]".into());
+                    let transitions_json = ev.payload.get("transitions").map(|v| v.to_string()).unwrap_or_else(|| "[]".into());
+                    let invariants_json = ev.payload.get("invariants").map(|v| v.to_string()).unwrap_or_else(|| "[]".into());
+                    let status = ev.payload["status"].as_str().unwrap_or("analyzed");
+                    let verification_basis = ev.payload["verification_basis"].as_str();
+                    let verification_scope = ev.payload["verification_scope"].as_str();
+                    let verified_aspects_json = ev.payload.get("verified_aspects").filter(|v| !v.is_null()).map(|v| v.to_string());
+                    let invalidation_reason = ev.payload["invalidation_reason"].as_str();
+                    self.conn
+                        .execute(
+                            "INSERT INTO state_machines (id, name, symbol_identity, related_identities_json, states_json, transitions_json, invariants_json, status, verification_basis, verification_scope, verified_aspects_json, invalidation_reason, git_ref, updated_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                             ON CONFLICT(id) DO UPDATE SET
+                               name=excluded.name,
+                               symbol_identity=excluded.symbol_identity,
+                               related_identities_json=excluded.related_identities_json,
+                               states_json=excluded.states_json,
+                               transitions_json=excluded.transitions_json,
+                               invariants_json=excluded.invariants_json,
+                               status=excluded.status,
+                               verification_basis=excluded.verification_basis,
+                               verification_scope=excluded.verification_scope,
+                               verified_aspects_json=excluded.verified_aspects_json,
+                               invalidation_reason=COALESCE(excluded.invalidation_reason, state_machines.invalidation_reason),
+                               git_ref=excluded.git_ref,
+                               updated_at=excluded.updated_at",
+                            params![
+                                ev.entity_id,
+                                name,
+                                symbol_identity,
+                                related_json,
+                                states_json,
+                                transitions_json,
+                                invariants_json,
+                                status,
+                                verification_basis,
+                                verification_scope,
+                                verified_aspects_json,
+                                invalidation_reason,
+                                ev.git_ref,
+                                ev.ts
+                            ],
+                        )
+                        .map_err(|e| format!("Failed to apply state_machine event: {}", e))?;
+                    self.sync_spec_evidence(&ev.entity_id, &ev.action, &ev.payload)?;
+                }
+            }
+            "failure_mode" => {
+                if matches!(ev.action.as_str(), "status_changed" | "invalidated")
+                    && ev.payload.get("trigger").is_none()
+                {
+                    let status = ev.payload["status"].as_str().unwrap_or("stale");
+                    let reason = ev.payload["invalidation_reason"].as_str();
+                    self.conn
+                        .execute(
+                            "UPDATE failure_modes SET status = ?2, invalidation_reason = COALESCE(?3, invalidation_reason), updated_at = ?4 WHERE id = ?1",
+                            params![ev.entity_id, status, reason, ev.ts],
+                        )
+                        .map_err(|e| format!("Failed to update failure_mode status: {}", e))?;
+                } else {
+                    let symbol_identity = ev.payload["symbol_identity"].as_str().unwrap_or("");
+                    let related_json = ev.payload.get("related_identities").map(|v| v.to_string());
+                    let trigger = ev.payload["trigger"].as_str().unwrap_or("");
+                    let failure_behavior = ev.payload["failure_behavior"].as_str().unwrap_or("");
+                    let recovery_status = ev.payload["recovery_status"].as_str().unwrap_or("none_observed");
+                    let recovery_strategy = ev.payload["recovery_strategy"].as_str();
+                    let severity = ev.payload["severity"].as_str().unwrap_or("medium");
+                    let status = ev.payload["status"].as_str().unwrap_or("analyzed");
+                    let verification_basis = ev.payload["verification_basis"].as_str();
+                    let verification_scope = ev.payload["verification_scope"].as_str();
+                    let verified_aspects_json = ev.payload.get("verified_aspects").filter(|v| !v.is_null()).map(|v| v.to_string());
+                    let invalidation_reason = ev.payload["invalidation_reason"].as_str();
+                    self.conn
+                        .execute(
+                            "INSERT INTO failure_modes (id, symbol_identity, related_identities_json, trigger, failure_behavior, recovery_status, recovery_strategy, severity, status, verification_basis, verification_scope, verified_aspects_json, invalidation_reason, git_ref, updated_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                             ON CONFLICT(id) DO UPDATE SET
+                               symbol_identity=excluded.symbol_identity,
+                               related_identities_json=excluded.related_identities_json,
+                               trigger=excluded.trigger,
+                               failure_behavior=excluded.failure_behavior,
+                               recovery_status=excluded.recovery_status,
+                               recovery_strategy=excluded.recovery_strategy,
+                               severity=excluded.severity,
+                               status=excluded.status,
+                               verification_basis=excluded.verification_basis,
+                               verification_scope=excluded.verification_scope,
+                               verified_aspects_json=excluded.verified_aspects_json,
+                               invalidation_reason=COALESCE(excluded.invalidation_reason, failure_modes.invalidation_reason),
+                               git_ref=excluded.git_ref,
+                               updated_at=excluded.updated_at",
+                            params![
+                                ev.entity_id,
+                                symbol_identity,
+                                related_json,
+                                trigger,
+                                failure_behavior,
+                                recovery_status,
+                                recovery_strategy,
+                                severity,
+                                status,
+                                verification_basis,
+                                verification_scope,
+                                verified_aspects_json,
+                                invalidation_reason,
+                                ev.git_ref,
+                                ev.ts
+                            ],
+                        )
+                        .map_err(|e| format!("Failed to apply failure_mode event: {}", e))?;
+                    self.sync_spec_evidence(&ev.entity_id, &ev.action, &ev.payload)?;
+                }
+            }
+            "logic_spec" => {
+                if matches!(ev.action.as_str(), "status_changed" | "invalidated")
+                    && ev.payload.get("title").is_none()
+                {
+                    let status = ev.payload["status"].as_str().unwrap_or("stale");
+                    let reason = ev.payload["invalidation_reason"].as_str();
+                    self.conn
+                        .execute(
+                            "UPDATE logic_specs SET status = ?2, invalidation_reason = COALESCE(?3, invalidation_reason), updated_at = ?4 WHERE id = ?1",
+                            params![ev.entity_id, status, reason, ev.ts],
+                        )
+                        .map_err(|e| format!("Failed to update logic_spec status: {}", e))?;
+                } else {
+                    let symbol_identity = ev.payload["symbol_identity"].as_str().unwrap_or("");
+                    let related_json = ev.payload.get("related_identities").map(|v| v.to_string());
+                    let title = ev.payload["title"].as_str().unwrap_or("");
+                    let given_clause = ev.payload["given_clause"].as_str().unwrap_or("");
+                    let when_clause = ev.payload["when_clause"].as_str().unwrap_or("");
+                    let then_clause = ev.payload["then_clause"].as_str().unwrap_or("");
+                    let status = ev.payload["status"].as_str().unwrap_or("analyzed");
+                    let verification_basis = ev.payload["verification_basis"].as_str();
+                    let verification_scope = ev.payload["verification_scope"].as_str();
+                    let verified_aspects_json = ev.payload.get("verified_aspects").filter(|v| !v.is_null()).map(|v| v.to_string());
+                    let invalidation_reason = ev.payload["invalidation_reason"].as_str();
+                    self.conn
+                        .execute(
+                            "INSERT INTO logic_specs (id, symbol_identity, related_identities_json, title, given_clause, when_clause, then_clause, status, verification_basis, verification_scope, verified_aspects_json, invalidation_reason, git_ref, updated_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                             ON CONFLICT(id) DO UPDATE SET
+                               symbol_identity=excluded.symbol_identity,
+                               related_identities_json=excluded.related_identities_json,
+                               title=excluded.title,
+                               given_clause=excluded.given_clause,
+                               when_clause=excluded.when_clause,
+                               then_clause=excluded.then_clause,
+                               status=excluded.status,
+                               verification_basis=excluded.verification_basis,
+                               verification_scope=excluded.verification_scope,
+                               verified_aspects_json=excluded.verified_aspects_json,
+                               invalidation_reason=COALESCE(excluded.invalidation_reason, logic_specs.invalidation_reason),
+                               git_ref=excluded.git_ref,
+                               updated_at=excluded.updated_at",
+                            params![
+                                ev.entity_id,
+                                symbol_identity,
+                                related_json,
+                                title,
+                                given_clause,
+                                when_clause,
+                                then_clause,
+                                status,
+                                verification_basis,
+                                verification_scope,
+                                verified_aspects_json,
+                                invalidation_reason,
+                                ev.git_ref,
+                                ev.ts
+                            ],
+                        )
+                        .map_err(|e| format!("Failed to apply logic_spec event: {}", e))?;
+                    self.sync_spec_evidence(&ev.entity_id, &ev.action, &ev.payload)?;
+                }
+            }
             _ => {}
         }
 
+        Ok(())
+    }
+
+    fn sync_spec_evidence(&self, spec_id: &str, action: &str, payload: &Value) -> Result<(), String> {
+        if let Some(links) = payload["evidence_links"].as_array() {
+            if matches!(action, "upserted" | "invalidated") && !links.is_empty() {
+                self.conn
+                    .execute("DELETE FROM spec_evidence WHERE spec_id = ?1", params![spec_id])
+                    .map_err(|e| format!("Failed to clear old spec_evidence: {}", e))?;
+            }
+            for link in links {
+                if let Some(ev_id) = link["evidence_id"].as_str() {
+                    let sym_id = link["symbol_identity"].as_str();
+                    let aspect = link["covers_aspect"].as_str().unwrap_or("whole_entity");
+                    self.conn
+                        .execute(
+                            "INSERT OR IGNORE INTO spec_evidence (spec_id, evidence_id, symbol_identity, covers_aspect) VALUES (?1, ?2, ?3, ?4)",
+                            params![spec_id, ev_id, sym_id, aspect],
+                        )
+                        .map_err(|e| format!("Failed to link spec_evidence: {}", e))?;
+                }
+            }
+        }
         Ok(())
     }
 
