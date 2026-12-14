@@ -388,6 +388,8 @@ impl KnowledgeStore {
             .map_err(|e| format!("Failed to append event: {}", e))?;
         file.flush()
             .map_err(|e| format!("Failed to flush event: {}", e))?;
+        file.sync_data()
+            .map_err(|e| format!("Failed to sync event to disk: {}", e))?;
 
         let updated_sha = sha256_file(Path::new(&self.events_path))?;
 

@@ -1828,6 +1828,23 @@ fn stage2b_inc1_strict_enum_validation_in_record_claim() {
 
 #[test]
 fn stage2b_h08_kernel_lock_recovers_from_abandoned_lock_file() {
+    use std::io::{BufRead, BufReader, Write as IoWrite};
+    use std::process::{Command, Stdio};
+
+    if let Ok(hold_path) = std::env::var("STAGE2B_HOLD_LOCK_PATH") {
+        let f = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&hold_path)
+            .unwrap();
+        f.lock().unwrap();
+        println!("LOCKED");
+        let _ = std::io::stdout().flush();
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        return;
+    }
+
     let tmp = TempDir::new().expect("create temp dir");
     let repo = tmp.path();
     fs::write(repo.join("main.rs"), "fn main() {}\n").unwrap();
@@ -1835,15 +1852,56 @@ fn stage2b_h08_kernel_lock_recovers_from_abandoned_lock_file() {
 
     dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
     let profile = new_personal_mcp::profile::load_profile_for_repo(repo).unwrap();
+    let lock_path = repo.join(".personal-mcp/.lock");
 
-    // Simular archivo .lock abandonado por un proceso terminado abruptamente (sin lock del kernel activo)
-    fs::write(repo.join(".personal-mcp/.lock"), "pid=999999\n").unwrap();
+    // 1. Lanzar un proceso hijo real que adquiere el lock del kernel
+    let exe = std::env::current_exe().unwrap();
+    let mut child = Command::new(exe)
+        .args([
+            "--exact",
+            "stage2b_h08_kernel_lock_recovers_from_abandoned_lock_file",
+            "--nocapture",
+        ])
+        .env("STAGE2B_HOLD_LOCK_PATH", &lock_path)
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn child lock holder");
 
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(n > 0, "child exited before acquiring lock");
+        if line.trim() == "LOCKED" {
+            break;
+        }
+    }
+
+    // 2. Confirmar que mientras el hijo vive, el lock está activamente bloqueado
+    let probe = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    assert!(
+        matches!(probe.try_lock(), Err(fs::TryLockError::WouldBlock)),
+        "lock must be held while child is alive"
+    );
+    drop(probe);
+
+    // 3. Terminar abruptamente el proceso hijo (SIGKILL / TerminateProcess) sin Drop ni unlock
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    // 4. Comprobar que el SO liberó el lock aunque .lock siga en disco
+    assert!(lock_path.exists());
     let (mut store, _) = new_personal_mcp::storage::KnowledgeStore::open_and_sync(&profile)
-        .expect("should recover from abandoned .lock file without waiting/failing");
+        .expect("should recover immediately after abrupt child termination");
     let ev = store
         .record_event("s1", "session", "s1", "created", json!({ "status": "active" }), "HEAD")
-        .expect("record_event should succeed with abandoned .lock file");
+        .expect("record_event should succeed after abrupt child termination");
     assert_eq!(ev.schema_version, 1);
 }
 
