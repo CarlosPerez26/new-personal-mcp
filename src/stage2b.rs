@@ -485,6 +485,7 @@ pub fn handle_spec_record(args: &Value) -> Result<ToolEnvelope, String> {
         line_end: Option<u64>,
         file_sha: String,
         block_sha: Option<String>,
+        range_sha: Option<String>,
         analyzer: String,
         summary: String,
         covers_aspect: String,
@@ -497,7 +498,7 @@ pub fn handle_spec_record(args: &Value) -> Result<ToolEnvelope, String> {
         }
         let full_path = resolve_safe_read_path(repo_root, &ev.file_path)?;
         let file_sha = sha256_file(&full_path)?;
-        let block_sha = match (ev.line_start, ev.line_end) {
+        let range_sha = match (ev.line_start, ev.line_end) {
             (Some(s), Some(e)) => Some(sha256_line_range(&full_path, s, e)?),
             _ => None,
         };
@@ -525,6 +526,16 @@ pub fn handle_spec_record(args: &Value) -> Result<ToolEnvelope, String> {
             }
         }
 
+        let block_sha = if let Some(sym_id) = resolved_sym_id.as_deref() {
+            if let Ok(Some((ast_block, _))) = find_ast_block(repo_root, sym_id) {
+                Some(ast_block.block_sha256)
+            } else {
+                range_sha.clone()
+            }
+        } else {
+            range_sha.clone()
+        };
+
         let covers_aspect = ev
             .covers_aspect
             .clone()
@@ -539,6 +550,7 @@ pub fn handle_spec_record(args: &Value) -> Result<ToolEnvelope, String> {
             line_end: ev.line_end,
             file_sha,
             block_sha,
+            range_sha,
             analyzer: ev.analyzer.clone().unwrap_or_else(|| "agent_reading".into()),
             summary: ev.summary.clone(),
             covers_aspect,
@@ -683,6 +695,7 @@ pub fn handle_spec_record(args: &Value) -> Result<ToolEnvelope, String> {
                 "line_end": pe.line_end,
                 "file_sha256": pe.file_sha,
                 "block_sha256": pe.block_sha,
+                "range_sha256": pe.range_sha,
                 "analyzer": pe.analyzer,
                 "summary": pe.summary
             }),

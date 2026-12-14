@@ -3116,6 +3116,136 @@ fn stage2b_h12_adversarial_same_file_wrong_range_and_wrong_symbol_for_partial_as
     assert_eq!(valid.data["status"], "verified");
 }
 
+#[test]
+fn stage2b_h14_unified_block_sha256_partial_range_preserves_verified_until_block_changes_and_rebuilds() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let repo_str = repo.to_str().unwrap();
+
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"h14_test\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn process(x: i32) -> i32 {\n    let doubled = x * 2;\n    let result = doubled + 1;\n    result\n}\n",
+    )
+    .unwrap();
+
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    // 1. Registrar spec verified con evidencia que cubre solo un subrango válido del bloque (líneas 3..4 de 1..5)
+    let rec = dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "logic_spec",
+            "symbol_identity": "src/lib.rs::process#function",
+            "title": "process returns doubled + 1",
+            "given_clause": "x is i32",
+            "when_clause": "process(x) runs",
+            "then_clause": "returns (x * 2) + 1",
+            "status": "verified",
+            "verification_basis": "test_observed: process_unit_test",
+            "verification_scope": "partial_aspect",
+            "verified_aspects": ["then"],
+            "evidence": [{
+                "file_path": "src/lib.rs",
+                "line_start": 3,
+                "line_end": 4,
+                "symbol_identity": "src/lib.rs::process#function",
+                "covers_aspect": "then",
+                "summary": "Lines 3..4 compute doubled + 1 and return result"
+            }]
+        }),
+    )
+    .unwrap();
+    assert_eq!(rec.data["status"], "verified");
+    let spec_id = rec.data["spec_id"].as_str().unwrap().to_string();
+
+    // 2. Ejecutar context_resume sin modificar el repositorio: debe continuar verified
+    dispatch_tool("context_resume", &json!({ "repo_path": repo_str })).unwrap();
+    let q1 = dispatch_tool(
+        "spec_query",
+        &json!({ "repo_path": repo_str, "entity_type": "logic_spec" }),
+    )
+    .unwrap();
+    assert_eq!(q1.data["logic_specs"][0]["id"], spec_id);
+    assert_eq!(q1.data["logic_specs"][0]["status"], "verified");
+
+    // 3. Modificar un comentario externo al bloque: file_sha256 cambia, pero el bloque AST está intacto -> debe seguir verified
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn process(x: i32) -> i32 {\n    let doubled = x * 2;\n    let result = doubled + 1;\n    result\n}\n\n// External comment outside process block\n",
+    )
+    .unwrap();
+    dispatch_tool("context_resume", &json!({ "repo_path": repo_str })).unwrap();
+    let q2 = dispatch_tool(
+        "spec_query",
+        &json!({ "repo_path": repo_str, "entity_type": "logic_spec" }),
+    )
+    .unwrap();
+    assert_eq!(
+        q2.data["logic_specs"][0]["status"], "verified",
+        "partial-range evidence must remain verified when only external comment changes"
+    );
+
+    // 4. Modificar el bloque vinculado (aunque sea en línea 2 fuera del subrango 3..4): debe pasar a stale
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn process(x: i32) -> i32 {\n    let doubled = x * 3;\n    let result = doubled + 1;\n    result\n}\n\n// External comment outside process block\n",
+    )
+    .unwrap();
+    dispatch_tool("context_resume", &json!({ "repo_path": repo_str })).unwrap();
+    let q3 = dispatch_tool(
+        "spec_query",
+        &json!({ "repo_path": repo_str, "entity_type": "logic_spec" }),
+    )
+    .unwrap();
+    assert_eq!(
+        q3.data["logic_specs"][0]["status"], "stale",
+        "modifying the anchored AST block must transition spec to stale"
+    );
+
+    // 5. Reconstruir SQLite desde events.jsonl y verificar estado, vínculos y semántica de hashes
+    let profile = new_personal_mcp::profile::load_profile_for_repo(repo).unwrap();
+    fs::remove_file(&profile.db_path).unwrap();
+
+    dispatch_tool("context_resume", &json!({ "repo_path": repo_str })).unwrap();
+    let q4 = dispatch_tool(
+        "spec_query",
+        &json!({ "repo_path": repo_str, "entity_type": "logic_spec" }),
+    )
+    .unwrap();
+    assert_eq!(q4.data["logic_specs"][0]["id"], spec_id);
+    assert_eq!(q4.data["logic_specs"][0]["status"], "stale");
+    assert_eq!(
+        q4.data["logic_specs"][0]["evidence_links"][0]["covers_aspect"],
+        "then"
+    );
+
+    // Verificar en SQLite reconstruido que el rango parcial (3..4) y el block_sha256 AST se conservaron diferenciados
+    let store = new_personal_mcp::storage::KnowledgeStore::open_and_sync(&profile)
+        .unwrap()
+        .0;
+    let (ls, le, stored_bsha): (Option<i64>, Option<i64>, Option<String>) = store
+        .conn
+        .query_row(
+            "SELECT e.line_start, e.line_end, e.block_sha256
+             FROM spec_evidence se JOIN evidence e ON e.id = se.evidence_id
+             WHERE se.spec_id = ?1",
+            rusqlite::params![spec_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(ls, Some(3));
+    assert_eq!(le, Some(4));
+    assert!(stored_bsha.is_some());
+}
+
+
 
 
 
