@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -1119,6 +1119,138 @@ impl KnowledgeStore {
                     }),
                     git_ref,
                 )?;
+            }
+        }
+
+        // 3. Check Stage 2B specs (state_machines, failure_modes, logic_specs) via spec_evidence
+        for (entity_type, table_name) in [
+            ("state_machine", "state_machines"),
+            ("failure_mode", "failure_modes"),
+            ("logic_spec", "logic_specs"),
+        ] {
+            let mut sstmt = self
+                .conn
+                .prepare(&format!(
+                    "SELECT id FROM {} WHERE status IN ('analyzed', 'verified')",
+                    table_name
+                ))
+                .map_err(|e| format!("Spec query error ({}): {}", table_name, e))?;
+            let spec_ids: Vec<String> = sstmt
+                .query_map([], |r| r.get(0))
+                .map_err(|e| format!("Spec map error ({}): {}", table_name, e))?
+                .filter_map(|r| r.ok())
+                .collect();
+            drop(sstmt);
+
+            for spec_id in spec_ids {
+                let mut estmt = self
+                    .conn
+                    .prepare(
+                        "SELECT se.symbol_identity, e.file_path, e.file_sha256, e.block_sha256, e.symbol, e.line_start, e.line_end, e.raw_json
+                         FROM spec_evidence se
+                         JOIN evidence e ON e.id = se.evidence_id
+                         WHERE se.spec_id = ?1",
+                    )
+                    .map_err(|e| format!("spec_evidence query error: {}", e))?;
+                let ev_rows: Vec<(
+                    Option<String>,
+                    String,
+                    String,
+                    Option<String>,
+                    Option<String>,
+                    Option<i64>,
+                    Option<i64>,
+                    String,
+                )> = estmt
+                    .query_map(params![spec_id], |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                        ))
+                    })
+                    .map_err(|e| format!("spec_evidence map error: {}", e))?
+                    .filter_map(|r| r.ok())
+                    .collect();
+                drop(estmt);
+
+                let mut drift_reason: Option<String> = if ev_rows.is_empty() {
+                    Some("no linked spec_evidence".to_string())
+                } else {
+                    None
+                };
+
+                for (se_sym_id, file_path, recorded_file_sha, recorded_block_sha, symbol, line_start, line_end, raw_json) in ev_rows {
+                    let current_file_sha = match resolve_safe_read_path(repo_root, &file_path) {
+                        Ok(safe_path) => sha256_file(&safe_path).unwrap_or_else(|_| "MISSING".to_string()),
+                        Err(_) => "UNSAFE_OR_MISSING".to_string(),
+                    };
+                    if current_file_sha == recorded_file_sha {
+                        continue;
+                    }
+
+                    let mut block_unchanged = false;
+                    if let (Ok(safe_path), Some(rec_bsha)) = (resolve_safe_read_path(repo_root, &file_path), recorded_block_sha.as_ref()) {
+                        let ev_sym_id = se_sym_id.or_else(|| {
+                            serde_json::from_str::<Value>(&raw_json)
+                                .ok()
+                                .and_then(|v| v["symbol_identity"].as_str().map(|s| s.to_string()))
+                        });
+                        if let Some(sym_id) = ev_sym_id {
+                            if let Ok(rep) = extract_file_blocks(repo_root, &file_path) {
+                                if let Some(found) = rep.blocks.iter().find(|b| b.symbol_identity == sym_id) {
+                                    if found.block_sha256 == *rec_bsha {
+                                        block_unchanged = true;
+                                    }
+                                }
+                            }
+                        } else if let Some(sym) = symbol.as_ref() {
+                            if let Ok(rep) = extract_file_blocks(repo_root, &file_path) {
+                                let matching: Vec<_> = rep
+                                    .blocks
+                                    .iter()
+                                    .filter(|b| b.symbol == *sym || b.symbol.ends_with(&format!(".{}", sym)))
+                                    .collect();
+                                if matching.len() == 1 && matching[0].block_sha256 == *rec_bsha {
+                                    block_unchanged = true;
+                                }
+                            }
+                        } else if let (Some(ls), Some(le)) = (line_start, line_end) {
+                            if ls > 0 && le >= ls {
+                                if let Ok(curr_bsha) = sha256_line_range(&safe_path, ls as u64, le as u64) {
+                                    if curr_bsha == *rec_bsha {
+                                        block_unchanged = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if !block_unchanged {
+                        drift_reason = Some(format!("anchored block/file {} changed or disappeared", file_path));
+                        break;
+                    }
+                }
+
+                if let Some(reason) = drift_reason {
+                    newly_stale.push(format!("{}:{} ({})", entity_type, spec_id, reason));
+                    self.record_event(
+                        "system-drift-check",
+                        entity_type,
+                        &spec_id,
+                        "status_changed",
+                        json!({
+                            "status": "stale",
+                            "reason": reason
+                        }),
+                        git_ref,
+                    )?;
+                }
             }
         }
 

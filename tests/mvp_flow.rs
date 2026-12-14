@@ -2604,6 +2604,401 @@ fn stage2b_inc2_spec_record_validation_verified_gate_none_observed_invalidated_a
     assert_eq!(q_all.data["logic_specs"].as_array().unwrap().len(), 0);
 }
 
+#[test]
+fn stage2b_h11_spec_staleness_primary_secondary_comments_deleted_and_reverify() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("src/primary.rs"),
+        "pub fn main_flow() -> i32 {\n    1\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/secondary.rs"),
+        "pub fn aux_step() -> i32 {\n    2\n}\n\npub fn untouched() -> i32 {\n    3\n}\n",
+    )
+    .unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    // Crear state_machine vinculada a primary.rs::main_flow y secondary.rs::aux_step
+    let sm = dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "state_machine",
+            "name": "FlowFSM",
+            "symbol_identity": "src/primary.rs::main_flow#function",
+            "related_identities": ["src/secondary.rs::aux_step#function"],
+            "states": ["init", "done"],
+            "transitions": [{ "from": "init", "event": "run", "to": "done" }],
+            "invariants": ["Ends in done"],
+            "status": "verified",
+            "verification_basis": "test_observed: flow_test",
+            "verification_scope": "partial_aspect",
+            "verified_aspects": ["transition:init->done"],
+            "evidence": [
+                {
+                    "file_path": "src/primary.rs",
+                    "line_start": 1,
+                    "line_end": 3,
+                    "symbol_identity": "src/primary.rs::main_flow#function",
+                    "covers_aspect": "transition:init->done",
+                    "summary": "main_flow body"
+                },
+                {
+                    "file_path": "src/secondary.rs",
+                    "line_start": 1,
+                    "line_end": 3,
+                    "symbol_identity": "src/secondary.rs::aux_step#function",
+                    "covers_aspect": "whole_entity",
+                    "summary": "aux_step body"
+                }
+            ]
+        }),
+    )
+    .unwrap();
+    let sm_id = sm.data["spec_id"].as_str().unwrap().to_string();
+
+    // Crear failure_mode y logic_spec en primary.rs
+    let fm = dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "failure_mode",
+            "symbol_identity": "src/primary.rs::main_flow#function",
+            "trigger": "Invalid state",
+            "failure_behavior": "Returns 1",
+            "recovery_status": "none_observed",
+            "severity": "low",
+            "evidence": [{
+                "file_path": "src/primary.rs",
+                "line_start": 1,
+                "line_end": 3,
+                "symbol_identity": "src/primary.rs::main_flow#function",
+                "covers_aspect": "trigger",
+                "summary": "main_flow"
+            }]
+        }),
+    )
+    .unwrap();
+    let fm_id = fm.data["spec_id"].as_str().unwrap().to_string();
+
+    let ls = dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "logic_spec",
+            "symbol_identity": "src/secondary.rs::untouched#function",
+            "title": "Untouched returns 3",
+            "given_clause": "None",
+            "when_clause": "untouched() called",
+            "then_clause": "Returns 3",
+            "evidence": [{
+                "file_path": "src/secondary.rs",
+                "line_start": 5,
+                "line_end": 7,
+                "symbol_identity": "src/secondary.rs::untouched#function",
+                "covers_aspect": "then",
+                "summary": "untouched body"
+            }]
+        }),
+    )
+    .unwrap();
+    let ls_id = ls.data["spec_id"].as_str().unwrap().to_string();
+
+    // 1. Modificar solo un comentario en secondary.rs (ajeno a los bloques) -> NO debe marcar stale
+    fs::write(
+        repo.join("src/secondary.rs"),
+        "// harmless comment\npub fn aux_step() -> i32 {\n    2\n}\n\npub fn untouched() -> i32 {\n    3\n}\n",
+    )
+    .unwrap();
+    let res1 = dispatch_tool("context_resume", &json!({ "repo_path": repo_str })).unwrap();
+    assert!(
+        res1.data["newly_marked_stale"].as_array().unwrap().is_empty(),
+        "comment outside blocks must not mark specs stale: {:?}",
+        res1.data["newly_marked_stale"]
+    );
+
+    // 2. Modificar el bloque secundario aux_step -> FlowFSM debe pasar a stale, pero logic_spec de untouched NO
+    fs::write(
+        repo.join("src/secondary.rs"),
+        "// harmless comment\npub fn aux_step() -> i32 {\n    200\n}\n\npub fn untouched() -> i32 {\n    3\n}\n",
+    )
+    .unwrap();
+    let res2 = dispatch_tool("context_resume", &json!({ "repo_path": repo_str })).unwrap();
+    let stale2 = res2.data["newly_marked_stale"].as_array().unwrap();
+    assert!(
+        stale2.iter().any(|v| v.as_str().unwrap_or("").contains(&sm_id)),
+        "FlowFSM must become stale when secondary block changes: {:?}",
+        stale2
+    );
+
+    let q_ls = dispatch_tool(
+        "spec_query",
+        &json!({ "repo_path": repo_str, "entity_type": "logic_spec" }),
+    )
+    .unwrap();
+    assert_eq!(q_ls.data["logic_specs"][0]["id"], ls_id);
+    assert_eq!(q_ls.data["logic_specs"][0]["status"], "analyzed");
+
+    // 3. Re-verificar FlowFSM con evidencia fresca tras el cambio en secondary.rs
+    let reverified = dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "state_machine",
+            "spec_id": sm_id,
+            "name": "FlowFSM",
+            "symbol_identity": "src/primary.rs::main_flow#function",
+            "related_identities": ["src/secondary.rs::aux_step#function"],
+            "states": ["init", "done"],
+            "transitions": [{ "from": "init", "event": "run", "to": "done" }],
+            "invariants": ["Ends in done"],
+            "status": "verified",
+            "verification_basis": "test_observed: flow_test_v2",
+            "verification_scope": "partial_aspect",
+            "verified_aspects": ["transition:init->done"],
+            "evidence": [
+                {
+                    "file_path": "src/primary.rs",
+                    "line_start": 1,
+                    "line_end": 3,
+                    "symbol_identity": "src/primary.rs::main_flow#function",
+                    "covers_aspect": "transition:init->done",
+                    "summary": "main_flow body"
+                },
+                {
+                    "file_path": "src/secondary.rs",
+                    "line_start": 2,
+                    "line_end": 4,
+                    "symbol_identity": "src/secondary.rs::aux_step#function",
+                    "covers_aspect": "whole_entity",
+                    "summary": "updated aux_step body"
+                }
+            ]
+        }),
+    )
+    .unwrap();
+    assert_eq!(reverified.data["status"], "verified");
+
+    // 4. Modificar bloque primario main_flow -> FlowFSM y failure_mode pasan a stale
+    fs::write(
+        repo.join("src/primary.rs"),
+        "pub fn main_flow() -> i32 {\n    99\n}\n",
+    )
+    .unwrap();
+    let res4 = dispatch_tool("context_resume", &json!({ "repo_path": repo_str })).unwrap();
+    let stale4 = res4.data["newly_marked_stale"].as_array().unwrap();
+    assert!(stale4.iter().any(|v| v.as_str().unwrap_or("").contains(&sm_id)));
+    assert!(stale4.iter().any(|v| v.as_str().unwrap_or("").contains(&fm_id)));
+
+    // 5. Eliminar símbolo vinculado untouched -> logic_spec pasa a stale
+    fs::write(
+        repo.join("src/secondary.rs"),
+        "pub fn aux_step() -> i32 {\n    200\n}\n",
+    )
+    .unwrap();
+    let res5 = dispatch_tool("context_resume", &json!({ "repo_path": repo_str })).unwrap();
+    let stale5 = res5.data["newly_marked_stale"].as_array().unwrap();
+    assert!(stale5.iter().any(|v| v.as_str().unwrap_or("").contains(&ls_id)));
+
+    // 6. Borrar SQLite y reconstruir desde events.jsonl -> conservar estados y vínculos
+    let profile = new_personal_mcp::profile::load_profile_for_repo(repo).unwrap();
+    let _ = fs::remove_file(&profile.db_path);
+    dispatch_tool("context_resume", &json!({ "repo_path": repo_str })).unwrap();
+    let q_final = dispatch_tool("spec_query", &json!({ "repo_path": repo_str })).unwrap();
+    assert_eq!(q_final.data["state_machines"][0]["status"], "stale");
+    assert_eq!(q_final.data["failure_modes"][0]["status"], "stale");
+    assert_eq!(q_final.data["logic_specs"][0]["status"], "stale");
+    assert_eq!(
+        q_final.data["state_machines"][0]["evidence_links"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn stage2b_h12_verified_rejects_unrelated_evidence_and_incoherent_scope_aspects() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/target.rs"), "pub fn target_fn() -> i32 { 1 }\n").unwrap();
+    fs::write(repo.join("src/other.rs"), "pub fn other_fn() -> i32 { 2 }\n").unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    // 1. Rechazar verified cuando la evidencia pertenece a otro archivo/bloque no relacionado
+    let unrelated = dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "logic_spec",
+            "symbol_identity": "src/target.rs::target_fn#function",
+            "title": "Target returns 1",
+            "given_clause": "None",
+            "when_clause": "target_fn()",
+            "then_clause": "1",
+            "status": "verified",
+            "verification_basis": "test_observed: t1",
+            "verification_scope": "full_entity",
+            "evidence": [{
+                "file_path": "src/other.rs",
+                "line_start": 1,
+                "line_end": 1,
+                "symbol_identity": "src/other.rs::other_fn#function",
+                "covers_aspect": "whole_entity",
+                "summary": "Unrelated file"
+            }]
+        }),
+    );
+    assert!(unrelated.is_err(), "must reject verified with unrelated evidence");
+
+    // 2. Rechazar verified cuando falta evidencia para una related_identity declarada
+    let missing_rel_ev = dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "logic_spec",
+            "symbol_identity": "src/target.rs::target_fn#function",
+            "related_identities": ["src/other.rs::other_fn#function"],
+            "title": "Target + Other",
+            "given_clause": "None",
+            "when_clause": "target_fn()",
+            "then_clause": "1",
+            "status": "verified",
+            "verification_basis": "test_observed: t1",
+            "verification_scope": "full_entity",
+            "evidence": [{
+                "file_path": "src/target.rs",
+                "line_start": 1,
+                "line_end": 1,
+                "symbol_identity": "src/target.rs::target_fn#function",
+                "covers_aspect": "whole_entity",
+                "summary": "Only target"
+            }]
+        }),
+    );
+    assert!(missing_rel_ev.is_err(), "must require evidence for related_identities");
+
+    // 3. Rechazar verified con partial_aspect si verified_aspects no está respaldado por covers_aspect
+    let incoherent_aspect = dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "logic_spec",
+            "symbol_identity": "src/target.rs::target_fn#function",
+            "title": "Target returns 1",
+            "given_clause": "None",
+            "when_clause": "target_fn()",
+            "then_clause": "1",
+            "status": "verified",
+            "verification_basis": "test_observed: t1",
+            "verification_scope": "partial_aspect",
+            "verified_aspects": ["then", "given"],
+            "evidence": [{
+                "file_path": "src/target.rs",
+                "line_start": 1,
+                "line_end": 1,
+                "symbol_identity": "src/target.rs::target_fn#function",
+                "covers_aspect": "then",
+                "summary": "Only covers then, not given"
+            }]
+        }),
+    );
+    assert!(incoherent_aspect.is_err(), "must reject partial_aspect without matching covers_aspect");
+
+    // 4. Rechazar verified si full_entity incluye verified_aspects o si la evidencia no tiene rango de bloque
+    let missing_block_range = dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "logic_spec",
+            "symbol_identity": "src/target.rs::target_fn#function",
+            "title": "Target returns 1",
+            "given_clause": "None",
+            "when_clause": "target_fn()",
+            "then_clause": "1",
+            "status": "verified",
+            "verification_basis": "test_observed: t1",
+            "verification_scope": "full_entity",
+            "evidence": [{
+                "file_path": "src/target.rs",
+                "symbol_identity": "src/target.rs::target_fn#function",
+                "covers_aspect": "whole_entity",
+                "summary": "No line_start/line_end"
+            }]
+        }),
+    );
+    assert!(missing_block_range.is_err(), "must require block hash/lines for verified");
+}
+
+#[test]
+fn stage2b_h13_reject_resolving_already_resolved_or_dismissed_discrepancy() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::write(repo.join("lib.rs"), "pub fn f() {}\n").unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "dimension": "behavior",
+            "statement": "f exists",
+            "epistemic_kind": "direct_evidence",
+            "status": "analyzed",
+            "evidence": [{ "file_path": "lib.rs", "line_start": 1, "line_end": 1, "summary": "f" }],
+            "discrepancy": { "kind": "ambiguity", "description": "Unclear contract" }
+        }),
+    )
+    .unwrap();
+
+    let q = dispatch_tool(
+        "spec_query",
+        &json!({ "repo_path": repo_str, "entity_type": "discrepancy", "status": "open" }),
+    )
+    .unwrap();
+    let disc_id = q.data["discrepancies"][0]["id"].as_str().unwrap().to_string();
+
+    dispatch_tool(
+        "resolve_discrepancy",
+        &json!({
+            "repo_path": repo_str,
+            "discrepancy_id": disc_id,
+            "resolution_status": "resolved",
+            "rationale": "First resolution"
+        }),
+    )
+    .unwrap();
+
+    let profile = new_personal_mcp::profile::load_profile_for_repo(repo).unwrap();
+    let lines_before = fs::read_to_string(&profile.events_path).unwrap().lines().count();
+
+    // Intentar resolver o descartar una discrepancia ya resuelta debe fallar SIN escribir eventos
+    let second = dispatch_tool(
+        "resolve_discrepancy",
+        &json!({
+            "repo_path": repo_str,
+            "discrepancy_id": disc_id,
+            "resolution_status": "dismissed",
+            "rationale": "Should be rejected",
+            "evidence": { "file_path": "lib.rs", "summary": "Should not be recorded" }
+        }),
+    );
+    assert!(second.is_err(), "must reject resolving non-open discrepancy");
+
+    let lines_after = fs::read_to_string(&profile.events_path).unwrap().lines().count();
+    assert_eq!(lines_before, lines_after, "no extra events must be written on rejection");
+}
+
+
 
 
 

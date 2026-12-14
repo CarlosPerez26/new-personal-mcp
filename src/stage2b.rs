@@ -136,8 +136,15 @@ pub fn handle_resolve_discrepancy(args: &Value) -> Result<ToolEnvelope, String> 
             |r| r.get(0),
         )
         .ok();
-    if exists.is_none() {
-        return Err(format!("Discrepancy '{}' not found", discrepancy_id));
+    match exists.as_deref() {
+        None => return Err(format!("Discrepancy '{}' not found", discrepancy_id)),
+        Some("open") => {}
+        Some(other) => {
+            return Err(format!(
+                "Discrepancy '{}' is already '{}' and cannot be resolved again",
+                discrepancy_id, other
+            ));
+        }
     }
 
     let mut resolving_evidence_id: Option<String> = None;
@@ -456,8 +463,21 @@ pub fn handle_spec_record(args: &Value) -> Result<ToolEnvelope, String> {
         invalidation_reason = Some(reason.to_string());
     }
 
-    // Record evidences & build evidence_links
-    let mut evidence_links = Vec::new();
+    // Pre-resolve and validate evidences in memory before emitting events
+    struct PreparedEvidence {
+        file_path: String,
+        symbol: Option<String>,
+        resolved_sym_id: Option<String>,
+        line_start: Option<u64>,
+        line_end: Option<u64>,
+        file_sha: String,
+        block_sha: Option<String>,
+        analyzer: String,
+        summary: String,
+        covers_aspect: String,
+    }
+
+    let mut prepared_evidences = Vec::with_capacity(evidences.len());
     for ev in &evidences {
         if ev.summary.trim().is_empty() {
             return Err("Evidence summary cannot be empty".into());
@@ -492,6 +512,118 @@ pub fn handle_spec_record(args: &Value) -> Result<ToolEnvelope, String> {
             }
         }
 
+        let covers_aspect = ev
+            .covers_aspect
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "whole_entity".to_string());
+
+        prepared_evidences.push(PreparedEvidence {
+            file_path: ev.file_path.clone(),
+            symbol: ev.symbol.clone(),
+            resolved_sym_id,
+            line_start: ev.line_start,
+            line_end: ev.line_end,
+            file_sha,
+            block_sha,
+            analyzer: ev.analyzer.clone().unwrap_or_else(|| "agent_reading".into()),
+            summary: ev.summary.clone(),
+            covers_aspect,
+        });
+    }
+
+    if status == "verified" {
+        // Criterion 2: Every evidence must have a block hash and resolve to a valid AST symbol in its file
+        for pe in &prepared_evidences {
+            if pe.block_sha.is_none() {
+                return Err(format!(
+                    "Cannot mark verified: evidence in '{}' is missing line_start/line_end for block_sha256",
+                    pe.file_path
+                ));
+            }
+            let sym_id = pe.resolved_sym_id.as_deref().ok_or_else(|| {
+                format!(
+                    "Cannot mark verified: evidence in '{}' could not be resolved to a symbol_identity",
+                    pe.file_path
+                )
+            })?;
+            if !sym_id.starts_with(&format!("{}::", pe.file_path)) {
+                return Err(format!(
+                    "Cannot mark verified: evidence symbol_identity '{}' does not belong to file '{}'",
+                    sym_id, pe.file_path
+                ));
+            }
+            if !identity_exists_in_ast(repo_root, sym_id)? {
+                return Err(format!(
+                    "Cannot mark verified: evidence symbol_identity '{}' does not exist in current AST index",
+                    sym_id
+                ));
+            }
+        }
+
+        // Primary symbol_identity must be backed by at least one evidence
+        if !prepared_evidences
+            .iter()
+            .any(|pe| pe.resolved_sym_id.as_deref() == Some(symbol_identity))
+        {
+            return Err(format!(
+                "Cannot mark verified: no evidence is linked to primary symbol_identity '{}'",
+                symbol_identity
+            ));
+        }
+
+        // Every related_identity must be backed by at least one evidence when verifying full_entity
+        // Criterion 3: Coherence between verification_scope, verified_aspects, and covers_aspect
+        match verification_scope.as_deref() {
+            Some("full_entity") => {
+                if verified_aspects.as_ref().map_or(false, |a| !a.is_empty()) {
+                    return Err(
+                        "Cannot mark verified: verified_aspects must be empty when verification_scope is 'full_entity'"
+                            .into(),
+                    );
+                }
+                for rel_id in &related_identities {
+                    if !prepared_evidences
+                        .iter()
+                        .any(|pe| pe.resolved_sym_id.as_deref() == Some(rel_id.as_str()))
+                    {
+                        return Err(format!(
+                            "Cannot mark verified: no evidence is linked to related_identity '{}'",
+                            rel_id
+                        ));
+                    }
+                }
+                if !prepared_evidences.iter().any(|pe| {
+                    pe.resolved_sym_id.as_deref() == Some(symbol_identity)
+                        && pe.covers_aspect == "whole_entity"
+                }) {
+                    return Err(
+                        "Cannot mark verified: verification_scope 'full_entity' requires at least one evidence on primary symbol_identity with covers_aspect 'whole_entity'"
+                            .into(),
+                    );
+                }
+            }
+            Some("partial_aspect") => {
+                let aspects = verified_aspects.as_deref().unwrap_or(&[]);
+                for aspect in aspects {
+                    if !prepared_evidences
+                        .iter()
+                        .any(|pe| pe.covers_aspect == *aspect)
+                    {
+                        return Err(format!(
+                            "Cannot mark verified: verified_aspect '{}' is not covered by any evidence covers_aspect",
+                            aspect
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Record evidences & build evidence_links
+    let mut evidence_links = Vec::new();
+    for pe in &prepared_evidences {
         let ev_id = format!("ev-{}", Uuid::new_v4());
         store.record_event(
             session_id,
@@ -499,29 +631,23 @@ pub fn handle_spec_record(args: &Value) -> Result<ToolEnvelope, String> {
             &ev_id,
             "created",
             json!({
-                "file_path": ev.file_path,
-                "symbol": ev.symbol,
-                "symbol_identity": resolved_sym_id,
-                "line_start": ev.line_start,
-                "line_end": ev.line_end,
-                "file_sha256": file_sha,
-                "block_sha256": block_sha,
-                "analyzer": ev.analyzer.clone().unwrap_or_else(|| "agent_reading".into()),
-                "summary": ev.summary
+                "file_path": pe.file_path,
+                "symbol": pe.symbol,
+                "symbol_identity": pe.resolved_sym_id,
+                "line_start": pe.line_start,
+                "line_end": pe.line_end,
+                "file_sha256": pe.file_sha,
+                "block_sha256": pe.block_sha,
+                "analyzer": pe.analyzer,
+                "summary": pe.summary
             }),
             &git_ref,
         )?;
 
-        let covers_aspect = ev
-            .covers_aspect
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "whole_entity".to_string());
-
         evidence_links.push(json!({
             "evidence_id": ev_id,
-            "symbol_identity": resolved_sym_id,
-            "covers_aspect": covers_aspect
+            "symbol_identity": pe.resolved_sym_id,
+            "covers_aspect": pe.covers_aspect
         }));
     }
 
