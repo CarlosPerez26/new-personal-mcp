@@ -3407,12 +3407,90 @@ fn stage2b_h14_non_ast_evidence_uses_range_sha256_without_polluting_block_sha256
 }
 
 #[test]
+fn http_streamable_origin_validation_prevents_dns_rebinding() {
+    use new_personal_mcp::mcp::serve_http_with_server;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::thread;
+    use tiny_http::Server;
+
+    let server = Server::http("127.0.0.1:0").expect("bind ephemeral port");
+    let addr = server.server_addr().to_ip().unwrap();
+    let handle = thread::spawn(move || {
+        serve_http_with_server(server, Some(4)).unwrap();
+    });
+
+    let send_http = |req_str: &str| -> String {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.write_all(req_str.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        resp
+    };
+
+    // 1. Solicitud sin Origin -> permitida (200 OK)
+    let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+    let init_resp = send_http(&format!(
+        "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        init_body.len(),
+        init_body
+    ));
+    assert!(init_resp.starts_with("HTTP/1.1 200"), "expected 200 without Origin, got: {}", init_resp);
+    let sid = init_resp
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("mcp-session-id:"))
+        .unwrap()
+        .split(':')
+        .nth(1)
+        .unwrap()
+        .trim()
+        .to_string();
+
+    // 2. Origin permitido (localhost con puerto) -> 200 OK
+    let list_body = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
+    let allowed_resp = send_http(&format!(
+        "POST /mcp HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:5173\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMcp-Session-Id: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        sid,
+        list_body.len(),
+        list_body
+    ));
+    assert!(allowed_resp.starts_with("HTTP/1.1 200"), "expected 200 for allowed Origin, got: {}", allowed_resp);
+
+    // 3. Origin no permitido -> 403 Forbidden
+    let evil_resp = send_http(&format!(
+        "POST /mcp HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMcp-Session-Id: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        sid,
+        list_body.len(),
+        list_body
+    ));
+    assert!(evil_resp.starts_with("HTTP/1.1 403"), "expected 403 for disallowed Origin, got: {}", evil_resp);
+
+    // 4. Bypass de prefijo (http://localhost.evil.com) -> 403 Forbidden
+    let prefix_resp = send_http(&format!(
+        "POST /mcp HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost.evil.com\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMcp-Session-Id: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        sid,
+        list_body.len(),
+        list_body
+    ));
+    assert!(prefix_resp.starts_with("HTTP/1.1 403"), "expected 403 for prefix-spoof Origin, got: {}", prefix_resp);
+
+    handle.join().unwrap();
+
+    // 5. Política configurable mediante MCP_ALLOWED_ORIGINS
+    use new_personal_mcp::mcp::is_origin_allowed;
+    assert!(is_origin_allowed("https://studio.example.com", Some("https://studio.example.com")));
+    assert!(!is_origin_allowed("https://evil.example", Some("https://studio.example.com")));
+    assert!(is_origin_allowed("https://any.example", Some("*")));
+}
+
+#[test]
 fn stage2b_e2e_across_stdio_http_and_cli() {
-    use new_personal_mcp::mcp::{handle_jsonrpc_message, serve_http_with_server};
+    use new_personal_mcp::mcp::serve_http_with_server;
     use serde_json::Value;
     use std::io::{Read, Write};
     use std::net::TcpStream;
-    use std::process::Command;
+    use std::process::{Command, Stdio};
     use std::thread;
     use tiny_http::Server;
 
@@ -3426,17 +3504,130 @@ fn stage2b_e2e_across_stdio_http_and_cli() {
     .unwrap();
     fs::write(
         repo.join("src/lib.rs"),
-        "pub fn compute(x: i32) -> i32 {\n    x + 10\n}\n",
+        "pub fn compute(x: i32) -> i32 {\n    x + 10\n}\n\npub fn scale(x: i32) -> i32 {\n    x * 2\n}\n\npub fn negate(x: i32) -> i32 {\n    -x\n}\n",
     )
     .unwrap();
     let repo_str = repo.to_string_lossy().to_string();
+    let bin = env!("CARGO_BIN_EXE_new-personal-mcp");
 
     dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
 
-    // 0. tools/list expone resolve_discrepancy, spec_record y spec_query
-    let list_req = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }).to_string();
-    let list_resp: Value = handle_jsonrpc_message(&list_req).unwrap();
-    let tool_names: Vec<&str> = list_resp["result"]["tools"]
+    // Crear 3 discrepancias abiertas (una para resolver por cada transporte)
+    for (idx, desc) in ["stdio disc", "http disc", "cli disc"].iter().enumerate() {
+        dispatch_tool(
+            "record_claim",
+            &json!({
+                "repo_path": repo_str,
+                "session_id": format!("e2e-{}", idx),
+                "dimension": "behavior",
+                "statement": format!("claim {}", idx),
+                "epistemic_kind": "direct_evidence",
+                "status": "analyzed",
+                "discrepancy": { "kind": "contradiction", "description": desc },
+                "evidence": [{ "file_path": "src/lib.rs", "line_start": 1, "line_end": 3, "summary": "evidence" }]
+            }),
+        )
+        .unwrap();
+    }
+    let q_disc = dispatch_tool(
+        "spec_query",
+        &json!({ "repo_path": repo_str, "entity_type": "discrepancy", "status": "open" }),
+    )
+    .unwrap();
+    let discs = q_disc.data["discrepancies"].as_array().unwrap();
+    assert_eq!(discs.len(), 3);
+    let disc_stdio = discs[0]["id"].as_str().unwrap().to_string();
+    let disc_http = discs[1]["id"].as_str().unwrap().to_string();
+    let disc_cli = discs[2]["id"].as_str().unwrap().to_string();
+
+    // =========================================================================
+    // 1. Transporte stdio REAL (subproceso `serve --stdio`)
+    // =========================================================================
+    let mut child = Command::new(bin)
+        .args(["serve", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn serve --stdio");
+
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        let msgs = [
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+            json!({ "jsonrpc": "2.0", "method": "notifications/initialized", "params": {} }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "spec_record",
+                    "arguments": {
+                        "repo_path": repo_str,
+                        "spec_type": "logic_spec",
+                        "symbol_identity": "src/lib.rs::compute#function",
+                        "title": "compute adds 10",
+                        "given_clause": "x is i32",
+                        "when_clause": "compute(x) runs",
+                        "then_clause": "returns x + 10",
+                        "status": "verified",
+                        "verification_basis": "test_observed: compute_test",
+                        "verification_scope": "full_entity",
+                        "evidence": [{
+                            "file_path": "src/lib.rs",
+                            "line_start": 1,
+                            "line_end": 3,
+                            "symbol_identity": "src/lib.rs::compute#function",
+                            "covers_aspect": "whole_entity",
+                            "summary": "Body returns x + 10"
+                        }]
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "spec_query",
+                    "arguments": { "repo_path": repo_str, "entity_type": "logic_spec" }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {
+                    "name": "resolve_discrepancy",
+                    "arguments": {
+                        "repo_path": repo_str,
+                        "discrepancy_id": disc_stdio,
+                        "resolution_status": "resolved",
+                        "rationale": "Resolved via stdio subprocess"
+                    }
+                }
+            }),
+        ];
+        for m in &msgs {
+            writeln!(stdin, "{}", m).unwrap();
+        }
+        stdin.flush().unwrap();
+        // Al salir del bloque se cierra stdin; el subproceso debe terminar limpiamente
+    }
+
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "serve --stdio did not exit cleanly: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout_str = String::from_utf8(output.stdout).expect("valid utf8 stdout");
+    let stdout_lines: Vec<&str> = stdout_str.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(stdout_lines.len(), 5, "expected 5 JSON-RPC responses (no response for notification)");
+
+    let parsed_stdio: Vec<Value> = stdout_lines
+        .iter()
+        .map(|l| serde_json::from_str::<Value>(l).expect("stdout must contain only valid JSON-RPC"))
+        .collect();
+    assert_eq!(parsed_stdio[0]["id"], 1);
+    assert_eq!(parsed_stdio[0]["result"]["protocolVersion"], "2025-03-26");
+
+    let tool_names: Vec<&str> = parsed_stdio[1]["result"]["tools"]
         .as_array()
         .unwrap()
         .iter()
@@ -3446,48 +3637,28 @@ fn stage2b_e2e_across_stdio_http_and_cli() {
         assert!(tool_names.contains(&expected), "tools/list missing {}", expected);
     }
 
-    // 1. stdio JSON-RPC: spec_record
-    let stdio_req = json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "tools/call",
-        "params": {
-            "name": "spec_record",
-            "arguments": {
-                "repo_path": repo_str,
-                "spec_type": "logic_spec",
-                "symbol_identity": "src/lib.rs::compute#function",
-                "title": "compute adds 10",
-                "given_clause": "x is i32",
-                "when_clause": "compute(x) runs",
-                "then_clause": "returns x + 10",
-                "status": "verified",
-                "verification_basis": "test_observed: compute_test",
-                "verification_scope": "full_entity",
-                "evidence": [{
-                    "file_path": "src/lib.rs",
-                    "line_start": 1,
-                    "line_end": 3,
-                    "symbol_identity": "src/lib.rs::compute#function",
-                    "covers_aspect": "whole_entity",
-                    "summary": "Body returns x + 10"
-                }]
-            }
-        }
-    })
-    .to_string();
-    let stdio_resp: Value = handle_jsonrpc_message(&stdio_req).unwrap();
-    assert!(stdio_resp["error"].is_null(), "stdio spec_record error: {:?}", stdio_resp["error"]);
-    let stdio_env: Value =
-        serde_json::from_str(stdio_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(stdio_env["tool"], "spec_record");
-    assert_eq!(stdio_env["data"]["status"], "verified");
+    let stdio_rec_env: Value =
+        serde_json::from_str(parsed_stdio[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(stdio_rec_env["tool"], "spec_record");
+    assert_eq!(stdio_rec_env["data"]["status"], "verified");
 
-    // 2. Streamable HTTP: spec_query
+    let stdio_qry_env: Value =
+        serde_json::from_str(parsed_stdio[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(stdio_qry_env["tool"], "spec_query");
+    assert_eq!(stdio_qry_env["data"]["logic_specs"].as_array().unwrap().len(), 1);
+
+    let stdio_res_env: Value =
+        serde_json::from_str(parsed_stdio[4]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(stdio_res_env["tool"], "resolve_discrepancy");
+    assert_eq!(stdio_res_env["data"]["status"], "resolved");
+
+    // =========================================================================
+    // 2. Transporte Streamable HTTP REAL (initialize + notifications/initialized + 3 tools)
+    // =========================================================================
     let server = Server::http("127.0.0.1:0").expect("bind ephemeral port");
     let addr = server.server_addr().to_ip().unwrap();
     let handle = thread::spawn(move || {
-        serve_http_with_server(server, Some(2)).unwrap();
+        serve_http_with_server(server, Some(5)).unwrap();
     });
     let send_http = |req_str: &str| -> String {
         let mut stream = TcpStream::connect(addr).unwrap();
@@ -3497,12 +3668,26 @@ fn stage2b_e2e_across_stdio_http_and_cli() {
         stream.read_to_string(&mut resp).unwrap();
         resp
     };
-    let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
-    let init_resp = send_http(&format!(
-        "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        init_body.len(),
-        init_body
-    ));
+    let post_mcp = |body: &str, sid: Option<&str>| -> String {
+        let sid_hdr = sid
+            .map(|s| format!("Mcp-Session-Id: {}\r\n", s))
+            .unwrap_or_default();
+        send_http(&format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nOrigin: http://127.0.0.1:3000\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sid_hdr,
+            body.len(),
+            body
+        ))
+    };
+    let parse_http_json = |resp: &str| -> Value {
+        let body = resp.split("\r\n\r\n").nth(1).unwrap();
+        serde_json::from_str(body).unwrap()
+    };
+
+    // 2a. initialize
+    let init_resp = post_mcp(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#, None);
+    assert!(init_resp.starts_with("HTTP/1.1 200"));
+    assert!(init_resp.to_ascii_lowercase().contains("content-type: application/json"));
     let sid = init_resp
         .lines()
         .find(|l| l.to_ascii_lowercase().starts_with("mcp-session-id:"))
@@ -3512,78 +3697,159 @@ fn stage2b_e2e_across_stdio_http_and_cli() {
         .unwrap()
         .trim()
         .to_string();
-    let query_body = json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "tools/call",
+    let init_json = parse_http_json(&init_resp);
+    assert_eq!(init_json["result"]["protocolVersion"], "2025-03-26");
+
+    // 2b. notifications/initialized -> 202 Accepted
+    let notif_resp = post_mcp(
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#,
+        Some(&sid),
+    );
+    assert!(notif_resp.starts_with("HTTP/1.1 202"));
+
+    // 2c. spec_record via HTTP
+    let http_rec_body = json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {
+            "name": "spec_record",
+            "arguments": {
+                "repo_path": repo_str,
+                "spec_type": "logic_spec",
+                "symbol_identity": "src/lib.rs::scale#function",
+                "title": "scale doubles input",
+                "given_clause": "x is i32",
+                "when_clause": "scale(x) runs",
+                "then_clause": "returns x * 2",
+                "status": "verified",
+                "verification_basis": "test_observed: scale_test",
+                "verification_scope": "full_entity",
+                "evidence": [{
+                    "file_path": "src/lib.rs",
+                    "line_start": 5,
+                    "line_end": 7,
+                    "symbol_identity": "src/lib.rs::scale#function",
+                    "covers_aspect": "whole_entity",
+                    "summary": "Body returns x * 2"
+                }]
+            }
+        }
+    })
+    .to_string();
+    let http_rec_resp = post_mcp(&http_rec_body, Some(&sid));
+    assert!(http_rec_resp.starts_with("HTTP/1.1 200"));
+    let http_rec_json = parse_http_json(&http_rec_resp);
+    let http_rec_env: Value = serde_json::from_str(
+        http_rec_json["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(http_rec_env["tool"], "spec_record");
+    assert_eq!(http_rec_env["data"]["status"], "verified");
+
+    // 2d. spec_query via HTTP
+    let http_qry_body = json!({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
         "params": {
             "name": "spec_query",
             "arguments": { "repo_path": repo_str, "entity_type": "logic_spec" }
         }
     })
     .to_string();
-    let http_resp = send_http(&format!(
-        "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nMcp-Session-Id: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        sid,
-        query_body.len(),
-        query_body
-    ));
-    assert!(http_resp.contains("200 OK"));
-    assert!(http_resp.contains("compute adds 10"));
-    handle.join().unwrap();
-
-    // 3. CLI call: crear discrepancia y resolverla con resolve_discrepancy + consultar con spec_query
-    dispatch_tool(
-        "record_claim",
-        &json!({
-            "repo_path": repo_str,
-            "session_id": "e2e-cli",
-            "dimension": "behavior",
-            "statement": "compute adds 10",
-            "epistemic_kind": "direct_evidence",
-            "status": "analyzed",
-            "discrepancy": { "kind": "contradiction", "description": "Docs said subtract 10 while code adds 10" },
-            "evidence": [{ "file_path": "src/lib.rs", "line_start": 1, "line_end": 3, "summary": "Line 2 adds 10" }]
-        }),
+    let http_qry_resp = post_mcp(&http_qry_body, Some(&sid));
+    assert!(http_qry_resp.starts_with("HTTP/1.1 200"));
+    let http_qry_json = parse_http_json(&http_qry_resp);
+    let http_qry_env: Value = serde_json::from_str(
+        http_qry_json["result"]["content"][0]["text"].as_str().unwrap(),
     )
     .unwrap();
-    let q_disc = dispatch_tool(
-        "spec_query",
-        &json!({ "repo_path": repo_str, "entity_type": "discrepancy", "status": "open" }),
-    )
-    .unwrap();
-    let disc_id = q_disc.data["discrepancies"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(http_qry_env["tool"], "spec_query");
+    assert_eq!(http_qry_env["data"]["logic_specs"].as_array().unwrap().len(), 2);
 
-    let bin = env!("CARGO_BIN_EXE_new-personal-mcp");
-    let resolve_args = json!({
-        "repo_path": repo_str,
-        "discrepancy_id": disc_id,
-        "resolution_status": "resolved",
-        "rationale": "Confirmed implementation adds 10"
+    // 2e. resolve_discrepancy via HTTP
+    let http_res_body = json!({
+        "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+        "params": {
+            "name": "resolve_discrepancy",
+            "arguments": {
+                "repo_path": repo_str,
+                "discrepancy_id": disc_http,
+                "resolution_status": "resolved",
+                "rationale": "Resolved via Streamable HTTP"
+            }
+        }
     })
     .to_string();
-    let out_resolve = Command::new(bin)
-        .args(["call", "resolve_discrepancy", &resolve_args])
-        .output()
-        .unwrap();
-    assert!(
-        out_resolve.status.success(),
-        "CLI resolve_discrepancy failed: {}",
-        String::from_utf8_lossy(&out_resolve.stderr)
-    );
-    let resolve_env: Value = serde_json::from_slice(&out_resolve.stdout).unwrap();
-    assert_eq!(resolve_env["tool"], "resolve_discrepancy");
-    assert_eq!(resolve_env["data"]["status"], "resolved");
+    let http_res_resp = post_mcp(&http_res_body, Some(&sid));
+    assert!(http_res_resp.starts_with("HTTP/1.1 200"));
+    let http_res_json = parse_http_json(&http_res_resp);
+    let http_res_env: Value = serde_json::from_str(
+        http_res_json["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(http_res_env["tool"], "resolve_discrepancy");
+    assert_eq!(http_res_env["data"]["status"], "resolved");
 
-    let query_args = json!({ "repo_path": repo_str, "entity_type": "discrepancy" }).to_string();
-    let out_query = Command::new(bin)
-        .args(["call", "spec_query", &query_args])
+    handle.join().unwrap();
+
+    // =========================================================================
+    // 3. Transporte CLI call REAL (spec_record, spec_query, resolve_discrepancy)
+    // =========================================================================
+    let cli_rec_args = json!({
+        "repo_path": repo_str,
+        "spec_type": "logic_spec",
+        "symbol_identity": "src/lib.rs::negate#function",
+        "title": "negate flips sign",
+        "given_clause": "x is i32",
+        "when_clause": "negate(x) runs",
+        "then_clause": "returns -x",
+        "status": "verified",
+        "verification_basis": "test_observed: negate_test",
+        "verification_scope": "full_entity",
+        "evidence": [{
+            "file_path": "src/lib.rs",
+            "line_start": 9,
+            "line_end": 11,
+            "symbol_identity": "src/lib.rs::negate#function",
+            "covers_aspect": "whole_entity",
+            "summary": "Body returns -x"
+        }]
+    })
+    .to_string();
+    let out_rec = Command::new(bin)
+        .args(["call", "spec_record", &cli_rec_args])
         .output()
         .unwrap();
-    assert!(out_query.status.success());
-    let query_env: Value = serde_json::from_slice(&out_query.stdout).unwrap();
-    assert_eq!(query_env["data"]["discrepancies"][0]["status"], "resolved");
+    assert!(out_rec.status.success());
+    let cli_rec_env: Value = serde_json::from_slice(&out_rec.stdout).unwrap();
+    assert_eq!(cli_rec_env["tool"], "spec_record");
+    assert_eq!(cli_rec_env["data"]["status"], "verified");
+
+    let cli_qry_args = json!({ "repo_path": repo_str, "entity_type": "logic_spec" }).to_string();
+    let out_qry = Command::new(bin)
+        .args(["call", "spec_query", &cli_qry_args])
+        .output()
+        .unwrap();
+    assert!(out_qry.status.success());
+    let cli_qry_env: Value = serde_json::from_slice(&out_qry.stdout).unwrap();
+    assert_eq!(cli_qry_env["tool"], "spec_query");
+    assert_eq!(cli_qry_env["data"]["logic_specs"].as_array().unwrap().len(), 3);
+
+    let cli_res_args = json!({
+        "repo_path": repo_str,
+        "discrepancy_id": disc_cli,
+        "resolution_status": "resolved",
+        "rationale": "Resolved via CLI call"
+    })
+    .to_string();
+    let out_res = Command::new(bin)
+        .args(["call", "resolve_discrepancy", &cli_res_args])
+        .output()
+        .unwrap();
+    assert!(out_res.status.success());
+    let cli_res_env: Value = serde_json::from_slice(&out_res.stdout).unwrap();
+    assert_eq!(cli_res_env["tool"], "resolve_discrepancy");
+    assert_eq!(cli_res_env["data"]["status"], "resolved");
 }
+
 
 
 

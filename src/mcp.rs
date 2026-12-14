@@ -129,6 +129,41 @@ fn prefers_sse(accept: Option<&str>) -> bool {
     }
 }
 
+pub fn is_origin_allowed(origin: &str, allowed_origins_env: Option<&str>) -> bool {
+    let norm = origin.trim().trim_end_matches('/').to_ascii_lowercase();
+    if norm.is_empty() {
+        return false;
+    }
+
+    for scheme in ["http://", "https://"] {
+        for host in ["localhost", "127.0.0.1", "[::1]"] {
+            let exact = format!("{}{}", scheme, host);
+            if norm == exact {
+                return true;
+            }
+            let with_colon = format!("{}:", exact);
+            if let Some(port) = norm.strip_prefix(&with_colon) {
+                if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) && port.parse::<u16>().is_ok() {
+                    return true;
+                }
+            }
+        }
+    }
+
+    if let Some(cfg) = allowed_origins_env {
+        for entry in cfg.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            if entry == "*" {
+                return true;
+            }
+            if norm == entry.trim_end_matches('/').to_ascii_lowercase() {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
 pub fn run_http(bind_addr: &str) -> Result<(), String> {
     let server = Server::http(bind_addr)
         .map_err(|e| format!("Failed to bind HTTP server on {}: {}", bind_addr, e))?;
@@ -142,11 +177,28 @@ pub fn run_http(bind_addr: &str) -> Result<(), String> {
 pub fn serve_http_with_server(server: Server, max_requests: Option<usize>) -> Result<(), String> {
     let mut sessions: HashSet<String> = HashSet::new();
     let mut handled = 0usize;
+    let allowed_origins_env = std::env::var("MCP_ALLOWED_ORIGINS").ok();
 
     for mut request in server.incoming_requests() {
         handled += 1;
         let url = request.url().to_string();
         let method = request.method().clone();
+
+        if let Some(origin) = header_value(&request, "Origin") {
+            if !is_origin_allowed(origin, allowed_origins_env.as_deref()) {
+                let body = r#"{"error":"Forbidden: Origin not allowed"}"#;
+                let ct = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
+                let _ = request.respond(
+                    Response::from_string(body)
+                        .with_status_code(StatusCode(403))
+                        .with_header(ct),
+                );
+                if max_requests.map_or(false, |m| handled >= m) {
+                    break;
+                }
+                continue;
+            }
+        }
 
         if method == Method::Get && url == "/health" {
             let body = r#"{"status":"ok","service":"new-personal-mcp"}"#;
