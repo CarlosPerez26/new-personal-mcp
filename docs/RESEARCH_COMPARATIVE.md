@@ -108,9 +108,9 @@ Este documento conserva las **fichas técnicas** de los repositorios externos in
 | Nivel | Hallazgos principales |
 | :--- | :--- |
 | **Declarado** | Se presenta como un harness completo con perfiles de hooks (`minimal`, `standard`, `strict`), memoria persistente entre sesiones y entre harnesses (*ECC Memory Vault* + *Continuous Learning*), subagentes especializados y evaluación dirigida por *evals* (`eval-harness` con métricas `pass@k` y `pass^k`). |
-| **Implementado** | <ul><li>**Arquitectura de hooks y dispatchers (`hooks/hooks.json`):** intercepta 8 eventos del ciclo de vida mediante bootstraps y dispatchers consolidados (`session-start-bootstrap.js`, `plugin-hook-bootstrap.js`, `lifecycle-hook-bootstrap.js`, `run-with-flags.js`, `pre-bash-dispatcher.js`, `posttooluse-dispatcher.js`).</li><li>**Seguridad y bloqueos deterministas (`exitCode = 2`):** `run-with-flags.js` (`FAIL_CLOSED_ON_TRUNCATION_HOOKS`), `pre-bash-dispatcher.js`, `block-no-verify.js`, `config-protection.js`, `gateguard-fact-force.js` y `mcp-health-check.js`.</li><li>**Persistencia en tres capas:** (1) *Continuous Learning v2* (`observe-runner.js` → `observe.sh`, `evaluate-session.js`); (2) *Session Persistence* (`session-end.js`, `pre-compact.js`); y (3) *ECC Memory Vault* (`scripts/memory.js`, `scripts/lib/memory-vault.js`, `ecc-memory-mcp`) + **SQLite State Store** (`scripts/lib/state-store/schema.js` validado con `Ajv`).</li><li>**Motor de reglas local (`hookify-runtime.js`):** evalúa reglas Markdown locales en `vm.Script` con timeout de `25 ms` y etiqueta `[UNTRUSTED LOCAL RULE DATA]`.</li></ul> |
-| **Demostrado** | Ejecución manual en esta VM (sin `npm install`, `ECC_TEST_JOBS=4 node tests/run-all.js`): de **62 archivos de prueba** descubiertos, **46 pasaron** y **16 fallaron** por ausencia de dependencias npm en `node_modules` (p. ej. `Cannot find module 'js-yaml'` en pruebas de `profile`/`sessions`/`work-items` y falta de `ajv` en `skills/module-governance.test.js`). En `skills/rails-security.test.js` pasaron `6` verificaciones y `1` se omitió por no tener Ruby/Rails/ActiveStorage. Además, `skills/eval-harness/` contiene únicamente `SKILL.md` (sin motor ejecutable de `/eval`). |
-| **Inferido** | ECC construye una capa operativa robusta **alrededor** del agente (control de herramientas, resúmenes de sesión, *handoffs* en Markdown y estado operativo en SQLite), pero **no** indexa código fuente con AST ni verifica deriva semántica/estructural de símbolos como `new-personal-mcp`. Sus garantías de bloqueo son fuertes en frontera de shell/configuración conocida, pero dependen de que el harness respete `exitCode = 2` y de límites explícitos del análisis estático. |
+| **Implementado** | <ul><li>**Arquitectura de hooks y dispatchers (`hooks/hooks.json`):** intercepta 8 eventos del ciclo de vida mediante bootstraps y dispatchers consolidados (`session-start-bootstrap.js`, `plugin-hook-bootstrap.js`, `lifecycle-hook-bootstrap.js`, `run-with-flags.js`, `pre-bash-dispatcher.js`, `posttooluse-dispatcher.js`).</li><li>**Seguridad y bloqueos deterministas (`exitCode = 2`):** `run-with-flags.js` (`FAIL_CLOSED_ON_TRUNCATION_HOOKS`), `pre-bash-dispatcher.js`, `block-no-verify.js`, `config-protection.js`, `gateguard-fact-force.js` y `mcp-health-check.js`. Su efectividad final depende de que el harness huésped respete el contrato de hooks (`PreToolUse` y `exitCode = 2`).</li><li>**Tres mecanismos de memoria/contexto y un almacén operativo:** (1) *Continuous Learning v2* (`observe-runner.js` → `observe.sh`, `evaluate-session.js`); (2) *Session Persistence* (`session-end.js`, `pre-compact.js`); (3) *ECC Memory Vault* (`scripts/memory.js`, `scripts/lib/memory-vault.js`, `ecc-memory-mcp`); más (4) **SQLite State Store** (`scripts/lib/state-store/schema.js` validado con `Ajv`) para estado operativo estructurado.</li><li>**Motor de reglas local (`hookify-runtime.js`):** evalúa reglas Markdown locales en `vm.Script` con timeout de `25 ms` y etiqueta `[UNTRUSTED LOCAL RULE DATA]`.</li></ul> |
+| **Demostrado** | Validación **incompleta** en esta VM (sin `npm install`, `ECC_TEST_JOBS=4 node tests/run-all.js`): de **62 archivos de prueba** descubiertos, **46 pasaron** y **16 fallaron** por ausencia de dependencias npm en `node_modules` (p. ej. `Cannot find module 'js-yaml'` en pruebas de `profile`/`sessions`/`work-items` y falta de `ajv` en `skills/module-governance.test.js`). En `skills/rails-security.test.js` pasaron `6` verificaciones y `1` se omitió por no tener Ruby/Rails/ActiveStorage. Además, `skills/eval-harness/` contiene únicamente `SKILL.md` (sin motor ejecutable de `/eval`). |
+| **Inferido** | ECC construye una capa operativa robusta **alrededor** del agente (control de herramientas, resúmenes de sesión, *handoffs* en Markdown y estado operativo en SQLite), pero **no** indexa código fuente con AST ni verifica deriva semántica/estructural de símbolos como `new-personal-mcp`. Sus garantías de bloqueo combinan controles ejecutables en scripts con la obligación de que el harness aplique el contrato de hooks. |
 
 #### 3.2 Frontera de responsabilidad
 
@@ -130,7 +130,7 @@ Este documento conserva las **fichas técnicas** de los repositorios externos in
    * **`pre-bash-dispatcher.js` → `bash-hook-dispatcher.js`:** encadena `6` sub-hooks `PRE_BASH_HOOKS` (`block-no-verify`, `auto-tmux-dev`, `tmux-reminder`, `git-push-reminder`, `commit-quality`, `gateguard-fact-force`) y `4` `POST_BASH_HOOKS`.
    * **`posttooluse-dispatcher.js`:** consolida `PostToolUse` en dos entradas de `hooks.json`: `sync` (`8` hooks, entre ellos `hookify-runtime`, `design-quality-check`, `post-edit-accumulator`, `governance-capture`, `ecc-metrics-bridge`, `ecc-context-monitor`) y `async` (`4` hooks: `post:bash:dispatcher`, `quality-gate`, `observe:continuous-learning`, `skill:track`).
 
-#### 3.4 Memoria en tres capas y persistencia (CLI + SQLite)
+#### 3.4 Tres mecanismos de memoria/contexto y almacén estructurado SQLite
 
 | Capa | Mecanismo e implementación | Qué conserva y garantías |
 | :--- | :--- | :--- |
@@ -154,6 +154,33 @@ Este documento conserva las **fichas técnicas** de los repositorios externos in
 
 ---
 
+### Ficha #4 — `unclebob/ub-mode` (Investigación estructural completa)
+
+* **Repositorio:** `https://github.com/unclebob/ub-mode`
+* **Commit SHA inspeccionado:** `3da62bf3fcfd2034de41f30d920d2739e566171f`
+* **Naturaleza:** Skill declarativa minimalista (`3` archivos en todo el repositorio: `SKILL.md` de `153` líneas, `README.md` de `21` líneas y `LICENSE`), derivada de reglas de `@poteto` y emparejada con herramientas deterministas externas (*companion tool repositories*).
+
+#### 4.1 Niveles de conocimiento observados
+
+| Nivel | Hallazgos principales |
+| :--- | :--- |
+| **Declarado** | Se presenta como una skill que impone disciplina de ingeniería de software en tres fases (`First Make it Work`, `Then Make it Right`, `Follow Practice`) apoyándose en *quality gates* deterministas externos: `crapper` (`CRAP < 10`), `dryer` (duplicación `< 0.8`), `mutator` (mutación y código muerto) y `uml-viewer`. |
+| **Implementado** | Dentro de `unclebob/ub-mode` **no existe código ejecutable, scripts, hooks, MCP ni suite de pruebas**. Toda la implementación del repositorio consiste en el contrato metodológico en `SKILL.md` (`Laziness Protocol`, `Foundational Thinking`, `TDD`, `Redesign From First Principles`, `Attack the Premise`, `Subtract Before You Add`, `Outcome-Oriented Execution`, `Build the Lever`, `Architecture`, `Fix Root Causes`, `Sequence work into verifiable units`, `Test Behavior, Not Implementation`, invocación de `crapper`/`dryer`/`mutator`, `Refactoring` y `Practice`). |
+| **Demostrado** | Se verificó directamente que `ub-mode` contiene solo `LICENSE`, `README.md` y `SKILL.md` (sin tests propios). También se verificó mediante `git ls-remote --heads` que los 4 repositorios compañeros citados existen en GitHub (`unclebob/crapper` `7222b2b8e22a2850c3b31764850edc28087d06ad`, `unclebob/dryer` `4cef42357f823854e74c49f44ef46ba46182e34c`, `unclebob/mutator` `811859050338b383850a5a38e740b211b78bc3e8`, `unclebob/uml-viewer` `ad6c36d964ef4dab07623ab98122d72010ecb5a6`). No se ejecutaron esas 4 herramientas externas en esta pasada. |
+| **Inferido** | `ub-mode` representa el extremo opuesto a `everything-claude-code`: **separa por completo la capa de principios/criterios (Markdown puro) de la capa de verificación determinista (CLIs externos)**. Esta separación evita acoplar la metodología a un harness específico, pero implica que sin instalar y ejecutar las herramientas compañeras (`crapper`, `dryer`, `mutator`), los umbrales (`CRAP < 10`, similitud `>= 0.8`, mutantes sobrevivientes) quedan únicamente como disciplina voluntaria del agente. |
+
+#### 4.2 Frontera de responsabilidad
+
+| Dimensión | Qué ocurre en `unclebob/ub-mode` |
+| :--- | :--- |
+| **Responsabilidad interna** | Definir en `SKILL.md` el flujo de 3 fases, los invariantes de diseño (*Separate Before Serializing Shared State*, *Boundary Discipline*, *Fix Root Causes*, *Make Operations Idempotent*) y los umbrales numéricos que el agente debe exigir. |
+| **Responsabilidad delegada** | Al agente/harness: interpretar `/ub-mode`, ejecutar `crapper`, `dryer` y `mutator` en consola, mantener el *log* de acciones y proteger la ventana de contexto (*Guard the Context Window*). A los repositorios compañeros: realizar el análisis determinista de complejidad, cobertura, duplicación y mutación. |
+| **Dependencias externas** | Harness compatible con `SKILL.md` y los 4 binarios/repositorios compañeros (`unclebob/crapper`, `unclebob/dryer`, `unclebob/mutator`, `unclebob/uml-viewer`) si se quieren hacer cumplir los *gates* de forma automática. |
+| **Supuestos operativos** | El agente tiene acceso a shell para correr tests y herramientas de análisis, y el proyecto objetivo es compatible con los lenguajes soportados por `crapper`/`dryer`/`mutator`. |
+| **Límites de autonomía** | Totalmente guiado por instrucciones en `SKILL.md`: no hay hooks bloqueantes (`PreToolUse`) ni *state store* propio; el control de calidad depende de que el agente ejecute los *gates* y respete el criterio de no hacer *commit* sin verificación. |
+
+---
+
 ## 3. Evaluación frente a `new-personal-mcp` (sin comparación directa de rendimiento)
 
 | Concepto / Mecanismo | Origen | Evaluación frente a `new-personal-mcp` |
@@ -168,3 +195,4 @@ Este documento conserva las **fichas técnicas** de los repositorios externos in
 | **Paralelismo en worktrees + merger serializado** | `mattpocock/skills` (`implement-spec`) | **Fuera de alcance del MCP:** pertenece a la capa de orquestación del harness, no al motor de conocimiento `new-personal-mcp`. |
 | **Memoria de *handoff* entre harnesses vs. Conocimiento AST verificable** | `affaan-m/everything-claude-code` (`ECC Memory Vault`) | **Complementarios:** `ECC Memory Vault` (`ecc.memory.v1`) resuelve continuidad operativa y *handoffs* entre harnesses; `new-personal-mcp` resuelve verdad estructural verificable del código (`events.jsonl`, `knowledge.db`, `symbol_identity`, *staleness*). |
 | **Fail-closed selectivo por riesgo + perfiles de ejecución** | `affaan-m/everything-claude-code` (`run-with-flags.js`) | **Patrón útil de referencia:** distingue acciones críticas donde truncar/fallar debe bloquear (*fail-closed* en `GATEGUARD_HOOKS` / `mcp-health-check`) de heurísticas auxiliares, análogo a nuestra política estricta de rutas seguras y `ast_scan_truncated`. |
+| **Separación estricta entre metodología (`SKILL.md`) y *quality gates* deterministas externos** | `unclebob/ub-mode` (`SKILL.md` + `crapper`/`dryer`/`mutator`) | **Muy alineado con nuestra arquitectura:** confirma que las reglas de razonamiento del agente deben vivir separadas de las herramientas deterministas que miden y verifican hechos del código (`new-personal-mcp` en AST/procedencia/deriva; `crapper`/`dryer`/`mutator` en complejidad/duplicación/mutación). |
