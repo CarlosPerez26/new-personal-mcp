@@ -3133,6 +3133,15 @@ fn stage2b_h14_unified_block_sha256_partial_range_preserves_verified_until_block
         "pub fn process(x: i32) -> i32 {\n    let doubled = x * 2;\n    let result = doubled + 1;\n    result\n}\n",
     )
     .unwrap();
+    let expected_range_sha =
+        new_personal_mcp::git_util::sha256_line_range(&repo.join("src/lib.rs"), 3, 4).unwrap();
+    let expected_ast_block_sha = new_personal_mcp::blocks::extract_file_blocks(repo, "src/lib.rs")
+        .unwrap()
+        .blocks
+        .into_iter()
+        .find(|b| b.symbol_identity == "src/lib.rs::process#function")
+        .unwrap()
+        .block_sha256;
 
     dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
 
@@ -3226,24 +3235,177 @@ fn stage2b_h14_unified_block_sha256_partial_range_preserves_verified_until_block
         "then"
     );
 
-    // Verificar en SQLite reconstruido que el rango parcial (3..4) y el block_sha256 AST se conservaron diferenciados
+    // Verificar en SQLite reconstruido que range_sha256, block_sha256 AST y el vínculo spec_evidence se conservaron exactamente
     let store = new_personal_mcp::storage::KnowledgeStore::open_and_sync(&profile)
         .unwrap()
         .0;
-    let (ls, le, stored_bsha): (Option<i64>, Option<i64>, Option<String>) = store
+    let (ls, le, stored_bsha, raw_json_str, covers_aspect): (
+        Option<i64>,
+        Option<i64>,
+        Option<String>,
+        String,
+        String,
+    ) = store
         .conn
         .query_row(
-            "SELECT e.line_start, e.line_end, e.block_sha256
+            "SELECT e.line_start, e.line_end, e.block_sha256, e.raw_json, se.covers_aspect
              FROM spec_evidence se JOIN evidence e ON e.id = se.evidence_id
              WHERE se.spec_id = ?1",
             rusqlite::params![spec_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .unwrap();
     assert_eq!(ls, Some(3));
     assert_eq!(le, Some(4));
-    assert!(stored_bsha.is_some());
+    assert_eq!(covers_aspect, "then");
+    assert_eq!(
+        stored_bsha.as_deref(),
+        Some(expected_ast_block_sha.as_str()),
+        "block_sha256 must match the full AST block hash"
+    );
+    let raw_json: serde_json::Value = serde_json::from_str(&raw_json_str).unwrap();
+    assert_eq!(
+        raw_json["range_sha256"].as_str(),
+        Some(expected_range_sha.as_str()),
+        "raw_json must preserve range_sha256 matching the 3..4 line range"
+    );
+    assert_ne!(
+        expected_range_sha, expected_ast_block_sha,
+        "partial range hash and full AST block hash must remain distinct"
+    );
 }
+
+#[test]
+fn stage2b_h14_non_ast_evidence_uses_range_sha256_without_polluting_block_sha256() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let repo_str = repo.to_str().unwrap();
+
+    fs::create_dir_all(repo.join("docs")).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"h14_non_ast\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("docs/protocol.md"),
+        "# Protocol\nStep 1: send HELLO\nStep 2: await ACK\n\n## Notes\nUnrelated footer\n",
+    )
+    .unwrap();
+    let expected_range_sha =
+        new_personal_mcp::git_util::sha256_line_range(&repo.join("docs/protocol.md"), 2, 3)
+            .unwrap();
+
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    let rec = dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "logic_spec",
+            "symbol_identity": "docs/protocol.md::handshake#doc",
+            "title": "Handshake sends HELLO then awaits ACK",
+            "given_clause": "Connection open",
+            "when_clause": "Handshake starts",
+            "then_clause": "Sends HELLO and awaits ACK",
+            "status": "analyzed",
+            "evidence": [{
+                "file_path": "docs/protocol.md",
+                "line_start": 2,
+                "line_end": 3,
+                "covers_aspect": "then",
+                "summary": "Lines 2..3 define HELLO -> ACK handshake"
+            }]
+        }),
+    )
+    .unwrap();
+    let spec_id = rec.data["spec_id"].as_str().unwrap().to_string();
+
+    // block_sha256 debe ser NULL para evidencia no-AST; range_sha256 debe estar en raw_json
+    let profile = new_personal_mcp::profile::load_profile_for_repo(repo).unwrap();
+    {
+        let store = new_personal_mcp::storage::KnowledgeStore::open_and_sync(&profile)
+            .unwrap()
+            .0;
+        let (stored_bsha, raw_json_str): (Option<String>, String) = store
+            .conn
+            .query_row(
+                "SELECT e.block_sha256, e.raw_json
+                 FROM spec_evidence se JOIN evidence e ON e.id = se.evidence_id
+                 WHERE se.spec_id = ?1",
+                rusqlite::params![spec_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(
+            stored_bsha.is_none(),
+            "non-AST evidence must not populate block_sha256 with a range hash"
+        );
+        let raw_json: serde_json::Value = serde_json::from_str(&raw_json_str).unwrap();
+        assert_eq!(
+            raw_json["range_sha256"].as_str(),
+            Some(expected_range_sha.as_str())
+        );
+    }
+
+    // Editar fuera del rango 2..3 (línea 6): debe conservar estado analyzed
+    fs::write(
+        repo.join("docs/protocol.md"),
+        "# Protocol\nStep 1: send HELLO\nStep 2: await ACK\n\n## Notes\nUpdated unrelated footer\n",
+    )
+    .unwrap();
+    dispatch_tool("context_resume", &json!({ "repo_path": repo_str })).unwrap();
+    let q1 = dispatch_tool(
+        "spec_query",
+        &json!({ "repo_path": repo_str, "entity_type": "logic_spec" }),
+    )
+    .unwrap();
+    assert_eq!(
+        q1.data["logic_specs"][0]["status"], "analyzed",
+        "non-AST evidence must stay analyzed when lines outside range_sha256 change"
+    );
+
+    // Editar dentro del rango 2..3: debe pasar a stale
+    fs::write(
+        repo.join("docs/protocol.md"),
+        "# Protocol\nStep 1: send HELLO_V2\nStep 2: await ACK\n\n## Notes\nUpdated unrelated footer\n",
+    )
+    .unwrap();
+    dispatch_tool("context_resume", &json!({ "repo_path": repo_str })).unwrap();
+    let q2 = dispatch_tool(
+        "spec_query",
+        &json!({ "repo_path": repo_str, "entity_type": "logic_spec" }),
+    )
+    .unwrap();
+    assert_eq!(
+        q2.data["logic_specs"][0]["status"], "stale",
+        "non-AST evidence must transition to stale when range_sha256 lines change"
+    );
+
+    // Reconstruir SQLite y verificar que se conservan block_sha256=None y range_sha256
+    fs::remove_file(&profile.db_path).unwrap();
+    dispatch_tool("context_resume", &json!({ "repo_path": repo_str })).unwrap();
+    let store = new_personal_mcp::storage::KnowledgeStore::open_and_sync(&profile)
+        .unwrap()
+        .0;
+    let (stored_bsha, raw_json_str): (Option<String>, String) = store
+        .conn
+        .query_row(
+            "SELECT e.block_sha256, e.raw_json
+             FROM spec_evidence se JOIN evidence e ON e.id = se.evidence_id
+             WHERE se.spec_id = ?1",
+            rusqlite::params![spec_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(stored_bsha.is_none());
+    let raw_json: serde_json::Value = serde_json::from_str(&raw_json_str).unwrap();
+    assert_eq!(
+        raw_json["range_sha256"].as_str(),
+        Some(expected_range_sha.as_str())
+    );
+}
+
 
 
 

@@ -1195,35 +1195,51 @@ impl KnowledgeStore {
                     }
 
                     let mut block_unchanged = false;
-                    if let (Ok(safe_path), Some(rec_bsha)) = (resolve_safe_read_path(repo_root, &file_path), recorded_block_sha.as_ref()) {
-                        let ev_sym_id = se_sym_id.or_else(|| {
-                            serde_json::from_str::<Value>(&raw_json)
-                                .ok()
-                                .and_then(|v| v["symbol_identity"].as_str().map(|s| s.to_string()))
-                        });
-                        if let Some(sym_id) = ev_sym_id {
-                            if let Ok(rep) = extract_file_blocks(repo_root, &file_path) {
-                                if let Some(found) = rep.blocks.iter().find(|b| b.symbol_identity == sym_id) {
-                                    if found.block_sha256 == *rec_bsha {
+                    if let Ok(safe_path) = resolve_safe_read_path(repo_root, &file_path) {
+                        let parsed_raw = serde_json::from_str::<Value>(&raw_json).ok();
+                        let range_sha = parsed_raw
+                            .as_ref()
+                            .and_then(|v| v["range_sha256"].as_str())
+                            .map(|s| s.to_string());
+
+                        if let Some(rec_bsha) = recorded_block_sha.as_ref() {
+                            let ev_sym_id = se_sym_id.or_else(|| {
+                                parsed_raw
+                                    .as_ref()
+                                    .and_then(|v| v["symbol_identity"].as_str().map(|s| s.to_string()))
+                            });
+                            if let Some(sym_id) = ev_sym_id {
+                                if let Ok(rep) = extract_file_blocks(repo_root, &file_path) {
+                                    if let Some(found) = rep.blocks.iter().find(|b| b.symbol_identity == sym_id) {
+                                        if found.block_sha256 == *rec_bsha {
+                                            block_unchanged = true;
+                                        }
+                                    }
+                                }
+                            } else if let Some(sym) = symbol.as_ref() {
+                                if let Ok(rep) = extract_file_blocks(repo_root, &file_path) {
+                                    let matching: Vec<_> = rep
+                                        .blocks
+                                        .iter()
+                                        .filter(|b| b.symbol == *sym || b.symbol.ends_with(&format!(".{}", sym)))
+                                        .collect();
+                                    if matching.len() == 1 && matching[0].block_sha256 == *rec_bsha {
                                         block_unchanged = true;
                                     }
                                 }
-                            }
-                        } else if let Some(sym) = symbol.as_ref() {
-                            if let Ok(rep) = extract_file_blocks(repo_root, &file_path) {
-                                let matching: Vec<_> = rep
-                                    .blocks
-                                    .iter()
-                                    .filter(|b| b.symbol == *sym || b.symbol.ends_with(&format!(".{}", sym)))
-                                    .collect();
-                                if matching.len() == 1 && matching[0].block_sha256 == *rec_bsha {
-                                    block_unchanged = true;
+                            } else if let (Some(ls), Some(le)) = (line_start, line_end) {
+                                if ls > 0 && le >= ls {
+                                    if let Ok(curr_bsha) = sha256_line_range(&safe_path, ls as u64, le as u64) {
+                                        if curr_bsha == *rec_bsha {
+                                            block_unchanged = true;
+                                        }
+                                    }
                                 }
                             }
-                        } else if let (Some(ls), Some(le)) = (line_start, line_end) {
+                        } else if let (Some(rec_rsha), Some(ls), Some(le)) = (range_sha.as_ref(), line_start, line_end) {
                             if ls > 0 && le >= ls {
-                                if let Ok(curr_bsha) = sha256_line_range(&safe_path, ls as u64, le as u64) {
-                                    if curr_bsha == *rec_bsha {
+                                if let Ok(curr_rsha) = sha256_line_range(&safe_path, ls as u64, le as u64) {
+                                    if curr_rsha == *rec_rsha {
                                         block_unchanged = true;
                                     }
                                 }

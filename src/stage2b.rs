@@ -530,10 +530,10 @@ pub fn handle_spec_record(args: &Value) -> Result<ToolEnvelope, String> {
             if let Ok(Some((ast_block, _))) = find_ast_block(repo_root, sym_id) {
                 Some(ast_block.block_sha256)
             } else {
-                range_sha.clone()
+                None
             }
         } else {
-            range_sha.clone()
+            None
         };
 
         let covers_aspect = ev
