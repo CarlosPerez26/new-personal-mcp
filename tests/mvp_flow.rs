@@ -1740,12 +1740,12 @@ fn stage2b_inc1_persistence_lock_rebuild_schema_version_and_discrepancy_partial_
     assert_eq!(rationale.as_deref(), Some("Confirmed by runtime test"));
     assert_eq!(ev_id.as_deref(), Some("ev-proof-1"));
 
-    // 2. Verificar que record_event escribe schema_version = 1 y libera .lock al terminar
+    // 2. Verificar que record_event escribe schema_version = 1 y mantiene .lock reutilizable
     let ev = store
         .record_event("s3", "session", "s3", "created", json!({ "status": "active" }), "HEAD")
         .unwrap();
     assert_eq!(ev.schema_version, 1);
-    assert!(!repo.join(".personal-mcp/.lock").exists());
+    assert!(repo.join(".personal-mcp/.lock").exists());
 
     // 3. Verificar concurrencia básica entre hilos sin corrupción de events.jsonl
     let p_clone1 = profile.clone();
@@ -1825,6 +1825,274 @@ fn stage2b_inc1_strict_enum_validation_in_record_claim() {
     );
     assert!(bad_disc.is_err());
 }
+
+#[test]
+fn stage2b_h08_kernel_lock_recovers_from_abandoned_lock_file() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::write(repo.join("main.rs"), "fn main() {}\n").unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let profile = new_personal_mcp::profile::load_profile_for_repo(repo).unwrap();
+
+    // Simular archivo .lock abandonado por un proceso terminado abruptamente (sin lock del kernel activo)
+    fs::write(repo.join(".personal-mcp/.lock"), "pid=999999\n").unwrap();
+
+    let (mut store, _) = new_personal_mcp::storage::KnowledgeStore::open_and_sync(&profile)
+        .expect("should recover from abandoned .lock file without waiting/failing");
+    let ev = store
+        .record_event("s1", "session", "s1", "created", json!({ "status": "active" }), "HEAD")
+        .expect("record_event should succeed with abandoned .lock file");
+    assert_eq!(ev.schema_version, 1);
+}
+
+#[test]
+fn stage2b_h09_two_open_knowledgestore_instances_stay_synchronized() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::write(repo.join("main.rs"), "fn main() {}\n").unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let profile_a = new_personal_mcp::profile::load_profile_for_repo(repo).unwrap();
+    let mut profile_b = profile_a.clone();
+    // Usar dos archivos SQLite independientes compartiendo el mismo events.jsonl
+    // para reproducir proyecciones aisladas desactualizadas entre instancias.
+    profile_b.db_path = repo.join(".personal-mcp/knowledge_b.db").to_string_lossy().to_string();
+
+    // Abrir dos instancias independientes ANTES de las escrituras
+    let (mut store_a, _) = new_personal_mcp::storage::KnowledgeStore::open_and_sync(&profile_a).unwrap();
+    let (mut store_b, _) = new_personal_mcp::storage::KnowledgeStore::open_and_sync(&profile_b).unwrap();
+
+    // store_a escribe el primer evento
+    store_a
+        .record_event(
+            "s-a",
+            "claim",
+            "clm-a",
+            "upserted",
+            json!({
+                "dimension": "behavior",
+                "statement": "Claim from A",
+                "epistemic_kind": "direct_evidence",
+                "status": "analyzed",
+                "confidence": 0.9,
+                "evidence_ids": []
+            }),
+            "HEAD",
+        )
+        .unwrap();
+
+    // store_b (abierta antes de la escritura de A, con su propio knowledge_b.db) escribe el segundo evento
+    store_b
+        .record_event(
+            "s-b",
+            "claim",
+            "clm-b",
+            "upserted",
+            json!({
+                "dimension": "behavior",
+                "statement": "Claim from B",
+                "epistemic_kind": "direct_evidence",
+                "status": "analyzed",
+                "confidence": 0.85,
+                "evidence_ids": []
+            }),
+            "HEAD",
+        )
+        .unwrap();
+
+    // La proyección de store_b DEBE contener ambos claims (no solo clm-b)
+    let b_claims: i64 = store_b
+        .conn
+        .query_row("SELECT COUNT(*) FROM claims", [], |r| r.get(0))
+        .unwrap();
+    let b_events: i64 = store_b
+        .conn
+        .query_row("SELECT COUNT(*) FROM history_events", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(b_claims, 2, "store_b must have both clm-a and clm-b");
+    assert_eq!(b_events, 2, "store_b must have both history_events");
+
+    let stmt_a: String = store_b
+        .conn
+        .query_row("SELECT statement FROM claims WHERE id = 'clm-a'", [], |r| r.get(0))
+        .unwrap();
+    let stmt_b: String = store_b
+        .conn
+        .query_row("SELECT statement FROM claims WHERE id = 'clm-b'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(stmt_a, "Claim from A");
+    assert_eq!(stmt_b, "Claim from B");
+
+    // Reabrir store_a (simula siguiente lectura/operación de A) y verificar que también ve ambos
+    let (store_a_reopened, rebuilt_a) =
+        new_personal_mcp::storage::KnowledgeStore::open_and_sync(&profile_a).unwrap();
+    assert!(rebuilt_a);
+    let a_claims: i64 = store_a_reopened
+        .conn
+        .query_row("SELECT COUNT(*) FROM claims", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(a_claims, 2);
+
+    // Correspondencia exacta con events.jsonl
+    let events_lines = fs::read_to_string(&profile_a.events_path)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    assert_eq!(events_lines, 2);
+}
+
+#[test]
+fn stage2b_h10_schema_version_validation_and_full_discrepancy_field_preservation() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::write(repo.join("main.rs"), "fn main() {}\n").unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let profile = new_personal_mcp::profile::load_profile_for_repo(repo).unwrap();
+
+    // 1. Eventos sin schema_version + versión 1 + actualización parcial preservando TODOS los campos
+    let ev_no_ver = json!({
+        "event_id": "ev-nover-1",
+        "session_id": "s1",
+        "entity_type": "discrepancy",
+        "entity_id": "disc-full",
+        "action": "created",
+        "payload": {
+            "kind": "contradiction",
+            "claim_a_id": "clm-1",
+            "claim_b_id": "clm-2",
+            "description": "Full discrepancy description",
+            "status": "open",
+            "resolution_note": "initial note"
+        },
+        "git_ref": "HEAD",
+        "ts": "2026-12-14T00:00:00Z"
+    });
+    let ev_v1_partial = json!({
+        "schema_version": 1,
+        "event_id": "ev-v1-2",
+        "session_id": "s2",
+        "entity_type": "discrepancy",
+        "entity_id": "disc-full",
+        "action": "dismissed",
+        "payload": {
+            "status": "dismissed",
+            "resolution_rationale": "False positive after manual check",
+            "resolving_evidence_id": "ev-check-9",
+            "resolved_at": "2026-12-14T02:00:00Z"
+        },
+        "git_ref": "HEAD",
+        "ts": "2026-12-14T02:00:00Z"
+    });
+    fs::write(
+        &profile.events_path,
+        format!("{}\n{}\n", ev_no_ver, ev_v1_partial),
+    )
+    .unwrap();
+    let _ = fs::remove_file(&profile.db_path);
+    let (store, rebuilt) = new_personal_mcp::storage::KnowledgeStore::open_and_sync(&profile).unwrap();
+    assert!(rebuilt);
+
+    let row: (
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+    ) = store
+        .conn
+        .query_row(
+            "SELECT id, kind, claim_a_id, claim_b_id, description, status, resolution_note, resolution_rationale, resolving_evidence_id, resolved_at, updated_at FROM discrepancies WHERE id = 'disc-full'",
+            [],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(row.0, "disc-full");
+    assert_eq!(row.1, "contradiction");
+    assert_eq!(row.2, "clm-1");
+    assert_eq!(row.3.as_deref(), Some("clm-2"));
+    assert_eq!(row.4, "Full discrepancy description");
+    assert_eq!(row.5, "dismissed");
+    assert_eq!(row.6.as_deref(), Some("initial note"));
+    assert_eq!(row.7.as_deref(), Some("False positive after manual check"));
+    assert_eq!(row.8.as_deref(), Some("ev-check-9"));
+    assert_eq!(row.9.as_deref(), Some("2026-12-14T02:00:00Z"));
+    assert_eq!(row.10, "2026-12-14T02:00:00Z");
+
+    // 2. Versión futura (schema_version: 2) debe ser rechazada explícitamente
+    let ev_v2 = json!({
+        "schema_version": 2,
+        "event_id": "ev-v2-3",
+        "session_id": "s3",
+        "entity_type": "session",
+        "entity_id": "s3",
+        "action": "created",
+        "payload": { "status": "active" },
+        "git_ref": "HEAD",
+        "ts": "2026-12-14T03:00:00Z"
+    });
+    fs::write(
+        &profile.events_path,
+        format!("{}\n{}\n{}\n", ev_no_ver, ev_v1_partial, ev_v2),
+    )
+    .unwrap();
+    let err_v2 = new_personal_mcp::storage::KnowledgeStore::open_and_sync(&profile)
+        .err()
+        .expect("schema_version 2 must be rejected");
+    assert!(
+        err_v2.contains("Unsupported event schema_version 2"),
+        "unexpected error: {}",
+        err_v2
+    );
+
+    // 3. Versión 0 también debe ser rechazada explícitamente
+    let ev_v0 = json!({
+        "schema_version": 0,
+        "event_id": "ev-v0-4",
+        "session_id": "s4",
+        "entity_type": "session",
+        "entity_id": "s4",
+        "action": "created",
+        "payload": { "status": "active" },
+        "git_ref": "HEAD",
+        "ts": "2026-12-14T03:00:00Z"
+    });
+    fs::write(&profile.events_path, format!("{}\n", ev_v0)).unwrap();
+    let err_v0 = new_personal_mcp::storage::KnowledgeStore::open_and_sync(&profile)
+        .err()
+        .expect("schema_version 0 must be rejected");
+    assert!(
+        err_v0.contains("Unsupported event schema_version 0"),
+        "unexpected error: {}",
+        err_v0
+    );
+}
+
 
 
 

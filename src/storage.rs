@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 struct FileLock {
-    path: PathBuf,
+    file: fs::File,
 }
 
 impl FileLock {
@@ -25,18 +25,17 @@ impl FileLock {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed to create lock dir: {}", e))?;
         }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&lock_path)
+            .map_err(|e| format!("Failed to open lock {}: {}", lock_path.display(), e))?;
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
-                Ok(mut f) => {
-                    let _ = writeln!(f, "pid={}", std::process::id());
-                    return Ok(Self { path: lock_path });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { file }),
+                Err(fs::TryLockError::WouldBlock) => {
                     if Instant::now() >= deadline {
                         return Err(format!(
                             "Timeout acquiring exclusive lock {}",
@@ -45,7 +44,7 @@ impl FileLock {
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                Err(e) => {
+                Err(fs::TryLockError::Error(e)) => {
                     return Err(format!(
                         "Failed to acquire lock {}: {}",
                         lock_path.display(),
@@ -59,7 +58,7 @@ impl FileLock {
 
 impl Drop for FileLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        let _ = self.file.unlock();
     }
 }
 
@@ -286,6 +285,13 @@ impl KnowledgeStore {
             }
             let ev: HistoryEvent = serde_json::from_str(trimmed)
                 .map_err(|e| format!("Invalid event JSON on line {}: {}", idx + 1, e))?;
+            if ev.schema_version != 1 {
+                return Err(format!(
+                    "Unsupported event schema_version {} on line {}: only schema_version 1 is supported",
+                    ev.schema_version,
+                    idx + 1
+                ));
+            }
             events.push(ev);
         }
 
@@ -356,6 +362,7 @@ impl KnowledgeStore {
         git_ref: &str,
     ) -> Result<HistoryEvent, String> {
         let _lock = FileLock::acquire(&self.events_path)?;
+        self.sync_from_events_if_needed(false)?;
 
         let ev = HistoryEvent {
             schema_version: 1,
