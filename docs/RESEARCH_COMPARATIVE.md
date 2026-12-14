@@ -97,7 +97,7 @@ Este documento conserva las **fichas técnicas** de los repositorios externos in
 
 ---
 
-### Ficha #3 — `affaan-m/everything-claude-code` (Segunda pasada estructural profunda)
+## 3. Ficha #3 — `affaan-m/everything-claude-code` (Segunda pasada estructural profunda)
 
 * **Repositorio:** `https://github.com/affaan-m/everything-claude-code` (`ecc-universal` v2.2.3)
 * **Commit SHA inspeccionado:** `4adeee6732a12d1540f49a4d50a38ce8c97f9a53`
@@ -154,34 +154,61 @@ Este documento conserva las **fichas técnicas** de los repositorios externos in
 
 ---
 
-### Ficha #4 — `unclebob/ub-mode` (Investigación estructural completa)
+## 4. Ficha #4 — `unclebob/ub-mode` y ecosistema compañero (Segunda pasada estructural profunda)
 
-* **Repositorio:** `https://github.com/unclebob/ub-mode`
-* **Commit SHA inspeccionado:** `3da62bf3fcfd2034de41f30d920d2739e566171f`
-* **Naturaleza:** Skill declarativa minimalista (`3` archivos en todo el repositorio: `SKILL.md` de `153` líneas, `README.md` de `21` líneas y `LICENSE`), derivada de reglas de `@poteto` y emparejada con herramientas deterministas externas (*companion tool repositories*).
+* **Repositorio principal:** `https://github.com/unclebob/ub-mode` (`3da62bf3fcfd2034de41f30d920d2739e566171f`)
+* **Repositorios compañeros inspeccionados:**
+  * `unclebob/crapper` (`fdd0c01387e4211c74b23c2cdd11c06d90883838`)
+  * `unclebob/dryer` (`ad371d460854b937039410d2c3889a4da94a753a`)
+  * `unclebob/mutator` (`264dc965fa79b60942018143e7e323b517635a69`)
+  * `unclebob/uml-viewer` (`ad6c36d964ef4dab07623ab98122d72010ecb5a6`)
+* **Naturaleza:** Separación radical entre una **skill declarativa minimalista** (`ub-mode`: `3` archivos, sin código ejecutable) y una **cadena de herramientas deterministas** en Python y Clojure que emiten e integran métricas EDN bajo `.metrics/`.
 
 #### 4.1 Niveles de conocimiento observados
 
 | Nivel | Hallazgos principales |
 | :--- | :--- |
-| **Declarado** | Se presenta como una skill que impone disciplina de ingeniería de software en tres fases (`First Make it Work`, `Then Make it Right`, `Follow Practice`) apoyándose en *quality gates* deterministas externos: `crapper` (`CRAP < 10`), `dryer` (duplicación `< 0.8`), `mutator` (mutación y código muerto) y `uml-viewer`. |
-| **Implementado** | Dentro de `unclebob/ub-mode` **no existe código ejecutable, scripts, hooks, MCP ni suite de pruebas**. Toda la implementación del repositorio consiste en el contrato metodológico en `SKILL.md` (`Laziness Protocol`, `Foundational Thinking`, `TDD`, `Redesign From First Principles`, `Attack the Premise`, `Subtract Before You Add`, `Outcome-Oriented Execution`, `Build the Lever`, `Architecture`, `Fix Root Causes`, `Sequence work into verifiable units`, `Test Behavior, Not Implementation`, invocación de `crapper`/`dryer`/`mutator`, `Refactoring` y `Practice`). |
-| **Demostrado** | Se verificó directamente que `ub-mode` contiene solo `LICENSE`, `README.md` y `SKILL.md` (sin tests propios). También se verificó mediante `git ls-remote --heads` que los 4 repositorios compañeros citados existen en GitHub (`unclebob/crapper` `7222b2b8e22a2850c3b31764850edc28087d06ad`, `unclebob/dryer` `4cef42357f823854e74c49f44ef46ba46182e34c`, `unclebob/mutator` `811859050338b383850a5a38e740b211b78bc3e8`, `unclebob/uml-viewer` `ad6c36d964ef4dab07623ab98122d72010ecb5a6`). No se ejecutaron esas 4 herramientas externas en esta pasada. |
-| **Inferido** | `ub-mode` representa el extremo opuesto a `everything-claude-code`: **separa por completo la capa de principios/criterios (Markdown puro) de la capa de verificación determinista (CLIs externos)**. Esta separación evita acoplar la metodología a un harness específico, pero implica que sin instalar y ejecutar las herramientas compañeras (`crapper`, `dryer`, `mutator`), los umbrales (`CRAP < 10`, similitud `>= 0.8`, mutantes sobrevivientes) quedan únicamente como disciplina voluntaria del agente. |
+| **Declarado** | `ub-mode` impone disciplina de ingeniería en tres fases (`First Make it Work`, `Then Make it Right`, `Follow Practice`) apoyándose en 4 herramientas externas: `crapper` (`CRAP < 10`), `dryer` (duplicación `< 0.8`), `mutator` (mutación y código muerto) y `uml-viewer`. |
+| **Implementado** | <ul><li>**`ub-mode` (`SKILL.md`):** contrato puramente metodológico sin código, hooks ni tests.</li><li>**`crapper`, `dryer` y `mutator` (Python):** analizadores AST basados en `tree-sitter` (y lector Clojure) que escriben snapshots en formato EDN bajo `.metrics/crap.edn`, `.metrics/dry.edn` y `.metrics/mutate/<ns>.edn`.</li><li>**Discrepancia de umbral:** `ub-mode/SKILL.md` pide eliminar duplicaciones con similitud `>= 0.8`, mientras `dryer/src/dryer/cli.py` fija `--threshold 0.82` como valor predeterminado.</li><li>**`uml-viewer` (Clojure + Quil/JVM):** integrador y visualizador interactivo (`clj -M:ir`, `clj -M:uml-viewer`) que une los snapshots de `.metrics/` en `overlay.clj` y expone buzones EDN (`.uml-viewer/to-agent.edn` y `to-viewer.edn`) para coordinarse con un agente en `tmux`.</li></ul> |
+| **Demostrado** | Se verificó la estructura completa de los 5 repositorios. Al ejecutar `PYTHONPATH=src pytest -q` en esta VM (sin instalar dependencias de `pyproject.toml`), los conteos observados fueron: `crapper` (`162 passed, 64 failed`), `dryer` (`54 passed, 50 failed`) y `mutator` (`86 passed, 53 failed, 1 skipped`). No se ejecutó `uml-viewer` (JVM/Quil/Clojure CLI) ni se completó una validación integral con todas las dependencias instaladas. |
+| **Inferido** | La arquitectura real del ecosistema no es "una skill + 4 CLIs sueltos", sino un **pipeline acoplado por archivos EDN (`.metrics/`)**: tres analizadores deterministas producen métricas verificables por función/namespace y `uml-viewer` las proyecta sobre el grafo arquitectónico para retroalimentar al agente. |
 
 #### 4.2 Frontera de responsabilidad
 
-| Dimensión | Qué ocurre en `unclebob/ub-mode` |
+| Dimensión | Qué ocurre en el ecosistema `ub-mode` |
 | :--- | :--- |
-| **Responsabilidad interna** | Definir en `SKILL.md` el flujo de 3 fases, los invariantes de diseño (*Separate Before Serializing Shared State*, *Boundary Discipline*, *Fix Root Causes*, *Make Operations Idempotent*) y los umbrales numéricos que el agente debe exigir. |
-| **Responsabilidad delegada** | Al agente/harness: interpretar `/ub-mode`, ejecutar `crapper`, `dryer` y `mutator` en consola, mantener el *log* de acciones y proteger la ventana de contexto (*Guard the Context Window*). A los repositorios compañeros: realizar el análisis determinista de complejidad, cobertura, duplicación y mutación. |
-| **Dependencias externas** | Harness compatible con `SKILL.md` y los 4 binarios/repositorios compañeros (`unclebob/crapper`, `unclebob/dryer`, `unclebob/mutator`, `unclebob/uml-viewer`) si se quieren hacer cumplir los *gates* de forma automática. |
-| **Supuestos operativos** | El agente tiene acceso a shell para correr tests y herramientas de análisis, y el proyecto objetivo es compatible con los lenguajes soportados por `crapper`/`dryer`/`mutator`. |
-| **Límites de autonomía** | Totalmente guiado por instrucciones en `SKILL.md`: no hay hooks bloqueantes (`PreToolUse`) ni *state store* propio; el control de calidad depende de que el agente ejecute los *gates* y respete el criterio de no hacer *commit* sin verificación. |
+| **Responsabilidad interna (`ub-mode`)** | Definir en `SKILL.md` el flujo de 3 fases, invariantes de diseño (*Boundary Discipline*, *Fix Root Causes*, *Make Operations Idempotent*, *Separate Before Serializing Shared State*) y umbrales objetivo. |
+| **Responsabilidad delegada** | A `crapper`/`dryer`/`mutator`: medir complejidad, cobertura, duplicación y mutación de forma determinista y escribir `.metrics/*.edn`. A `uml-viewer`: generar el IR (`policy.edn`), renderizar métricas y gestionar buzones EDN hacia/desde el agente. Al harness/agente: ejecutar las herramientas en shell y respetar los criterios de `SKILL.md`. |
+| **Dependencias externas** | Python + `tree-sitter` / entornos de pruebas de cada lenguaje para `crapper`/`dryer`/`mutator`; Clojure CLI, Java 21+, Quil y `tmux` (para el flujo con agente acompañante) en `uml-viewer`. |
+| **Supuestos operativos** | El proyecto objetivo dispone de suite de pruebas y reporte de cobertura compatible (Cloverage, LCOV, JaCoCo, Go o Swift) y permite escribir en `.metrics/` y `target/mutation-workers/`. |
+| **Límites de autonomía** | `ub-mode` no tiene hooks bloqueantes (`PreToolUse`). La ejecución de los *gates* depende del agente o de flujos disparados desde `uml-viewer` (`.uml-viewer/to-agent.edn`). |
+
+#### 4.3 `crapper` — Complejidad ciclomática, cobertura y puntuación CRAP
+
+* **Extracción y CC (`src/crapper/languages/*.py`):** usa `tree-sitter` (y parser Clojure) para extraer funciones/métodos por lenguaje (Clojure, Java, Go, TypeScript/JS, Rust, Python, Swift) y contar puntos de decisión estructurales (p. ej. en `python.py`: `if_statement`, `elif_clause`, `for_statement`, `while_statement`, `except_clause`, `conditional_expression`, `case_clause`, `if_clause` y operadores `and`/`or`).
+* **Cobertura (`src/crapper/coverage.py`):** ingiere reportes de Cloverage, LCOV (`BRDA` por ramas con respaldo a `DA` por líneas), JaCoCo (instrucciones), Go y Swift. Si una función no aparece en el reporte (y no se pasó `--no-coverage`), recibe `0.0%` en lugar de `N/A` para no quedar oculta al final del ranking.
+* **Fórmula y salida (`crap.py`, `metrics.py`):** calcula `CRAP = CC² × (1 − coverage/100)³ + CC` y emite `.metrics/crap.edn` (`{:entries [{:name ..., :namespace ..., :complexity ..., :coverage ..., :crap ...}]}`).
+
+#### 4.4 `dryer` — Normalización AST, fingerprints y similitud Jaccard
+
+* **Normalización (`src/dryer/astnorm.py`, `clojure_read.py`):** recorre el árbol `tree-sitter` conservando nombres en posición de llamada, operadores y el tipo construido por `new`, mientras sustituye identificadores locales, nombres de campo, tipos en argumentos y literales por marcadores genéricos, y omite comentarios (`_SKIP`).
+* **Fingerprints y similitud (`src/dryer/shape.py`, `scan.py`):** representa cada subárbol normalizado como cadena estilo Clojure `pr-str` (`fingerprints`), filtra candidatos (`min_lines = 4`, `min_nodes = 20`) y compara únicamente pares del mismo lenguaje mediante similitud Jaccard (`|A ∩ B| / |A ∪ B|`).
+* **Umbral y salida (`cli.py`):** el valor predeterminado en `dryer` es `--threshold 0.82` (frente al `< 0.8` citado en `ub-mode/SKILL.md`), y escribe `.metrics/dry.edn`.
+
+#### 4.5 `mutator` — Sitios AST, aislamiento en overlays y criterio de supervivencia
+
+* **Operadores (`src/mutator/sites.py`):** identifica sitios AST para operadores binarios (`_BINARY`: aritméticos, relacionales, `&&`/`||`, `and`/`or`, `??` → `||`), unarios (`_UNARY_PARENTS`), booleanos (`_BOOLEANS`), literales numéricos (`_NUMBERS`), cabezas Clojure (`_CLOJURE_HEAD`), `?.` → `.` en TypeScript y negación de condiciones `!()` en Swift.
+* **Selección incremental y cobertura (`engine.py`):** solo muta sitios cubiertos por cobertura (salvo `--ignore-coverage`) y compara el *digest* de cada función contra `.metrics/mutate/<ns>.edn` para reutilizar (`_carry_forward`) mutantes ya `killed` si la función no cambió.
+* **Aislamiento y clasificación (`workers.py`):** crea directorios de trabajo paralelos con **symlink overlays** bajo `target/mutation-workers/run-<uuid>` (omitiendo `target`, `.git`, `.metrics`, etc. vía `SKIP_LINK`), coloca una copia privada del archivo mutado y limpia `__pycache__/*.pyc` (`_drop_bytecode`). Primero valida la suite sin mutar (`_probe_worker`); luego ejecuta cada mutante con timeout y clasifica `killed` si `timed_out` o `code != 0`, y `survived` si la suite termina con `0` (o si los bytes originales cambiaron).
+
+#### 4.6 `uml-viewer` — Integración de métricas y comunicación por buzones
+
+* **Integración (`src/uml_viewer/application/overlay.clj`):** aplicación Clojure/Quil (`deps.edn`) que genera una representación intermedia (`clj -M:ir` desde `policy.edn`) y carga `.metrics/crap.edn`, `.metrics/dry.edn` y `.metrics/mutate/*.edn`, asociándolos por `:namespace` y por id de función (`defn/<name>` / `defn-/<name>`). Según `.grok/rules/uml-viewer.md`, las clases sin datos de CRAP o mutación se marcan en rojo.
+* **Interacción con agente en `tmux`:** además de visualizar componentes y métricas, `uml-viewer` utiliza colas de mensajes EDN (`.uml-viewer/to-agent.edn` y `.uml-viewer/to-viewer.edn`) para enviar órdenes desde la UI (p. ej. `:refresh-crap`, `:refresh-mutate`, `:omit`, `:quit-for-restart`) hacia un agente Grok acompañante en `tmux`.
 
 ---
 
-## 3. Evaluación frente a `new-personal-mcp` (sin comparación directa de rendimiento)
+## 5. Evaluación frente a `new-personal-mcp` (sin comparación directa de rendimiento)
 
 | Concepto / Mecanismo | Origen | Evaluación frente a `new-personal-mcp` |
 | :--- | :--- | :--- |
