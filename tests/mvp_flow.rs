@@ -1663,6 +1663,170 @@ fn go_ambiguous_subtree_packages_stay_detected() {
         .any(|n| n["ref"].as_str().unwrap_or("").contains("Run#function")));
 }
 
+#[test]
+fn stage2b_inc1_persistence_lock_rebuild_schema_version_and_discrepancy_partial_update() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::write(repo.join("main.rs"), "fn main() {}\n").unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let profile = new_personal_mcp::profile::load_profile_for_repo(repo).unwrap();
+
+    // 1. Escribir eventos retrocompatibles sin schema_version + discrepancia creada y resuelta parcialmente
+    let legacy_created = json!({
+        "event_id": "ev-legacy-1",
+        "session_id": "s1",
+        "entity_type": "discrepancy",
+        "entity_id": "disc-1",
+        "action": "created",
+        "payload": {
+            "kind": "contradiction",
+            "claim_a_id": "clm-a",
+            "claim_b_id": "clm-b",
+            "description": "Contradiction between A and B",
+            "status": "open"
+        },
+        "git_ref": "HEAD",
+        "ts": "2026-12-14T00:00:00Z"
+    });
+    let partial_resolved = json!({
+        "schema_version": 1,
+        "event_id": "ev-resolve-1",
+        "session_id": "s2",
+        "entity_type": "discrepancy",
+        "entity_id": "disc-1",
+        "action": "resolved",
+        "payload": {
+            "status": "resolved",
+            "resolution_rationale": "Confirmed by runtime test",
+            "resolving_evidence_id": "ev-proof-1",
+            "resolved_at": "2026-12-14T01:00:00Z"
+        },
+        "git_ref": "HEAD",
+        "ts": "2026-12-14T01:00:00Z"
+    });
+    fs::write(
+        &profile.events_path,
+        format!("{}\n{}\n", legacy_created, partial_resolved),
+    )
+    .unwrap();
+
+    // Borrar DB y reconstruir desde events.jsonl
+    let _ = fs::remove_file(&profile.db_path);
+    let (mut store, rebuilt) = new_personal_mcp::storage::KnowledgeStore::open_and_sync(&profile).unwrap();
+    assert!(rebuilt);
+
+    // Verificar que claim_a_id y description NO se perdieron tras la actualización parcial
+    let (kind, claim_a, desc, status, rationale, ev_id): (
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+    ) = store
+        .conn
+        .query_row(
+            "SELECT kind, claim_a_id, description, status, resolution_rationale, resolving_evidence_id FROM discrepancies WHERE id = 'disc-1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .expect("discrepancy row must exist");
+    assert_eq!(kind, "contradiction");
+    assert_eq!(claim_a, "clm-a");
+    assert_eq!(desc, "Contradiction between A and B");
+    assert_eq!(status, "resolved");
+    assert_eq!(rationale.as_deref(), Some("Confirmed by runtime test"));
+    assert_eq!(ev_id.as_deref(), Some("ev-proof-1"));
+
+    // 2. Verificar que record_event escribe schema_version = 1 y libera .lock al terminar
+    let ev = store
+        .record_event("s3", "session", "s3", "created", json!({ "status": "active" }), "HEAD")
+        .unwrap();
+    assert_eq!(ev.schema_version, 1);
+    assert!(!repo.join(".personal-mcp/.lock").exists());
+
+    // 3. Verificar concurrencia básica entre hilos sin corrupción de events.jsonl
+    let p_clone1 = profile.clone();
+    let p_clone2 = profile.clone();
+    let h1 = std::thread::spawn(move || {
+        let (mut st, _) = new_personal_mcp::storage::KnowledgeStore::open_and_sync(&p_clone1).unwrap();
+        for i in 0..5 {
+            st.record_event("t1", "session", &format!("t1-{}", i), "created", json!({"status": "active"}), "HEAD").unwrap();
+        }
+    });
+    let h2 = std::thread::spawn(move || {
+        let (mut st, _) = new_personal_mcp::storage::KnowledgeStore::open_and_sync(&p_clone2).unwrap();
+        for i in 0..5 {
+            st.record_event("t2", "session", &format!("t2-{}", i), "created", json!({"status": "active"}), "HEAD").unwrap();
+        }
+    });
+    h1.join().unwrap();
+    h2.join().unwrap();
+
+    // 4. Línea truncada al final de events.jsonl debe fallar explícitamente (no ignorarse)
+    let mut raw = fs::read_to_string(&profile.events_path).unwrap();
+    raw.push_str("{\"event_id\":\"truncated");
+    fs::write(&profile.events_path, raw).unwrap();
+    let err = new_personal_mcp::storage::KnowledgeStore::open_and_sync(&profile).err().unwrap();
+    assert!(err.contains("Invalid event JSON"));
+}
+
+#[test]
+fn stage2b_inc1_strict_enum_validation_in_record_claim() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::write(repo.join("app.rs"), "pub fn run() {}\n").unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    // status inválido debe ser rechazado por Rust
+    let bad_status = dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "dimension": "behavior",
+            "statement": "Test",
+            "epistemic_kind": "direct_evidence",
+            "status": "made_up_status",
+            "evidence": [{ "file_path": "app.rs", "summary": "read" }]
+        }),
+    );
+    assert!(bad_status.is_err());
+
+    // epistemic_kind inválido debe ser rechazado por Rust
+    let bad_kind = dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "dimension": "behavior",
+            "statement": "Test",
+            "epistemic_kind": "guesswork",
+            "status": "analyzed",
+            "evidence": [{ "file_path": "app.rs", "summary": "read" }]
+        }),
+    );
+    assert!(bad_kind.is_err());
+
+    // discrepancy.kind inválido debe ser rechazado por Rust
+    let bad_disc = dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "dimension": "behavior",
+            "statement": "Test",
+            "epistemic_kind": "direct_evidence",
+            "status": "analyzed",
+            "evidence": [{ "file_path": "app.rs", "summary": "read" }],
+            "discrepancy": { "kind": "style_nitpick", "description": "bad kind" }
+        }),
+    );
+    assert!(bad_disc.is_err());
+}
+
+
 
 
 

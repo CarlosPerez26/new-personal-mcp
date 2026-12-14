@@ -518,7 +518,24 @@ fn handle_record_claim(args: &Value) -> Result<ToolEnvelope, String> {
     let dimension = require_str(args, "dimension")?;
     let statement = require_str(args, "statement")?;
     let epistemic_kind = require_str(args, "epistemic_kind")?;
+    if !matches!(epistemic_kind, "direct_evidence" | "architectural_inference") {
+        return Err(format!(
+            "Invalid epistemic_kind '{}': expected 'direct_evidence' or 'architectural_inference'",
+            epistemic_kind
+        ));
+    }
     let status = require_str(args, "status")?;
+    if !matches!(
+        status,
+        "evidence_collected"
+            | "analyzed"
+            | "hypothesis_pending"
+            | "verified"
+            | "stale"
+            | "invalidated"
+    ) {
+        return Err(format!("Invalid status '{}'", status));
+    }
     let confidence = args.get("confidence").and_then(|v| v.as_f64()).unwrap_or(0.9);
     let session_id = args
         .get("session_id")
@@ -624,6 +641,15 @@ fn handle_record_claim(args: &Value) -> Result<ToolEnvelope, String> {
             let rels: Vec<RelationInput> = serde_json::from_value(rels_val.clone())
                 .map_err(|e| format!("Invalid relations: {}", e))?;
             for r in rels {
+                if !matches!(
+                    r.epistemic_origin.as_str(),
+                    "static_reference" | "runtime_observed" | "semantic_inference"
+                ) {
+                    return Err(format!(
+                        "Invalid relation epistemic_origin '{}'",
+                        r.epistemic_origin
+                    ));
+                }
                 let rel_id = format!("rel-{}", Uuid::new_v4());
                 store.record_event(
                     session_id,
@@ -647,6 +673,12 @@ fn handle_record_claim(args: &Value) -> Result<ToolEnvelope, String> {
         if !disc_val.is_null() {
             let disc: DiscrepancyInput = serde_json::from_value(disc_val.clone())
                 .map_err(|e| format!("Invalid discrepancy: {}", e))?;
+            if !matches!(
+                disc.kind.as_str(),
+                "contradiction" | "ambiguity" | "dead_code"
+            ) {
+                return Err(format!("Invalid discrepancy kind '{}'", disc.kind));
+            }
             let disc_id = format!("disc-{}", Uuid::new_v4());
             store.record_event(
                 session_id,

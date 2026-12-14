@@ -7,8 +7,61 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+struct FileLock {
+    path: PathBuf,
+}
+
+impl FileLock {
+    fn acquire(events_path: &str) -> Result<Self, String> {
+        let lock_path = Path::new(events_path)
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(".lock");
+        if let Some(parent) = lock_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create lock dir: {}", e))?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "pid={}", std::process::id());
+                    return Ok(Self { path: lock_path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if Instant::now() >= deadline {
+                        return Err(format!(
+                            "Timeout acquiring exclusive lock {}",
+                            lock_path.display()
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "Failed to acquire lock {}: {}",
+                        lock_path.display(),
+                        e
+                    ));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
 
 pub struct KnowledgeStore {
     pub conn: Connection,
@@ -27,6 +80,8 @@ impl KnowledgeStore {
 
         let conn = Connection::open(db_path)
             .map_err(|e| format!("Failed to open SQLite {}: {}", db_path.display(), e))?;
+        conn.busy_timeout(Duration::from_millis(5000))
+            .map_err(|e| format!("Failed to set SQLite busy_timeout: {}", e))?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(|e| format!("Failed to enable WAL: {}", e))?;
 
@@ -36,6 +91,7 @@ impl KnowledgeStore {
         };
         store.init_schema()?;
 
+        let _lock = FileLock::acquire(&store.events_path)?;
         let rebuilt = store.sync_from_events_if_needed(!db_existed)?;
         Ok((store, rebuilt))
     }
@@ -102,7 +158,66 @@ impl KnowledgeStore {
                 description TEXT NOT NULL,
                 status TEXT NOT NULL,
                 resolution_note TEXT,
+                resolution_rationale TEXT,
+                resolving_evidence_id TEXT,
+                resolved_at TEXT,
                 updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS state_machines (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                symbol_identity TEXT NOT NULL,
+                related_identities_json TEXT,
+                states_json TEXT NOT NULL,
+                transitions_json TEXT NOT NULL,
+                invariants_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                verification_basis TEXT,
+                verification_scope TEXT,
+                verified_aspects_json TEXT,
+                invalidation_reason TEXT,
+                git_ref TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS failure_modes (
+                id TEXT PRIMARY KEY,
+                symbol_identity TEXT NOT NULL,
+                related_identities_json TEXT,
+                trigger TEXT NOT NULL,
+                failure_behavior TEXT NOT NULL,
+                recovery_status TEXT NOT NULL,
+                recovery_strategy TEXT,
+                severity TEXT NOT NULL,
+                status TEXT NOT NULL,
+                verification_basis TEXT,
+                verification_scope TEXT,
+                verified_aspects_json TEXT,
+                invalidation_reason TEXT,
+                git_ref TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS logic_specs (
+                id TEXT PRIMARY KEY,
+                symbol_identity TEXT NOT NULL,
+                related_identities_json TEXT,
+                title TEXT NOT NULL,
+                given_clause TEXT NOT NULL,
+                when_clause TEXT NOT NULL,
+                then_clause TEXT NOT NULL,
+                status TEXT NOT NULL,
+                verification_basis TEXT,
+                verification_scope TEXT,
+                verified_aspects_json TEXT,
+                invalidation_reason TEXT,
+                git_ref TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS spec_evidence (
+                spec_id TEXT NOT NULL,
+                evidence_id TEXT NOT NULL,
+                symbol_identity TEXT,
+                covers_aspect TEXT NOT NULL DEFAULT 'whole_entity',
+                PRIMARY KEY (spec_id, evidence_id, covers_aspect)
             );
             CREATE TABLE IF NOT EXISTS twin_projections (
                 source_path TEXT PRIMARY KEY,
@@ -132,6 +247,9 @@ impl KnowledgeStore {
             )
             .map_err(|e| format!("Failed to init schema: {}", e))?;
         let _ = self.conn.execute("ALTER TABLE claims ADD COLUMN block_spec_json TEXT", []);
+        let _ = self.conn.execute("ALTER TABLE discrepancies ADD COLUMN resolution_rationale TEXT", []);
+        let _ = self.conn.execute("ALTER TABLE discrepancies ADD COLUMN resolving_evidence_id TEXT", []);
+        let _ = self.conn.execute("ALTER TABLE discrepancies ADD COLUMN resolved_at TEXT", []);
         Ok(())
     }
 
@@ -178,33 +296,52 @@ impl KnowledgeStore {
             return Ok(false);
         }
 
-        // Rebuild cleanly from events.jsonl
+        // Rebuild cleanly from events.jsonl inside an atomic transaction
         self.conn
-            .execute_batch(
-                "
-                DELETE FROM sessions;
-                DELETE FROM evidence;
-                DELETE FROM claims;
-                DELETE FROM claim_evidence;
-                DELETE FROM relations;
-                DELETE FROM discrepancies;
-                DELETE FROM twin_projections;
-                DELETE FROM history_events;
-                DELETE FROM sync_meta;
-                ",
-            )
-            .map_err(|e| format!("Failed to clear tables for rebuild: {}", e))?;
+            .execute_batch("BEGIN IMMEDIATE;")
+            .map_err(|e| format!("Failed to begin rebuild transaction: {}", e))?;
 
-        for ev in &events {
-            self.apply_event_to_db(ev)?;
+        let rebuild_res: Result<(), String> = (|| {
+            self.conn
+                .execute_batch(
+                    "
+                    DELETE FROM sessions;
+                    DELETE FROM evidence;
+                    DELETE FROM claims;
+                    DELETE FROM claim_evidence;
+                    DELETE FROM relations;
+                    DELETE FROM discrepancies;
+                    DELETE FROM state_machines;
+                    DELETE FROM failure_modes;
+                    DELETE FROM logic_specs;
+                    DELETE FROM spec_evidence;
+                    DELETE FROM twin_projections;
+                    DELETE FROM history_events;
+                    DELETE FROM sync_meta;
+                    ",
+                )
+                .map_err(|e| format!("Failed to clear tables for rebuild: {}", e))?;
+
+            for ev in &events {
+                self.apply_event_to_db(ev)?;
+            }
+
+            self.conn
+                .execute(
+                    "INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('events_sha256', ?1)",
+                    params![current_sha],
+                )
+                .map_err(|e| format!("Failed to update sync_meta: {}", e))?;
+            Ok(())
+        })();
+
+        if let Err(err) = rebuild_res {
+            let _ = self.conn.execute_batch("ROLLBACK;");
+            return Err(err);
         }
-
         self.conn
-            .execute(
-                "INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('events_sha256', ?1)",
-                params![current_sha],
-            )
-            .map_err(|e| format!("Failed to update sync_meta: {}", e))?;
+            .execute_batch("COMMIT;")
+            .map_err(|e| format!("Failed to commit rebuild transaction: {}", e))?;
 
         Ok(true)
     }
@@ -218,7 +355,10 @@ impl KnowledgeStore {
         payload: Value,
         git_ref: &str,
     ) -> Result<HistoryEvent, String> {
+        let _lock = FileLock::acquire(&self.events_path)?;
+
         let ev = HistoryEvent {
+            schema_version: 1,
             event_id: Uuid::new_v4().to_string(),
             session_id: session_id.to_string(),
             entity_type: entity_type.to_string(),
@@ -242,15 +382,28 @@ impl KnowledgeStore {
         file.flush()
             .map_err(|e| format!("Failed to flush event: {}", e))?;
 
-        self.apply_event_to_db(&ev)?;
-
         let updated_sha = sha256_file(Path::new(&self.events_path))?;
+
         self.conn
-            .execute(
-                "INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('events_sha256', ?1)",
-                params![updated_sha],
-            )
-            .map_err(|e| format!("Failed to update sync_meta after append: {}", e))?;
+            .execute_batch("BEGIN IMMEDIATE;")
+            .map_err(|e| format!("Failed to begin event transaction: {}", e))?;
+        let tx_res: Result<(), String> = (|| {
+            self.apply_event_to_db(&ev)?;
+            self.conn
+                .execute(
+                    "INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('events_sha256', ?1)",
+                    params![updated_sha],
+                )
+                .map_err(|e| format!("Failed to update sync_meta after append: {}", e))?;
+            Ok(())
+        })();
+        if let Err(err) = tx_res {
+            let _ = self.conn.execute_batch("ROLLBACK;");
+            return Err(err);
+        }
+        self.conn
+            .execute_batch("COMMIT;")
+            .map_err(|e| format!("Failed to commit event transaction: {}", e))?;
 
         Ok(ev)
     }
@@ -424,28 +577,87 @@ impl KnowledgeStore {
                     .map_err(|e| format!("Failed to apply relation event: {}", e))?;
             }
             "discrepancy" => {
-                let kind = ev.payload["kind"].as_str().unwrap_or("ambiguity");
-                let claim_a_id = ev.payload["claim_a_id"].as_str().unwrap_or("");
-                let claim_b_id = ev.payload["claim_b_id"].as_str();
-                let description = ev.payload["description"].as_str().unwrap_or("");
-                let status = ev.payload["status"].as_str().unwrap_or("open");
+                let status = ev.payload["status"]
+                    .as_str()
+                    .unwrap_or_else(|| match ev.action.as_str() {
+                        "resolved" => "resolved",
+                        "dismissed" => "dismissed",
+                        _ => "open",
+                    });
                 let resolution_note = ev.payload["resolution_note"].as_str();
-                self.conn
-                    .execute(
-                        "INSERT OR REPLACE INTO discrepancies (id, kind, claim_a_id, claim_b_id, description, status, resolution_note, updated_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                        params![
-                            ev.entity_id,
-                            kind,
-                            claim_a_id,
-                            claim_b_id,
-                            description,
-                            status,
-                            resolution_note,
-                            ev.ts
-                        ],
-                    )
-                    .map_err(|e| format!("Failed to apply discrepancy event: {}", e))?;
+                let resolution_rationale = ev.payload["resolution_rationale"]
+                    .as_str()
+                    .or(resolution_note);
+                let resolving_evidence_id = ev.payload["resolving_evidence_id"].as_str();
+                let resolved_at = ev.payload["resolved_at"].as_str().or_else(|| {
+                    if matches!(status, "resolved" | "dismissed") {
+                        Some(ev.ts.as_str())
+                    } else {
+                        None
+                    }
+                });
+
+                if matches!(ev.action.as_str(), "resolved" | "dismissed" | "status_changed")
+                    || (ev.payload.get("claim_a_id").is_none()
+                        && ev.payload.get("description").is_none())
+                {
+                    self.conn
+                        .execute(
+                            "UPDATE discrepancies
+                             SET status = ?2,
+                                 resolution_note = COALESCE(?3, resolution_note),
+                                 resolution_rationale = COALESCE(?4, resolution_rationale),
+                                 resolving_evidence_id = COALESCE(?5, resolving_evidence_id),
+                                 resolved_at = COALESCE(?6, resolved_at),
+                                 updated_at = ?7
+                             WHERE id = ?1",
+                            params![
+                                ev.entity_id,
+                                status,
+                                resolution_note,
+                                resolution_rationale,
+                                resolving_evidence_id,
+                                resolved_at,
+                                ev.ts
+                            ],
+                        )
+                        .map_err(|e| format!("Failed to update discrepancy event: {}", e))?;
+                } else {
+                    let kind = ev.payload["kind"].as_str().unwrap_or("ambiguity");
+                    let claim_a_id = ev.payload["claim_a_id"].as_str().unwrap_or("");
+                    let claim_b_id = ev.payload["claim_b_id"].as_str();
+                    let description = ev.payload["description"].as_str().unwrap_or("");
+                    self.conn
+                        .execute(
+                            "INSERT INTO discrepancies (id, kind, claim_a_id, claim_b_id, description, status, resolution_note, resolution_rationale, resolving_evidence_id, resolved_at, updated_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                             ON CONFLICT(id) DO UPDATE SET
+                               kind=excluded.kind,
+                               claim_a_id=CASE WHEN excluded.claim_a_id = '' THEN discrepancies.claim_a_id ELSE excluded.claim_a_id END,
+                               claim_b_id=COALESCE(excluded.claim_b_id, discrepancies.claim_b_id),
+                               description=CASE WHEN excluded.description = '' THEN discrepancies.description ELSE excluded.description END,
+                               status=excluded.status,
+                               resolution_note=COALESCE(excluded.resolution_note, discrepancies.resolution_note),
+                               resolution_rationale=COALESCE(excluded.resolution_rationale, discrepancies.resolution_rationale),
+                               resolving_evidence_id=COALESCE(excluded.resolving_evidence_id, discrepancies.resolving_evidence_id),
+                               resolved_at=COALESCE(excluded.resolved_at, discrepancies.resolved_at),
+                               updated_at=excluded.updated_at",
+                            params![
+                                ev.entity_id,
+                                kind,
+                                claim_a_id,
+                                claim_b_id,
+                                description,
+                                status,
+                                resolution_note,
+                                resolution_rationale,
+                                resolving_evidence_id,
+                                resolved_at,
+                                ev.ts
+                            ],
+                        )
+                        .map_err(|e| format!("Failed to apply discrepancy event: {}", e))?;
+                }
             }
             "twin_projection" => {
                 let twin_path = ev.payload["twin_path"].as_str().unwrap_or("");

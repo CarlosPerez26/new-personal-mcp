@@ -46,8 +46,14 @@ pub struct ToolEnvelope {
     pub warnings: Vec<String>,
 }
 
+fn default_schema_version() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryEvent {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
     pub event_id: String,
     pub session_id: String,
     pub entity_type: String,
