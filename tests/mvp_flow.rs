@@ -2998,6 +2998,125 @@ fn stage2b_h13_reject_resolving_already_resolved_or_dismissed_discrepancy() {
     assert_eq!(lines_before, lines_after, "no extra events must be written on rejection");
 }
 
+#[test]
+fn stage2b_h12_adversarial_same_file_wrong_range_and_wrong_symbol_for_partial_aspect() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let repo_str = repo.to_str().unwrap();
+
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"h12_adv\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/target.rs"),
+        "pub fn target_fn(x: i32) -> i32 {\n    x + 1\n}\n\npub fn other_fn(y: i32) -> i32 {\n    y * 2\n}\n",
+    )
+    .unwrap();
+
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    // Case A: Same file, target_fn exists in AST, but evidence points to lines 5..7 (other_fn)
+    let wrong_range = dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "logic_spec",
+            "symbol_identity": "src/target.rs::target_fn#function",
+            "title": "target_fn increments input",
+            "given_clause": "x is i32",
+            "when_clause": "target_fn(x) runs",
+            "then_clause": "returns x + 1",
+            "status": "verified",
+            "verification_basis": "test_observed: unit_test",
+            "verification_scope": "full_entity",
+            "evidence": [{
+                "file_path": "src/target.rs",
+                "line_start": 5,
+                "line_end": 7,
+                "symbol_identity": "src/target.rs::target_fn#function",
+                "covers_aspect": "whole_entity",
+                "summary": "Points to other_fn lines instead of target_fn"
+            }]
+        }),
+    );
+    assert!(
+        wrong_range.is_err(),
+        "verified must reject evidence whose line range belongs to another function in the same file"
+    );
+
+    // Case B: partial_aspect where verified_aspect 'then' is backed only by an unrelated symbol (other_fn)
+    let wrong_symbol_aspect = dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "logic_spec",
+            "symbol_identity": "src/target.rs::target_fn#function",
+            "title": "target_fn increments input",
+            "given_clause": "x is i32",
+            "when_clause": "target_fn(x) runs",
+            "then_clause": "returns x + 1",
+            "status": "verified",
+            "verification_basis": "test_observed: unit_test",
+            "verification_scope": "partial_aspect",
+            "verified_aspects": ["then"],
+            "evidence": [
+                {
+                    "file_path": "src/target.rs",
+                    "line_start": 1,
+                    "line_end": 3,
+                    "symbol_identity": "src/target.rs::target_fn#function",
+                    "covers_aspect": "given",
+                    "summary": "Covers given on target_fn"
+                },
+                {
+                    "file_path": "src/target.rs",
+                    "line_start": 5,
+                    "line_end": 7,
+                    "symbol_identity": "src/target.rs::other_fn#function",
+                    "covers_aspect": "then",
+                    "summary": "Covers then on unrelated other_fn"
+                }
+            ]
+        }),
+    );
+    assert!(
+        wrong_symbol_aspect.is_err(),
+        "partial_aspect must reject verified_aspect backed by a symbol outside the spec"
+    );
+
+    // Case C: Valid partial_aspect with range inside target_fn and matching symbol_identity
+    let valid = dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "logic_spec",
+            "symbol_identity": "src/target.rs::target_fn#function",
+            "title": "target_fn increments input",
+            "given_clause": "x is i32",
+            "when_clause": "target_fn(x) runs",
+            "then_clause": "returns x + 1",
+            "status": "verified",
+            "verification_basis": "test_observed: unit_test",
+            "verification_scope": "partial_aspect",
+            "verified_aspects": ["then"],
+            "evidence": [{
+                "file_path": "src/target.rs",
+                "line_start": 1,
+                "line_end": 3,
+                "symbol_identity": "src/target.rs::target_fn#function",
+                "covers_aspect": "then",
+                "summary": "Line 2 returns x + 1"
+            }]
+        }),
+    )
+    .unwrap();
+    assert_eq!(valid.data["status"], "verified");
+}
+
+
 
 
 

@@ -1,5 +1,7 @@
 use crate::blocks::extract_file_blocks;
-use crate::git_util::{current_git_ref, resolve_safe_read_path, sha256_file, sha256_line_range};
+use crate::git_util::{
+    current_git_ref, resolve_safe_read_path, sha256_bytes, sha256_file, sha256_line_range,
+};
 use crate::models::{NextStep, ToolEnvelope};
 use crate::profile::load_profile_for_repo;
 use crate::storage::KnowledgeStore;
@@ -224,15 +226,26 @@ pub fn handle_resolve_discrepancy(args: &Value) -> Result<ToolEnvelope, String> 
     })
 }
 
-fn identity_exists_in_ast(repo_root: &Path, identity: &str) -> Result<bool, String> {
+fn find_ast_block(
+    repo_root: &Path,
+    identity: &str,
+) -> Result<Option<(crate::blocks::ExtractedBlock, String)>, String> {
     let Some((rel_path, _)) = identity.split_once("::") else {
-        return Ok(false);
+        return Ok(None);
     };
     if resolve_safe_read_path(repo_root, rel_path).is_err() {
-        return Ok(false);
+        return Ok(None);
     }
     let rep = extract_file_blocks(repo_root, rel_path)?;
-    Ok(rep.blocks.iter().any(|b| b.symbol_identity == identity))
+    Ok(rep
+        .blocks
+        .into_iter()
+        .find(|b| b.symbol_identity == identity)
+        .map(|b| (b, rep.file_sha256)))
+}
+
+fn identity_exists_in_ast(repo_root: &Path, identity: &str) -> Result<bool, String> {
+    Ok(find_ast_block(repo_root, identity)?.is_some())
 }
 
 pub fn handle_spec_record(args: &Value) -> Result<ToolEnvelope, String> {
@@ -533,14 +546,14 @@ pub fn handle_spec_record(args: &Value) -> Result<ToolEnvelope, String> {
     }
 
     if status == "verified" {
-        // Criterion 2: Every evidence must have a block hash and resolve to a valid AST symbol in its file
+        // Criterion 2: Every evidence must have a block hash, belong to a spec identity, and match its AST block range & hash
         for pe in &prepared_evidences {
-            if pe.block_sha.is_none() {
+            let (Some(s), Some(e), Some(_)) = (pe.line_start, pe.line_end, pe.block_sha.as_deref()) else {
                 return Err(format!(
                     "Cannot mark verified: evidence in '{}' is missing line_start/line_end for block_sha256",
                     pe.file_path
                 ));
-            }
+            };
             let sym_id = pe.resolved_sym_id.as_deref().ok_or_else(|| {
                 format!(
                     "Cannot mark verified: evidence in '{}' could not be resolved to a symbol_identity",
@@ -553,9 +566,39 @@ pub fn handle_spec_record(args: &Value) -> Result<ToolEnvelope, String> {
                     sym_id, pe.file_path
                 ));
             }
-            if !identity_exists_in_ast(repo_root, sym_id)? {
+            if sym_id != symbol_identity && !related_identities.iter().any(|r| r == sym_id) {
+                return Err(format!(
+                    "Cannot mark verified: evidence symbol_identity '{}' does not belong to spec symbol_identity '{}' or related_identities",
+                    sym_id, symbol_identity
+                ));
+            }
+            let Some((ast_block, ast_file_sha)) = find_ast_block(repo_root, sym_id)? else {
                 return Err(format!(
                     "Cannot mark verified: evidence symbol_identity '{}' does not exist in current AST index",
+                    sym_id
+                ));
+            };
+            if pe.file_sha != ast_file_sha {
+                return Err(format!(
+                    "Cannot mark verified: evidence file_sha256 mismatch for '{}'",
+                    pe.file_path
+                ));
+            }
+            if s < ast_block.line_start as u64 || e > ast_block.line_end as u64 {
+                return Err(format!(
+                    "Cannot mark verified: evidence line range {}..{} in '{}' is outside AST block '{}' ({}..{})",
+                    s, e, pe.file_path, sym_id, ast_block.line_start, ast_block.line_end
+                ));
+            }
+            let full_path = resolve_safe_read_path(repo_root, &pe.file_path)?;
+            let raw_bytes = std::fs::read(&full_path)
+                .map_err(|err| format!("Failed to read '{}' for block hash check: {}", pe.file_path, err))?;
+            if ast_block.byte_end > raw_bytes.len()
+                || sha256_bytes(&raw_bytes[ast_block.byte_start..ast_block.byte_end])
+                    != ast_block.block_sha256
+            {
+                return Err(format!(
+                    "Cannot mark verified: AST block_sha256 mismatch for '{}' on disk",
                     sym_id
                 ));
             }
@@ -606,12 +649,14 @@ pub fn handle_spec_record(args: &Value) -> Result<ToolEnvelope, String> {
             Some("partial_aspect") => {
                 let aspects = verified_aspects.as_deref().unwrap_or(&[]);
                 for aspect in aspects {
-                    if !prepared_evidences
-                        .iter()
-                        .any(|pe| pe.covers_aspect == *aspect)
-                    {
+                    if !prepared_evidences.iter().any(|pe| {
+                        pe.covers_aspect == *aspect
+                            && pe.resolved_sym_id.as_deref().map_or(false, |sid| {
+                                sid == symbol_identity || related_identities.iter().any(|r| r == sid)
+                            })
+                    }) {
                         return Err(format!(
-                            "Cannot mark verified: verified_aspect '{}' is not covered by any evidence covers_aspect",
+                            "Cannot mark verified: verified_aspect '{}' is not covered by any evidence linked to the spec's symbols",
                             aspect
                         ));
                     }
