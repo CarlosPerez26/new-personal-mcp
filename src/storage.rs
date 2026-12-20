@@ -1361,16 +1361,16 @@ impl KnowledgeStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT DISTINCT c.id, c.dimension, c.statement, c.epistemic_kind, c.status, c.confidence, e.id, e.line_start, e.line_end, e.symbol, e.block_sha256, e.summary, c.block_spec_json
+                "SELECT DISTINCT c.id, c.dimension, c.statement, c.epistemic_kind, c.status, c.confidence, e.id, e.line_start, e.line_end, e.symbol, e.block_sha256, e.summary, c.block_spec_json, e.raw_json
                  FROM claims c
                  JOIN claim_evidence ce ON ce.claim_id = c.id
                  JOIN evidence e ON e.id = ce.evidence_id
                  WHERE e.file_path = ?1
-                 ORDER BY COALESCE(e.line_start, 0) ASC",
+                 ORDER BY COALESCE(e.line_start, 0) ASC, c.id ASC",
             )
             .map_err(|e| format!("claims_for_file query error: {}", e))?;
 
-        let raw_rows: Vec<(String, String, String, String, String, f64, String, Option<i64>, Option<i64>, Option<String>, Option<String>, String, Option<String>)> = stmt
+        let raw_rows: Vec<(String, String, String, String, String, f64, String, Option<i64>, Option<i64>, Option<String>, Option<String>, String, Option<String>, String)> = stmt
             .query_map(params![file_path], |r| {
                 Ok((
                     r.get(0)?,
@@ -1386,6 +1386,7 @@ impl KnowledgeStore {
                     r.get(10)?,
                     r.get(11)?,
                     r.get(12)?,
+                    r.get(13)?,
                 ))
             })
             .map_err(|e| format!("claims_for_file map error: {}", e))?
@@ -1394,14 +1395,16 @@ impl KnowledgeStore {
         drop(stmt);
 
         let mut out = Vec::new();
-        for (cid, dim, statement, ekind, status, conf, ev_id, ls, le, sym, bsha, ev_sum, spec_str) in raw_rows {
+        for (cid, dim, statement, ekind, status, conf, ev_id, ls, le, sym, bsha, ev_sum, spec_str, raw_json_str) in raw_rows {
             let block_spec: Value = spec_str
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or(Value::Null);
+            let ev_raw: Value = serde_json::from_str(&raw_json_str).unwrap_or(Value::Null);
+            let sym_id = ev_raw["symbol_identity"].as_str().map(|s| s.to_string());
 
             let mut rstmt = self
                 .conn
-                .prepare("SELECT from_ref, to_ref, epistemic_origin, semantic_type FROM relations WHERE evidence_id = ?1")
+                .prepare("SELECT from_ref, to_ref, epistemic_origin, semantic_type FROM relations WHERE evidence_id = ?1 ORDER BY from_ref ASC, to_ref ASC")
                 .map_err(|e| format!("relations query error: {}", e))?;
             let rels: Vec<Value> = rstmt
                 .query_map(params![ev_id], |r| {
@@ -1426,6 +1429,7 @@ impl KnowledgeStore {
                 "line_start": ls,
                 "line_end": le,
                 "symbol": sym,
+                "symbol_identity": sym_id,
                 "block_sha256": bsha,
                 "evidence_summary": ev_sum,
                 "block_spec": block_spec,
@@ -1434,5 +1438,311 @@ impl KnowledgeStore {
         }
 
         Ok(out)
+    }
+
+    fn load_spec_evidences_for_twin(&self, spec_id: &str) -> Result<Vec<Value>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT se.evidence_id, se.symbol_identity, se.covers_aspect, e.file_path, e.line_start, e.line_end, e.block_sha256, e.summary, e.raw_json
+                 FROM spec_evidence se
+                 JOIN evidence e ON e.id = se.evidence_id
+                 WHERE se.spec_id = ?1
+                 ORDER BY e.file_path ASC, COALESCE(e.line_start, 0) ASC, se.evidence_id ASC",
+            )
+            .map_err(|e| format!("spec_evidence twin query error: {}", e))?;
+        let rows = stmt
+            .query_map(params![spec_id], |r| {
+                let raw_str: String = r.get(8)?;
+                let raw_val: Value = serde_json::from_str(&raw_str).unwrap_or(Value::Null);
+                Ok(json!({
+                    "evidence_id": r.get::<_, String>(0)?,
+                    "symbol_identity": r.get::<_, Option<String>>(1)?,
+                    "covers_aspect": r.get::<_, String>(2)?,
+                    "file_path": r.get::<_, String>(3)?,
+                    "line_start": r.get::<_, Option<i64>>(4)?,
+                    "line_end": r.get::<_, Option<i64>>(5)?,
+                    "block_sha256": r.get::<_, Option<String>>(6)?,
+                    "range_sha256": raw_val["range_sha256"],
+                    "summary": r.get::<_, String>(7)?,
+                }))
+            })
+            .map_err(|e| format!("spec_evidence twin map error: {}", e))?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    fn spec_matches_file(
+        primary_sym: &str,
+        evidences: &[Value],
+        file_path: &str,
+    ) -> bool {
+        let prefix = format!("{}::", file_path);
+        if primary_sym.starts_with(&prefix) {
+            return true;
+        }
+        evidences
+            .iter()
+            .any(|ev| ev["file_path"].as_str() == Some(file_path))
+    }
+
+    pub fn stage2b_for_file(&self, file_path: &str) -> Result<Value, String> {
+        // 1. logic_specs
+        let mut logic_specs = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, symbol_identity, related_identities_json, title, given_clause, when_clause, then_clause, status, verification_basis, verification_scope, verified_aspects_json, invalidation_reason, git_ref
+                     FROM logic_specs ORDER BY id ASC",
+                )
+                .map_err(|e| format!("logic_specs twin query error: {}", e))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, Option<String>>(8)?,
+                        r.get::<_, Option<String>>(9)?,
+                        r.get::<_, Option<String>>(10)?,
+                        r.get::<_, Option<String>>(11)?,
+                        r.get::<_, String>(12)?,
+                    ))
+                })
+                .map_err(|e| format!("logic_specs twin map error: {}", e))?;
+            for row in rows.flatten() {
+                let evs = self.load_spec_evidences_for_twin(&row.0)?;
+                if !Self::spec_matches_file(&row.1, &evs, file_path) {
+                    continue;
+                }
+                logic_specs.push(json!({
+                    "id": row.0,
+                    "symbol_identity": row.1,
+                    "related_identities": row.2.and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or(json!([])),
+                    "title": row.3,
+                    "given_clause": row.4,
+                    "when_clause": row.5,
+                    "then_clause": row.6,
+                    "status": row.7,
+                    "verification_basis": row.8,
+                    "verification_scope": row.9,
+                    "verified_aspects": row.10.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
+                    "invalidation_reason": row.11,
+                    "git_ref": row.12,
+                    "evidence_links": evs
+                }));
+            }
+        }
+
+        // 2. failure_modes
+        let mut failure_modes = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, symbol_identity, related_identities_json, trigger, failure_behavior, recovery_status, recovery_strategy, severity, status, verification_basis, verification_scope, verified_aspects_json, invalidation_reason, git_ref
+                     FROM failure_modes ORDER BY id ASC",
+                )
+                .map_err(|e| format!("failure_modes twin query error: {}", e))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, Option<String>>(9)?,
+                        r.get::<_, Option<String>>(10)?,
+                        r.get::<_, Option<String>>(11)?,
+                        r.get::<_, Option<String>>(12)?,
+                        r.get::<_, String>(13)?,
+                    ))
+                })
+                .map_err(|e| format!("failure_modes twin map error: {}", e))?;
+            for row in rows.flatten() {
+                let evs = self.load_spec_evidences_for_twin(&row.0)?;
+                if !Self::spec_matches_file(&row.1, &evs, file_path) {
+                    continue;
+                }
+                failure_modes.push(json!({
+                    "id": row.0,
+                    "symbol_identity": row.1,
+                    "related_identities": row.2.and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or(json!([])),
+                    "trigger": row.3,
+                    "failure_behavior": row.4,
+                    "recovery_status": row.5,
+                    "recovery_strategy": row.6,
+                    "severity": row.7,
+                    "status": row.8,
+                    "verification_basis": row.9,
+                    "verification_scope": row.10,
+                    "verified_aspects": row.11.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
+                    "invalidation_reason": row.12,
+                    "git_ref": row.13,
+                    "evidence_links": evs
+                }));
+            }
+        }
+
+        // 3. state_machines
+        let mut state_machines = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, name, symbol_identity, related_identities_json, states_json, transitions_json, invariants_json, status, verification_basis, verification_scope, verified_aspects_json, invalidation_reason, git_ref
+                     FROM state_machines ORDER BY id ASC",
+                )
+                .map_err(|e| format!("state_machines twin query error: {}", e))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, Option<String>>(8)?,
+                        r.get::<_, Option<String>>(9)?,
+                        r.get::<_, Option<String>>(10)?,
+                        r.get::<_, Option<String>>(11)?,
+                        r.get::<_, String>(12)?,
+                    ))
+                })
+                .map_err(|e| format!("state_machines twin map error: {}", e))?;
+            for row in rows.flatten() {
+                let evs = self.load_spec_evidences_for_twin(&row.0)?;
+                if !Self::spec_matches_file(&row.2, &evs, file_path) {
+                    continue;
+                }
+                state_machines.push(json!({
+                    "id": row.0,
+                    "name": row.1,
+                    "symbol_identity": row.2,
+                    "related_identities": row.3.and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or(json!([])),
+                    "states": serde_json::from_str::<Value>(&row.4).unwrap_or(json!([])),
+                    "transitions": serde_json::from_str::<Value>(&row.5).unwrap_or(json!([])),
+                    "invariants": serde_json::from_str::<Value>(&row.6).unwrap_or(json!([])),
+                    "status": row.7,
+                    "verification_basis": row.8,
+                    "verification_scope": row.9,
+                    "verified_aspects": row.10.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
+                    "invalidation_reason": row.11,
+                    "git_ref": row.12,
+                    "evidence_links": evs
+                }));
+            }
+        }
+
+        // 4. discrepancies (linked via claim_a_id/claim_b_id evidence or resolving_evidence_id)
+        let mut discrepancies = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, kind, claim_a_id, claim_b_id, description, status, resolution_note, resolution_rationale, resolving_evidence_id, resolved_at
+                     FROM discrepancies ORDER BY id ASC",
+                )
+                .map_err(|e| format!("discrepancies twin query error: {}", e))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                        r.get::<_, Option<String>>(8)?,
+                        r.get::<_, Option<String>>(9)?,
+                    ))
+                })
+                .map_err(|e| format!("discrepancies twin map error: {}", e))?;
+            for row in rows.flatten() {
+                let mut matched = false;
+                let mut resolving_ev: Option<Value> = None;
+
+                if let Some(ref res_ev_id) = row.8 {
+                    if let Ok(ev_row) = self.conn.query_row(
+                        "SELECT file_path, line_start, line_end, symbol, summary FROM evidence WHERE id = ?1",
+                        params![res_ev_id],
+                        |r| {
+                            Ok(json!({
+                                "evidence_id": res_ev_id,
+                                "file_path": r.get::<_, String>(0)?,
+                                "line_start": r.get::<_, Option<i64>>(1)?,
+                                "line_end": r.get::<_, Option<i64>>(2)?,
+                                "symbol": r.get::<_, Option<String>>(3)?,
+                                "summary": r.get::<_, String>(4)?,
+                            }))
+                        },
+                    ) {
+                        if ev_row["file_path"].as_str() == Some(file_path) {
+                            matched = true;
+                        }
+                        resolving_ev = Some(ev_row);
+                    }
+                }
+
+                if !matched {
+                    let mut cids = vec![row.2.clone()];
+                    if let Some(ref cb) = row.3 {
+                        cids.push(cb.clone());
+                    }
+                    for cid in cids {
+                        let count: i64 = self
+                            .conn
+                            .query_row(
+                                "SELECT COUNT(*) FROM claim_evidence ce JOIN evidence e ON e.id = ce.evidence_id WHERE ce.claim_id = ?1 AND e.file_path = ?2",
+                                params![cid, file_path],
+                                |r| r.get(0),
+                            )
+                            .unwrap_or(0);
+                        if count > 0 {
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+
+                if matched {
+                    discrepancies.push(json!({
+                        "id": row.0,
+                        "kind": row.1,
+                        "claim_a_id": row.2,
+                        "claim_b_id": row.3,
+                        "description": row.4,
+                        "status": row.5,
+                        "resolution_note": row.6,
+                        "resolution_rationale": row.7,
+                        "resolving_evidence_id": row.8,
+                        "resolving_evidence": resolving_ev,
+                        "resolved_at": row.9,
+                    }));
+                }
+            }
+        }
+
+        Ok(json!({
+            "logic_specs": logic_specs,
+            "failure_modes": failure_modes,
+            "state_machines": state_machines,
+            "discrepancies": discrepancies,
+        }))
     }
 }

@@ -50,19 +50,131 @@ pub fn sync_twin(
     }
 
     let claims = store.claims_for_file(target_file)?;
-    let has_stale_claim = claims
-        .iter()
-        .any(|c| c["status"].as_str() == Some("stale"));
+    let s2b = store.stage2b_for_file(target_file)?;
+    let empty_vec: Vec<Value> = Vec::new();
+    let logic_specs = s2b["logic_specs"].as_array().unwrap_or(&empty_vec);
+    let failure_modes = s2b["failure_modes"].as_array().unwrap_or(&empty_vec);
+    let state_machines = s2b["state_machines"].as_array().unwrap_or(&empty_vec);
+    let discrepancies = s2b["discrepancies"].as_array().unwrap_or(&empty_vec);
 
     let drift_detected = match &existing {
         Some((prev_sha, _)) => prev_sha != &current_sha,
         None => false,
     };
 
-    let overall_validity = if has_stale_claim || drift_detected {
+    // 1. Derive extraction_capability from FileBlocksReport
+    let blocks_report = crate::blocks::extract_file_blocks(repo_root, target_file);
+    let extraction_capability = match &blocks_report {
+        Err(_) => "unsupported",
+        Ok(rep) => match &rep.coverage {
+            None => "unsupported",
+            Some(cov) if cov.fallback_used => "unsupported",
+            Some(cov) if cov.syntax_error_nodes > 0 || !cov.parsed_ok => "partially_supported",
+            Some(_) if !rep.unresolved_items.is_empty() || !rep.unresolved.is_empty() => {
+                "with_unresolved_references"
+            }
+            Some(_) => "supported",
+        },
+    };
+
+    // 2. Derive knowledge_validity across lifecycle entities (claims + specs) and drift_detected
+    let mut lifecycle_statuses: Vec<&str> = Vec::new();
+    for c in &claims {
+        if let Some(st) = c["status"].as_str() {
+            lifecycle_statuses.push(st);
+        }
+    }
+    for sp in logic_specs.iter().chain(failure_modes.iter()).chain(state_machines.iter()) {
+        if let Some(st) = sp["status"].as_str() {
+            lifecycle_statuses.push(st);
+        }
+    }
+    let any_stale = lifecycle_statuses.iter().any(|&s| s == "stale");
+    let all_invalidated =
+        !lifecycle_statuses.is_empty() && lifecycle_statuses.iter().all(|&s| s == "invalidated");
+
+    let knowledge_validity = if drift_detected || any_stale {
         "stale"
+    } else if all_invalidated {
+        "invalidated"
     } else {
         "fresh"
+    };
+    let overall_validity = knowledge_validity;
+
+    // 3. Derive investigation_coverage with direct-evidence block coverage (no vacuity, no related_identities shortcut)
+    let is_active = |st: Option<&str>| matches!(st, Some("analyzed" | "verified"));
+    let is_pending = |st: Option<&str>| matches!(st, Some("hypothesis_pending" | "stale"));
+
+    let active_claims: Vec<&Value> = claims.iter().filter(|c| is_active(c["status"].as_str())).collect();
+    let active_logic: Vec<&Value> = logic_specs.iter().filter(|s| is_active(s["status"].as_str())).collect();
+    let active_fm: Vec<&Value> = failure_modes.iter().filter(|s| is_active(s["status"].as_str())).collect();
+    let active_sm: Vec<&Value> = state_machines.iter().filter(|s| is_active(s["status"].as_str())).collect();
+    let active_count = active_claims.len() + active_logic.len() + active_fm.len() + active_sm.len();
+
+    let has_pending = claims.iter().any(|c| is_pending(c["status"].as_str()))
+        || logic_specs.iter().chain(failure_modes.iter()).chain(state_machines.iter()).any(|s| is_pending(s["status"].as_str()));
+    let has_any_disc = !discrepancies.is_empty();
+    let has_open_disc = discrepancies.iter().any(|d| d["status"].as_str() == Some("open"));
+
+    let behavioral_blocks: Vec<&crate::blocks::ExtractedBlock> = match &blocks_report {
+        Ok(rep) => rep
+            .blocks
+            .iter()
+            .filter(|b| !matches!(b.kind.as_str(), "style_block" | "type_alias" | "interface"))
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+
+    let range_overlaps = |ev_ls: Option<i64>, ev_le: Option<i64>, b_ls: usize, b_le: usize| -> bool {
+        match (ev_ls, ev_le) {
+            (Some(s), Some(e)) if s > 0 && e >= s => {
+                (s as usize) <= b_le && (e as usize) >= b_ls
+            }
+            _ => false,
+        }
+    };
+
+    let block_covered_by_direct_evidence = |b: &crate::blocks::ExtractedBlock| -> bool {
+        for c in &active_claims {
+            if c["symbol_identity"].as_str() == Some(b.symbol_identity.as_str())
+                || range_overlaps(c["line_start"].as_i64(), c["line_end"].as_i64(), b.line_start, b.line_end)
+            {
+                return true;
+            }
+        }
+        for sp in active_logic.iter().chain(active_fm.iter()).chain(active_sm.iter()) {
+            if let Some(evs) = sp["evidence_links"].as_array() {
+                for ev in evs {
+                    if ev["file_path"].as_str() == Some(target_file)
+                        && (ev["symbol_identity"].as_str() == Some(b.symbol_identity.as_str())
+                            || range_overlaps(
+                                ev["line_start"].as_i64(),
+                                ev["line_end"].as_i64(),
+                                b.line_start,
+                                b.line_end,
+                            ))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    };
+
+    let investigation_coverage = if active_count == 0 && !has_pending && !has_any_disc {
+        "not_investigated"
+    } else if active_count == 0 || has_pending || has_open_disc {
+        "partially_investigated"
+    } else if !behavioral_blocks.is_empty() {
+        if behavioral_blocks.iter().all(|b| block_covered_by_direct_evidence(b)) {
+            "investigated"
+        } else {
+            "partially_investigated"
+        }
+    } else {
+        "investigated"
     };
 
     if check_only {
@@ -73,7 +185,14 @@ pub fn sync_twin(
             "previous_sha256": existing.as_ref().map(|e| e.0.clone()),
             "drift_detected": drift_detected,
             "validity": overall_validity,
+            "knowledge_validity": knowledge_validity,
+            "investigation_coverage": investigation_coverage,
+            "extraction_capability": extraction_capability,
             "claims_count": claims.len(),
+            "logic_specs_count": logic_specs.len(),
+            "failure_modes_count": failure_modes.len(),
+            "state_machines_count": state_machines.len(),
+            "discrepancies_count": discrepancies.len(),
             "wrote_file": false
         }));
     }
@@ -81,22 +200,42 @@ pub fn sync_twin(
     let mut md = String::new();
     md.push_str(&format!("# Gemelo Auditable: `{}`\n\n", target_file));
     md.push_str(&format!(
-        "Este documento es una vista proyectada en lenguaje natural a partir del conocimiento canónico registrado para `{}` en la referencia Git `{}` (huella física SHA-256 `{}`). Su estado actual de vigencia es `{}` y consolida {} {} vinculadas al código fuente, por lo que no debe editarse como una fuente de verdad independiente.\n\n",
+        "Este documento es una vista proyectada en lenguaje natural a partir del conocimiento canónico registrado para `{}` en la referencia Git `{}` (huella física SHA-256 `{}`). Ejes de estado: `knowledge_validity`: `{}`, `investigation_coverage`: `{}`, `extraction_capability`: `{}`. Consolida {} {}, {} `logic_specs`, {} `failure_modes`, {} `state_machines` y {} `discrepancies`, por lo que no debe editarse como una fuente de verdad independiente.\n\n",
         target_file,
         git_ref,
         current_sha,
-        overall_validity,
+        knowledge_validity,
+        investigation_coverage,
+        extraction_capability,
         claims.len(),
-        if claims.len() == 1 { "afirmación" } else { "afirmaciones" }
+        if claims.len() == 1 { "afirmación" } else { "afirmaciones" },
+        logic_specs.len(),
+        failure_modes.len(),
+        state_machines.len(),
+        discrepancies.len(),
     ));
 
     let mut units = Vec::new();
-    if claims.is_empty() {
+    let total_entities = claims.len()
+        + logic_specs.len()
+        + failure_modes.len()
+        + state_machines.len()
+        + discrepancies.len();
+
+    if total_entities == 0 {
         md.push_str("## Estado de Documentación\n\n");
-        md.push_str("Todavía no se han registrado afirmaciones ni bloques analizados para este archivo. Una vez que el agente inspeccione su comportamiento y registre evidencia mediante `record_claim`, este gemelo describirá cada unidad en prosa junto con su trazabilidad.\n");
+        md.push_str(&format!(
+            "Todavía no se han registrado afirmaciones ni especificaciones analizadas para este archivo (`investigation_coverage`: `{}`, `extraction_capability`: `{}`). Una vez que el agente inspeccione su comportamiento y registre evidencia mediante `record_claim` o `spec_record`, este gemelo describirá cada unidad en prosa junto con su trazabilidad.\n",
+            investigation_coverage, extraction_capability
+        ));
     } else {
-        md.push_str("## Comprensión y Auditoría por Bloques\n\n");
-        for c in &claims {
+        // Sección 1: Conocimiento Vigente (analyzed / verified)
+        md.push_str("## Comprensión y Auditoría Vigente\n\n");
+        if active_count == 0 {
+            md.push_str("No hay entidades vigentes (`analyzed` o `verified`) registradas actualmente para este archivo.\n\n");
+        }
+
+        for c in &active_claims {
             let cid = c["claim_id"].as_str().unwrap_or("");
             let dim = c["dimension"].as_str().unwrap_or("general");
             let stmt = c["statement"].as_str().unwrap_or("").trim();
@@ -187,14 +326,177 @@ pub fn sync_twin(
                     cid, ekind, status, bsha
                 ));
             }
+        }
 
+        let format_ev_links = |sp: &Value| -> String {
+            let links: Vec<String> = sp["evidence_links"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .map(|ev| {
+                            format!(
+                                "`{}` (`{}` L{}-L{}, aspect `{}`)",
+                                ev["evidence_id"].as_str().unwrap_or(""),
+                                ev["file_path"].as_str().unwrap_or(""),
+                                ev["line_start"].as_i64().unwrap_or(0),
+                                ev["line_end"].as_i64().unwrap_or(0),
+                                ev["covers_aspect"].as_str().unwrap_or("whole_entity")
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if links.is_empty() {
+                "sin vínculos".to_string()
+            } else {
+                links.join(", ")
+            }
+        };
+
+        for sp in &active_logic {
+            let id = sp["id"].as_str().unwrap_or("");
+            let sym_id = sp["symbol_identity"].as_str().unwrap_or("");
+            let title = sp["title"].as_str().unwrap_or("");
+            let status = sp["status"].as_str().unwrap_or("analyzed");
+            let scope = sp["verification_scope"].as_str().unwrap_or("n/a");
+            let aspects = sp["verified_aspects"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", "))
+                .unwrap_or_default();
+            md.push_str(&format!("### Especificación Lógica `{}` — {}\n\n", id, title));
+            md.push_str(&format!(
+                "Anclada a `{}` en estado `{}` (alcance `{}`, aspectos verificados: `{}`). Dado {}, cuando {}, entonces {}. Evidencias vinculadas: {}.\n\n",
+                sym_id,
+                status,
+                scope,
+                if aspects.is_empty() { "ninguno" } else { &aspects },
+                sp["given_clause"].as_str().unwrap_or(""),
+                sp["when_clause"].as_str().unwrap_or(""),
+                sp["then_clause"].as_str().unwrap_or(""),
+                format_ev_links(sp),
+            ));
+        }
+
+        for fm in &active_fm {
+            let id = fm["id"].as_str().unwrap_or("");
+            let sym_id = fm["symbol_identity"].as_str().unwrap_or("");
+            let status = fm["status"].as_str().unwrap_or("analyzed");
+            md.push_str(&format!("### Modo de Fallo `{}` (`{}`)\n\n", id, sym_id));
+            md.push_str(&format!(
+                "En estado `{}` (severidad `{}`, recuperación `{}`): ante el disparador {}, el comportamiento observado es {}. Evidencias vinculadas: {}.\n\n",
+                status,
+                fm["severity"].as_str().unwrap_or(""),
+                fm["recovery_status"].as_str().unwrap_or(""),
+                fm["trigger"].as_str().unwrap_or(""),
+                fm["failure_behavior"].as_str().unwrap_or(""),
+                format_ev_links(fm),
+            ));
+        }
+
+        for sm in &active_sm {
+            let id = sm["id"].as_str().unwrap_or("");
+            let name = sm["name"].as_str().unwrap_or("");
+            let sym_id = sm["symbol_identity"].as_str().unwrap_or("");
+            let status = sm["status"].as_str().unwrap_or("analyzed");
+            let states = sm["states"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", "))
+                .unwrap_or_default();
+            md.push_str(&format!("### Máquina de Estados `{}` — `{}` (`{}`)\n\n", id, name, sym_id));
+            md.push_str(&format!(
+                "En estado `{}` con estados `[{}]`. Evidencias vinculadas: {}.\n\n",
+                status,
+                states,
+                format_ev_links(sm),
+            ));
+        }
+
+        // Sección 2: Discrepancias y Antecedentes de Investigación
+        if !discrepancies.is_empty() {
+            md.push_str("## Discrepancias y Antecedentes de Investigación\n\n");
+            for d in discrepancies {
+                let did = d["id"].as_str().unwrap_or("");
+                let kind = d["kind"].as_str().unwrap_or("");
+                let status = d["status"].as_str().unwrap_or("open");
+                let desc = d["description"].as_str().unwrap_or("");
+                let rationale = d["resolution_rationale"].as_str().unwrap_or("sin justificación");
+                let res_ev = d["resolving_evidence_id"].as_str().unwrap_or("ninguna");
+                md.push_str(&format!(
+                    "- Discrepancia `{}` (`{}` | estado `{}`): {}. Justificación: {}. Evidencia resolutiva: `{}`.\n",
+                    did, kind, status, desc, rationale, res_ev
+                ));
+            }
+            md.push('\n');
+        }
+
+        // Sección 3: Conocimiento Obsoleto Pendiente de Reevaluación (`stale`)
+        let stale_claims: Vec<&Value> = claims.iter().filter(|c| c["status"].as_str() == Some("stale")).collect();
+        let stale_specs: Vec<(&str, &Value)> = logic_specs
+            .iter()
+            .map(|v| ("logic_spec", v))
+            .chain(failure_modes.iter().map(|v| ("failure_mode", v)))
+            .chain(state_machines.iter().map(|v| ("state_machine", v)))
+            .filter(|(_, v)| v["status"].as_str() == Some("stale"))
+            .collect();
+        if !stale_claims.is_empty() || !stale_specs.is_empty() {
+            md.push_str("## Conocimiento Obsoleto Pendiente de Reevaluación (`stale`)\n\n");
+            for c in stale_claims {
+                md.push_str(&format!(
+                    "- Afirmación `{}` (`{}`): {}.\n",
+                    c["claim_id"].as_str().unwrap_or(""),
+                    c["symbol"].as_str().unwrap_or(""),
+                    c["statement"].as_str().unwrap_or("")
+                ));
+            }
+            for (kind, sp) in stale_specs {
+                md.push_str(&format!(
+                    "- `{}` `{}` anclada a `{}` en estado `stale`.\n",
+                    kind,
+                    sp["id"].as_str().unwrap_or(""),
+                    sp["symbol_identity"].as_str().unwrap_or("")
+                ));
+            }
+            md.push('\n');
+        }
+
+        // Sección 4: Historial de Entidades Invalidadas (`invalidated`)
+        let inv_claims: Vec<&Value> = claims.iter().filter(|c| c["status"].as_str() == Some("invalidated")).collect();
+        let inv_specs: Vec<(&str, &Value)> = logic_specs
+            .iter()
+            .map(|v| ("logic_spec", v))
+            .chain(failure_modes.iter().map(|v| ("failure_mode", v)))
+            .chain(state_machines.iter().map(|v| ("state_machine", v)))
+            .filter(|(_, v)| v["status"].as_str() == Some("invalidated"))
+            .collect();
+        if !inv_claims.is_empty() || !inv_specs.is_empty() {
+            md.push_str("## Historial de Entidades Invalidadas (`invalidated`)\n\n");
+            for c in inv_claims {
+                md.push_str(&format!(
+                    "- Afirmación `{}` invalidada: {}.\n",
+                    c["claim_id"].as_str().unwrap_or(""),
+                    c["statement"].as_str().unwrap_or("")
+                ));
+            }
+            for (kind, sp) in inv_specs {
+                md.push_str(&format!(
+                    "- `{}` `{}` (`{}`) invalidada. Motivo: {}.\n",
+                    kind,
+                    sp["id"].as_str().unwrap_or(""),
+                    sp["symbol_identity"].as_str().unwrap_or(""),
+                    sp["invalidation_reason"].as_str().unwrap_or("sin motivo registrado")
+                ));
+            }
+            md.push('\n');
+        }
+
+        for c in &claims {
             units.push(json!({
-                "claim_id": cid,
-                "symbol": sym,
-                "line_start": ls,
-                "line_end": le,
-                "block_sha256": bsha,
-                "status": status
+                "claim_id": c["claim_id"].as_str().unwrap_or(""),
+                "symbol": c["symbol"].as_str().unwrap_or("bloque"),
+                "line_start": c["line_start"].as_i64().unwrap_or(1),
+                "line_end": c["line_end"].as_i64().unwrap_or(1),
+                "block_sha256": c["block_sha256"].as_str().unwrap_or(&current_sha),
+                "status": c["status"].as_str().unwrap_or("analyzed")
             }));
         }
     }
@@ -225,7 +527,14 @@ pub fn sync_twin(
         "twin_path": twin_rel,
         "file_sha256": current_sha,
         "validity": overall_validity,
+        "knowledge_validity": knowledge_validity,
+        "investigation_coverage": investigation_coverage,
+        "extraction_capability": extraction_capability,
         "claims_count": claims.len(),
+        "logic_specs_count": logic_specs.len(),
+        "failure_modes_count": failure_modes.len(),
+        "state_machines_count": state_machines.len(),
+        "discrepancies_count": discrepancies.len(),
         "wrote_file": true
     }))
 }
