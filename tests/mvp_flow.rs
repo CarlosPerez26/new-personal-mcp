@@ -3850,6 +3850,661 @@ fn stage2b_e2e_across_stdio_http_and_cli() {
     assert_eq!(cli_res_env["data"]["status"], "resolved");
 }
 
+#[test]
+fn stage3a_twin_sync_projects_stage2b_entities_without_claims() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"s3a_proj\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/engine.rs"),
+        "pub fn apply(x: i32) -> i32 {\n    x + 1\n}\n\npub fn validate(x: i32) -> bool {\n    x > 0\n}\n\npub fn transition(state: &str) -> &'static str {\n    if state == \"open\" { \"closed\" } else { \"open\" }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/other.rs"),
+        "pub fn caller() -> i32 {\n    1\n}\n",
+    )
+    .unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    // 1. Registrar logic_spec (verified), failure_mode (analyzed) y state_machine (analyzed) en src/engine.rs sin ningún claim
+    let spec_res = dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "logic_spec",
+            "symbol_identity": "src/engine.rs::apply#function",
+            "title": "apply increments input",
+            "given_clause": "x is i32",
+            "when_clause": "apply(x) runs",
+            "then_clause": "returns x + 1",
+            "status": "verified",
+            "verification_basis": "test_observed: apply_unit_test",
+            "verification_scope": "partial_aspect",
+            "verified_aspects": ["then"],
+            "evidence": [{
+                "file_path": "src/engine.rs",
+                "line_start": 1,
+                "line_end": 3,
+                "symbol_identity": "src/engine.rs::apply#function",
+                "covers_aspect": "then",
+                "summary": "Line 2 returns x + 1"
+            }]
+        }),
+    )
+    .unwrap();
+    let spec_id = spec_res.data["spec_id"].as_str().unwrap().to_string();
+
+    let fm_res = dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "failure_mode",
+            "symbol_identity": "src/engine.rs::validate#function",
+            "trigger": "x <= 0",
+            "failure_behavior": "Returns false without error detail",
+            "recovery_status": "none_observed",
+            "severity": "low",
+            "status": "analyzed",
+            "evidence": [{
+                "file_path": "src/engine.rs",
+                "line_start": 5,
+                "line_end": 7,
+                "symbol_identity": "src/engine.rs::validate#function",
+                "covers_aspect": "trigger",
+                "summary": "Line 6 checks x > 0"
+            }]
+        }),
+    )
+    .unwrap();
+    let fm_id = fm_res.data["spec_id"].as_str().unwrap().to_string();
+
+    let sm_res = dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "state_machine",
+            "name": "GateFSM",
+            "symbol_identity": "src/engine.rs::transition#function",
+            "states": ["open", "closed"],
+            "transitions": [
+                { "from": "open", "event": "toggle", "to": "closed" },
+                { "from": "closed", "event": "toggle", "to": "open" }
+            ],
+            "invariants": ["Alternates between open and closed"],
+            "status": "analyzed",
+            "evidence": [{
+                "file_path": "src/engine.rs",
+                "line_start": 9,
+                "line_end": 11,
+                "symbol_identity": "src/engine.rs::transition#function",
+                "covers_aspect": "whole_entity",
+                "summary": "Line 10 toggles open/closed"
+            }]
+        }),
+    )
+    .unwrap();
+    let sm_id = sm_res.data["spec_id"].as_str().unwrap().to_string();
+
+    // 2. Registrar un claim en src/other.rs con discrepancia resuelta mediante evidencia en src/engine.rs
+    dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "dimension": "behavior",
+            "statement": "caller assumes apply returns positive",
+            "epistemic_kind": "direct_evidence",
+            "status": "analyzed",
+            "discrepancy": { "kind": "ambiguity", "description": "Sign behavior unclear when x <= 0" },
+            "evidence": [{ "file_path": "src/other.rs", "line_start": 1, "line_end": 3, "summary": "caller" }]
+        }),
+    )
+    .unwrap();
+    let q_disc = dispatch_tool(
+        "spec_query",
+        &json!({ "repo_path": repo_str, "entity_type": "discrepancy", "status": "open" }),
+    )
+    .unwrap();
+    let disc_id = q_disc.data["discrepancies"][0]["id"].as_str().unwrap().to_string();
+    dispatch_tool(
+        "resolve_discrepancy",
+        &json!({
+            "repo_path": repo_str,
+            "discrepancy_id": disc_id,
+            "resolution_status": "resolved",
+            "rationale": "validate() explicitly checks x > 0",
+            "evidence": {
+                "file_path": "src/engine.rs",
+                "line_start": 5,
+                "line_end": 7,
+                "symbol": "validate",
+                "summary": "Line 6 validates x > 0"
+            }
+        }),
+    )
+    .unwrap();
+
+    // 3. Ejecutar twin_sync sobre src/engine.rs (que tiene 0 claims propios)
+    let sync = dispatch_tool(
+        "twin_sync",
+        &json!({ "repo_path": repo_str, "target_file": "src/engine.rs" }),
+    )
+    .unwrap();
+    assert_eq!(sync.data["claims_count"], 0);
+    assert_eq!(sync.data["logic_specs_count"], 1);
+    assert_eq!(sync.data["failure_modes_count"], 1);
+    assert_eq!(sync.data["state_machines_count"], 1);
+    assert_eq!(sync.data["discrepancies_count"], 1);
+    assert_eq!(sync.data["investigation_coverage"], "investigated");
+    assert_eq!(sync.data["extraction_capability"], "supported");
+    assert_eq!(sync.data["knowledge_validity"], "fresh");
+
+    let twin_md = fs::read_to_string(repo.join("src/engine.rs.md")).unwrap();
+    assert!(
+        !twin_md.contains("Todavía no se han registrado afirmaciones ni bloques analizados"),
+        "twin_sync must not emit empty-knowledge fallback when Stage 2B entities exist"
+    );
+    assert!(twin_md.contains(&spec_id));
+    assert!(twin_md.contains(&fm_id));
+    assert!(twin_md.contains(&sm_id));
+    assert!(twin_md.contains(&disc_id));
+    assert!(twin_md.contains("partial_aspect"));
+    assert!(twin_md.contains("investigated"));
+    assert!(twin_md.contains("supported"));
+
+    // 4. Reconstrucción determinista desde events.jsonl
+    let profile = new_personal_mcp::profile::load_profile_for_repo(repo).unwrap();
+    fs::remove_file(&profile.db_path).unwrap();
+    dispatch_tool("context_resume", &json!({ "repo_path": repo_str })).unwrap();
+
+    let sync_after = dispatch_tool(
+        "twin_sync",
+        &json!({ "repo_path": repo_str, "target_file": "src/engine.rs" }),
+    )
+    .unwrap();
+    let twin_md_after = fs::read_to_string(repo.join("src/engine.rs.md")).unwrap();
+    assert_eq!(sync_after.data["logic_specs_count"], 1);
+    assert_eq!(sync_after.data["failure_modes_count"], 1);
+    assert_eq!(sync_after.data["state_machines_count"], 1);
+    assert_eq!(sync_after.data["discrepancies_count"], 1);
+    assert_eq!(sync_after.data["investigation_coverage"], "investigated");
+    assert_eq!(sync_after.data["extraction_capability"], "supported");
+    assert_eq!(sync_after.data["knowledge_validity"], "fresh");
+    assert_eq!(twin_md, twin_md_after, "twin projection must be deterministic across DB rebuild");
+
+    let q_after = dispatch_tool(
+        "spec_query",
+        &json!({ "repo_path": repo_str, "entity_type": "all" }),
+    )
+    .unwrap();
+    assert_eq!(q_after.data["logic_specs"][0]["status"], "verified");
+    assert_eq!(q_after.data["failure_modes"][0]["status"], "analyzed");
+    assert_eq!(q_after.data["state_machines"][0]["status"], "analyzed");
+    assert_eq!(q_after.data["discrepancies"][0]["status"], "resolved");
+}
+
+#[test]
+fn stage3a_twin_sync_orthogonal_axes_and_direct_evidence_coverage() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"s3a_axes\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/multi.rs"),
+        "pub fn alpha() -> i32 {\n    1\n}\n\npub fn beta() -> i32 {\n    2\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/types.ts"),
+        "export interface User {\n  id: string;\n}\nexport type Role = 'admin' | 'user';\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/App.svelte"),
+        "<script lang=\"ts\">\n  import type { User } from './types';\n  let count = 0;\n</script>\n<main>{count}</main>\n",
+    )
+    .unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    // A. related_identities SIN evidencia directa en beta -> partially_investigated (no investigated)
+    dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "logic_spec",
+            "symbol_identity": "src/multi.rs::alpha#function",
+            "related_identities": ["src/multi.rs::beta#function"],
+            "title": "alpha returns 1",
+            "given_clause": "none",
+            "when_clause": "alpha() runs",
+            "then_clause": "returns 1",
+            "status": "analyzed",
+            "evidence": [{
+                "file_path": "src/multi.rs",
+                "line_start": 1,
+                "line_end": 3,
+                "symbol_identity": "src/multi.rs::alpha#function",
+                "covers_aspect": "then",
+                "summary": "Line 2 returns 1"
+            }]
+        }),
+    )
+    .unwrap();
+
+    let s_partial = dispatch_tool(
+        "twin_sync",
+        &json!({ "repo_path": repo_str, "target_file": "src/multi.rs" }),
+    )
+    .unwrap();
+    assert_eq!(
+        s_partial.data["investigation_coverage"], "partially_investigated",
+        "related_identities without direct evidence on beta must not mark file as investigated"
+    );
+    assert_eq!(s_partial.data["extraction_capability"], "supported");
+    assert_eq!(s_partial.data["knowledge_validity"], "fresh");
+
+    // B. Agregar evidencia directa vigente sobre beta -> ahora sí investigated
+    dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "dimension": "behavior",
+            "statement": "beta returns 2",
+            "epistemic_kind": "direct_evidence",
+            "status": "analyzed",
+            "evidence": [{
+                "file_path": "src/multi.rs",
+                "line_start": 5,
+                "line_end": 7,
+                "symbol": "beta",
+                "summary": "Line 6 returns 2"
+            }]
+        }),
+    )
+    .unwrap();
+
+    let s_full = dispatch_tool(
+        "twin_sync",
+        &json!({ "repo_path": repo_str, "target_file": "src/multi.rs" }),
+    )
+    .unwrap();
+    assert_eq!(s_full.data["investigation_coverage"], "investigated");
+
+    // C. Archivo AST solo de tipos/interfaces (0 bloques comportamentales, 0 entidades) -> not_investigated + fresh (nunca vacuity)
+    let s_types = dispatch_tool(
+        "twin_sync",
+        &json!({ "repo_path": repo_str, "target_file": "src/types.ts" }),
+    )
+    .unwrap();
+    assert_eq!(
+        s_types.data["investigation_coverage"], "not_investigated",
+        "type-only file with 0 active entities must not become investigated vacuously"
+    );
+    assert_eq!(s_types.data["extraction_capability"], "supported");
+    assert_eq!(
+        s_types.data["knowledge_validity"], "fresh",
+        "file with 0 validity-cycle entities must not become invalidated vacuously"
+    );
+
+    // D. Archivo .svelte (block_extractor_v1 sin soporte de referencias) -> extraction_capability == unsupported
+    let s_svelte = dispatch_tool(
+        "twin_sync",
+        &json!({ "repo_path": repo_str, "target_file": "src/App.svelte" }),
+    )
+    .unwrap();
+    assert_eq!(s_svelte.data["extraction_capability"], "unsupported");
+    assert_eq!(s_svelte.data["investigation_coverage"], "not_investigated");
+    assert_eq!(s_svelte.data["knowledge_validity"], "fresh");
+}
+
+#[test]
+fn stage3a_twin_sync_separates_stale_invalidated_and_historical_discrepancies() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"s3a_states\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/lifecycle.rs"),
+        "pub fn keep() -> i32 {\n    1\n}\n\npub fn drift() -> i32 {\n    2\n}\n\npub fn old() -> i32 {\n    3\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/only_inv.rs"),
+        "pub fn legacy() -> i32 {\n    0\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/disc_only.rs"),
+        "pub fn target() -> i32 {\n    42\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/disc_dismissed.rs"),
+        "pub fn dismissed_target() -> i32 {\n    99\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/helper.rs"),
+        "pub fn helper() -> i32 {\n    0\n}\n",
+    )
+    .unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    // 1. Archivo mixto: keep (verified), drift (analyzed -> luego stale), old (invalidated)
+    dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "logic_spec",
+            "symbol_identity": "src/lifecycle.rs::keep#function",
+            "title": "keep returns 1",
+            "given_clause": "none",
+            "when_clause": "keep() runs",
+            "then_clause": "returns 1",
+            "status": "verified",
+            "verification_basis": "test_observed: keep_test",
+            "verification_scope": "full_entity",
+            "evidence": [{
+                "file_path": "src/lifecycle.rs",
+                "line_start": 1,
+                "line_end": 3,
+                "symbol_identity": "src/lifecycle.rs::keep#function",
+                "covers_aspect": "whole_entity",
+                "summary": "Line 2 returns 1"
+            }]
+        }),
+    )
+    .unwrap();
+    dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "logic_spec",
+            "symbol_identity": "src/lifecycle.rs::drift#function",
+            "title": "drift returns 2",
+            "given_clause": "none",
+            "when_clause": "drift() runs",
+            "then_clause": "returns 2",
+            "status": "analyzed",
+            "evidence": [{
+                "file_path": "src/lifecycle.rs",
+                "line_start": 5,
+                "line_end": 7,
+                "symbol_identity": "src/lifecycle.rs::drift#function",
+                "covers_aspect": "then",
+                "summary": "Line 6 returns 2"
+            }]
+        }),
+    )
+    .unwrap();
+    dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "logic_spec",
+            "symbol_identity": "src/lifecycle.rs::old#function",
+            "title": "old legacy spec",
+            "given_clause": "none",
+            "when_clause": "old() runs",
+            "then_clause": "returns 3",
+            "status": "invalidated",
+            "invalidation_reason": "Reemplazada por keep()",
+            "evidence": [{
+                "file_path": "src/lifecycle.rs",
+                "line_start": 9,
+                "line_end": 11,
+                "symbol_identity": "src/lifecycle.rs::old#function",
+                "covers_aspect": "then",
+                "summary": "Line 10 returns 3"
+            }]
+        }),
+    )
+    .unwrap();
+
+    // Modificar drift() en disco -> pasa a stale al ejecutar context_resume
+    fs::write(
+        repo.join("src/lifecycle.rs"),
+        "pub fn keep() -> i32 {\n    1\n}\n\npub fn drift() -> i32 {\n    200\n}\n\npub fn old() -> i32 {\n    3\n}\n",
+    )
+    .unwrap();
+    dispatch_tool("context_resume", &json!({ "repo_path": repo_str })).unwrap();
+
+    let s_life = dispatch_tool(
+        "twin_sync",
+        &json!({ "repo_path": repo_str, "target_file": "src/lifecycle.rs" }),
+    )
+    .unwrap();
+    assert_eq!(s_life.data["knowledge_validity"], "stale");
+    assert_eq!(s_life.data["investigation_coverage"], "partially_investigated");
+
+    let life_md = fs::read_to_string(repo.join("src/lifecycle.rs.md")).unwrap();
+    assert!(life_md.contains("Conocimiento Obsoleto Pendiente de Reevaluación (`stale`)"));
+    assert!(life_md.contains("Historial de Entidades Invalidadas (`invalidated`)"));
+    assert!(life_md.contains("Reemplazada por keep()"));
+
+    // 2. Archivo donde TODAS las entidades están invalidated -> knowledge_validity == invalidated, investigation_coverage == not_investigated
+    dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "logic_spec",
+            "symbol_identity": "src/only_inv.rs::legacy#function",
+            "title": "legacy spec",
+            "given_clause": "none",
+            "when_clause": "legacy() runs",
+            "then_clause": "returns 0",
+            "status": "invalidated",
+            "invalidation_reason": "Obsoleta",
+            "evidence": [{
+                "file_path": "src/only_inv.rs",
+                "line_start": 1,
+                "line_end": 3,
+                "symbol_identity": "src/only_inv.rs::legacy#function",
+                "covers_aspect": "then",
+                "summary": "Line 2 returns 0"
+            }]
+        }),
+    )
+    .unwrap();
+    let s_inv = dispatch_tool(
+        "twin_sync",
+        &json!({ "repo_path": repo_str, "target_file": "src/only_inv.rs" }),
+    )
+    .unwrap();
+    assert_eq!(s_inv.data["knowledge_validity"], "invalidated");
+    assert_eq!(s_inv.data["investigation_coverage"], "not_investigated");
+
+    // 3. Archivo con únicamente una discrepancia resolved como antecedente -> partially_investigated + fresh
+    dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "dimension": "behavior",
+            "statement": "helper note",
+            "epistemic_kind": "direct_evidence",
+            "status": "analyzed",
+            "discrepancy": { "kind": "ambiguity", "description": "Check target return value" },
+            "evidence": [{ "file_path": "src/helper.rs", "line_start": 1, "line_end": 3, "summary": "helper" }]
+        }),
+    )
+    .unwrap();
+    let qd = dispatch_tool(
+        "spec_query",
+        &json!({ "repo_path": repo_str, "entity_type": "discrepancy", "status": "open" }),
+    )
+    .unwrap();
+    let disc_id = qd.data["discrepancies"][0]["id"].as_str().unwrap().to_string();
+    dispatch_tool(
+        "resolve_discrepancy",
+        &json!({
+            "repo_path": repo_str,
+            "discrepancy_id": disc_id,
+            "resolution_status": "resolved",
+            "rationale": "Confirmed target returns 42",
+            "evidence": {
+                "file_path": "src/disc_only.rs",
+                "line_start": 1,
+                "line_end": 3,
+                "symbol": "target",
+                "summary": "Line 2 returns 42"
+            }
+        }),
+    )
+    .unwrap();
+
+    let s_disc = dispatch_tool(
+        "twin_sync",
+        &json!({ "repo_path": repo_str, "target_file": "src/disc_only.rs" }),
+    )
+    .unwrap();
+    assert_eq!(s_disc.data["discrepancies_count"], 1);
+    assert_eq!(s_disc.data["investigation_coverage"], "partially_investigated");
+    assert_eq!(s_disc.data["knowledge_validity"], "fresh");
+
+    let disc_md = fs::read_to_string(repo.join("src/disc_only.rs.md")).unwrap();
+    let disc_section_idx = disc_md
+        .find("Discrepancias y Antecedentes")
+        .expect("must have Discrepancias y Antecedentes section");
+    assert!(
+        !disc_md[..disc_section_idx].contains(&disc_id),
+        "resolved discrepancy must not appear in the active knowledge section"
+    );
+    assert!(disc_md[disc_section_idx..].contains(&disc_id));
+    assert!(disc_md[disc_section_idx..].contains("resolved"));
+
+    // 4. Archivo con únicamente una discrepancia dismissed como antecedente -> partially_investigated + fresh
+    dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "dimension": "behavior",
+            "statement": "helper note 2",
+            "epistemic_kind": "direct_evidence",
+            "status": "analyzed",
+            "discrepancy": { "kind": "dead_code", "description": "Check if dismissed_target is unused" },
+            "evidence": [{ "file_path": "src/helper.rs", "line_start": 1, "line_end": 3, "summary": "helper" }]
+        }),
+    )
+    .unwrap();
+    let qd2 = dispatch_tool(
+        "spec_query",
+        &json!({ "repo_path": repo_str, "entity_type": "discrepancy", "status": "open" }),
+    )
+    .unwrap();
+    let disc_id2 = qd2.data["discrepancies"][0]["id"].as_str().unwrap().to_string();
+    dispatch_tool(
+        "resolve_discrepancy",
+        &json!({
+            "repo_path": repo_str,
+            "discrepancy_id": disc_id2,
+            "resolution_status": "dismissed",
+            "rationale": "dismissed_target is part of public API",
+            "evidence": {
+                "file_path": "src/disc_dismissed.rs",
+                "line_start": 1,
+                "line_end": 3,
+                "symbol": "dismissed_target",
+                "summary": "Line 1 exports dismissed_target"
+            }
+        }),
+    )
+    .unwrap();
+
+    let s_dism = dispatch_tool(
+        "twin_sync",
+        &json!({ "repo_path": repo_str, "target_file": "src/disc_dismissed.rs" }),
+    )
+    .unwrap();
+    assert_eq!(s_dism.data["discrepancies_count"], 1);
+    assert_eq!(s_dism.data["investigation_coverage"], "partially_investigated");
+    assert_eq!(s_dism.data["knowledge_validity"], "fresh");
+
+    let dism_md = fs::read_to_string(repo.join("src/disc_dismissed.rs.md")).unwrap();
+    let dism_section_idx = dism_md
+        .find("Discrepancias y Antecedentes")
+        .expect("must have Discrepancias y Antecedentes section");
+    assert!(
+        !dism_md[..dism_section_idx].contains(&disc_id2),
+        "dismissed discrepancy must not appear in the active knowledge section"
+    );
+    assert!(dism_md[dism_section_idx..].contains(&disc_id2));
+    assert!(dism_md[dism_section_idx..].contains("dismissed"));
+}
+
+#[test]
+fn stage3a_twin_sync_check_only_reports_stage3_axes_and_counts() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"s3a_chk\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn ping() -> bool {\n    true\n}\n",
+    )
+    .unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "logic_spec",
+            "symbol_identity": "src/lib.rs::ping#function",
+            "title": "ping returns true",
+            "given_clause": "none",
+            "when_clause": "ping() runs",
+            "then_clause": "returns true",
+            "status": "analyzed",
+            "evidence": [{
+                "file_path": "src/lib.rs",
+                "line_start": 1,
+                "line_end": 3,
+                "symbol_identity": "src/lib.rs::ping#function",
+                "covers_aspect": "then",
+                "summary": "Line 2 returns true"
+            }]
+        }),
+    )
+    .unwrap();
+
+    let chk = dispatch_tool(
+        "twin_sync",
+        &json!({ "repo_path": repo_str, "target_file": "src/lib.rs", "check_only": true }),
+    )
+    .unwrap();
+    assert_eq!(chk.data["wrote_file"], false);
+    assert_eq!(chk.data["logic_specs_count"], 1);
+    assert_eq!(chk.data["investigation_coverage"], "investigated");
+    assert_eq!(chk.data["extraction_capability"], "supported");
+    assert_eq!(chk.data["knowledge_validity"], "fresh");
+    assert!(!repo.join("src/lib.rs.md").exists());
+}
+
+
 
 
 
