@@ -18,8 +18,22 @@ Un análisis de dependencias combina hechos estáticos del repositorio con intel
 
 | Dimensión | Valores canónicos | Qué responde |
 | :--- | :--- | :--- |
-| **1. Inventario y fijación** (`lockfile_inventory_status`) | `pinned_in_lockfile` \| `manifest_only_unpinned` \| `partial_manifest_only` \| `no_manifests_detected` \| `unsupported_lockfile_format` | ¿Existen manifiestos/lockfiles legibles con versiones exactas fijadas? |
+| **1. Inventario y fijación** (`lockfile_inventory_status`) | `pinned_in_lockfile` \| `unsupported_lockfile_format` \| `partial_manifest_only` \| `manifest_only_unpinned` \| `no_manifests_detected` | ¿Existen manifiestos/lockfiles legibles con versiones exactas fijadas? |
 | **2. Alcanzabilidad estructural** (`usage_reachability_status`) | `direct_import_observed` \| `transitive_or_indirect` \| `no_static_import_observed` \| `unknown` | ¿Se observan `imports` hacia un paquete directo en AST o únicamente relación transitiva en el grafo de paquetes? |
+
+#### Precedencia y agregación de `lockfile_inventory_status` (unidad vs. repositorio)
+Todo reporte de 4A conserva el estado individual por unidad de manifiesto/ecosistema (`manifest_units`) y deriva el estado agregado del repositorio (`lockfile_inventory_status`) mediante **precedencia determinista**:
+1. **Por unidad de manifiesto:**
+   * `pinned_in_lockfile`: lockfile soportado en 4A v1 (`Cargo.lock`, `package-lock.json`, o `go.mod`+`go.sum` sin ambigüedad multiversión ni `go.work`) presente y parseado sin errores.
+   * `unsupported_lockfile_format`: manifiesto presente (p. ej. `package.json` con `yarn.lock`/`pnpm-lock.yaml`, o `pyproject.toml` con `poetry.lock`/`uv.lock`) cuyo lockfile reconocido queda fuera de 4A v1. **El motor debe seguir extrayendo las dependencias directas del manifiesto con `locked_version: null`**, sin ocultarlas.
+   * `partial_manifest_only`: lista parcial sin grafo transitivo completo o con resolución incompleta (p. ej. `requirements.txt`, `go.sum` con múltiples versiones no desambiguadas por `go.mod`, o workspace `go.work`).
+   * `manifest_only_unpinned`: manifiesto presente (`Cargo.toml`, `package.json`, `go.mod`) sin ningún lockfile asociado.
+   * `no_manifests_detected`: ausencia total de manifiestos o lockfiles reconocidos.
+2. **Agregación a nivel de repositorio:**
+   * `0` unidades detectadas → `no_manifests_detected`.
+   * Todas las unidades en `pinned_in_lockfile` → `pinned_in_lockfile`.
+   * Todas las unidades comparten el mismo estado no fijado (`unsupported_lockfile_format`, `partial_manifest_only` o `manifest_only_unpinned`) → ese estado.
+   * Combinación mixta entre ecosistemas/unidades (p. ej. `Cargo.lock` fijado + `package.json`/`yarn.lock` no soportado) → `partial_manifest_only`, conservando explícitamente el detalle por unidad y la lista `unsupported_lockfiles_detected`.
 
 ### 1.2 Dimensiones independientes de estado en 4B
 
@@ -27,15 +41,35 @@ Se prohíbe colapsar afectación, disponibilidad de parche y cobertura de consul
 
 | Dimensión | Valores canónicos | Qué responde |
 | :--- | :--- | :--- |
-| **1. Estado de afectación** (`vulnerability_status`) | `VULNERABLE` \| `POTENTIALLY_VULNERABLE` \| `NO_KNOWN_ADVISORY` \| `UNMAINTAINED` \| `UNKNOWN` | ¿La versión evaluada está afectada por un advisory conocido o carece de mantenimiento? |
+| **1. Estado de afectación** (`vulnerability_status`) | `VULNERABLE` \| `POTENTIALLY_VULNERABLE` \| `UNMAINTAINED` \| `NO_KNOWN_ADVISORY` \| `UNKNOWN` | ¿La versión evaluada está afectada por un advisory conocido o carece de mantenimiento? |
 | **2. Estado de corrección** (`fix_status`) | `PATCH_AVAILABLE` \| `NO_PATCH_PUBLISHED` \| `UNKNOWN` \| `NOT_APPLICABLE` | ¿Existe una versión corregida verificada en las fuentes consultadas? |
-| **3. Estado de consulta** (`query_status`) | `VERIFIED_COMPLETE` \| `PARTIAL_COVERAGE` \| `INCONCLUSIVE` \| `UNVERIFIED` \| `NOT_QUERIED` | ¿Qué cobertura efectiva tuvo la consulta hacia las fuentes autoritativas? |
+| **3. Estado de consulta** (`query_status`) | `VERIFIED_COMPLETE` \| `PARTIAL_COVERAGE` \| `INCONCLUSIVE` \| `UNVERIFIED` \| `NOT_QUERIED` | ¿Qué cobertura efectiva tuvo la consulta respecto a `sources_requested`? |
+
+#### Precedencia determinista para derivar `vulnerability_status` por paquete
+El reporte conserva el detalle por fuente en `source_results` / `findings` y deriva el `vulnerability_status` agregado del paquete según esta **precedencia estricta de arriba abajo** (el fallo de una fuente secundaria nunca degrada un hallazgo confirmado por otra fuente):
+1. **`VULNERABLE`:** al menos una fuente completada confirma un advisory de vulnerabilidad que afecta a `locked_version`.
+2. **`POTENTIALLY_VULNERABLE`:** ninguna fuente confirma `VULNERABLE`, pero al menos una fuente completada reporta exposición potencial o rango sin fijar.
+3. **`UNMAINTAINED`:** no aplica ningún advisory de vulnerabilidad y existe evidencia explícita de estado sin mantenimiento.
+4. **`NO_KNOWN_ADVISORY`:** al menos la fuente primaria de vulnerabilidades solicitada (`osv` u `offline_bundle`) completó sin error y no se encontraron advisories coincidentes.
+5. **`UNKNOWN`:** ninguna fuente primaria de vulnerabilidades pudo completarse (`query_status` en `INCONCLUSIVE`, `UNVERIFIED` o `NOT_QUERIED`).
+
+#### Definición y evidencia requerida para `UNMAINTAINED`
+`UNMAINTAINED` **nunca** se infiere heurísticamente por ausencia de commits, antigüedad del repositorio o tiempo transcurrido desde la última versión. Requiere un **registro explícito y citable** procedente de una fuente consultada o del lockfile:
+* Advisory informacional de tipo `unmaintained` / `unsound` en RustSec / OSV (p. ej. `RUSTSEC-2026-0543` en `database_specific` / `advisory`), **o**
+* Metadato explícito de deprecación del registro (campo `deprecated` en `package-lock.json` / registro npm, o estado explícito de archivo/abandono en el catálogo consultado).
+Cada clasificación `UNMAINTAINED` debe registrar `evidence_source`, `advisory_id` (si aplica) y `checked_at` (o `file_sha256` si proviene del lockfile local).
+
+#### Regla de cobertura de `query_status` (`sources_requested` vs `sources_completed`)
+`query_status` se evalúa **estrictamente respecto a `sources_requested`** (las fuentes solicitadas en esa invocación, p. ej. `["osv"]` o `["osv", "cisa_kev", "epss"]`), no respecto a todas las fuentes que el motor podría consultar:
+* **`NOT_QUERIED`:** `sources_requested` está vacío (ej. inventario offline 4A).
+* **`VERIFIED_COMPLETE`:** `sources_requested` no está vacío y `sources_completed == sources_requested` (si el usuario solicitó únicamente `["osv"]` y OSV respondió con éxito, `query_status` es `VERIFIED_COMPLETE`; las fuentes no solicitadas permanecen `NOT_QUERIED` en `source_results`).
+* **`PARTIAL_COVERAGE`:** `sources_completed` es no vacío pero subconjunto estricto de `sources_requested`, y al menos una fuente primaria de vulnerabilidades (`osv` u `offline_bundle`) completó con éxito.
+* **`INCONCLUSIVE`:** `sources_requested` no está vacío y `sources_completed` está vacío (o ninguna fuente primaria de vulnerabilidades completó).
 
 #### Combinaciones válidas y reglas de coherencia
-* Una versión afectada con parche publicado se expresa simultáneamente como `vulnerability_status: "VULNERABLE"` + `fix_status: "PATCH_AVAILABLE"` + `query_status: "VERIFIED_COMPLETE"` (o `"PARTIAL_COVERAGE"` si una fuente secundaria falló).
+* Una versión afectada por OSV con parche publicado mientras EPSS hizo timeout se expresa como `vulnerability_status: "VULNERABLE"` + `fix_status: "PATCH_AVAILABLE"` + `query_status: "PARTIAL_COVERAGE"`.
 * Un paquete sin mantenimiento sin CVE adicional se expresa como `vulnerability_status: "UNMAINTAINED"` + `fix_status: "NO_PATCH_PUBLISHED"` (o `"UNKNOWN"`) + `query_status: "VERIFIED_COMPLETE"`.
 * Si `vulnerability_status == "NO_KNOWN_ADVISORY"` y `query_status == "VERIFIED_COMPLETE"`, entonces `fix_status == "NOT_APPLICABLE"`.
-* Si una consulta falla por red o formato, `query_status` es `"INCONCLUSIVE"` o `"UNVERIFIED"` y `vulnerability_status` debe permanecer `"UNKNOWN"` (para la fuente fallida), **nunca** `"NO_KNOWN_ADVISORY"`.
 
 ### 1.3 Invariantes de rigor probatorio
 1. **Ausencia de hallazgos no equivale a seguridad:** `NO_KNOWN_ADVISORY` con `VERIFIED_COMPLETE` indica únicamente que no se encontraron advisories coincidentes en las fuentes y fecha consultadas (`checked_at`). Nunca debe presentarse como "libre de vulnerabilidades".
@@ -55,9 +89,9 @@ El objetivo de 4A es extraer un **inventario reproducible y 100% offline** desde
 | :--- | :--- | :--- | :--- | :--- |
 | **Primera implementación (4A v1)** | `crates.io` | `Cargo.lock` | `Cargo.toml` | Recorrer el grafo desde las raíces de `Cargo.toml` (`[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`) para derivar `dependency_kind`; si una transitiva es ambigua o inalcanzable desde las raíces, conservar `unknown`. |
 | **Primera implementación (4A v1)** | `npm` | `package-lock.json` | `package.json` | Usar `packages` / `dependencies` fijadas en `package-lock.json`; distinguir `dependencies` vs `devDependencies` desde `package.json`. |
-| **Primera implementación (4A v1)** | `Go` | `go.sum` | `go.mod` | **Cruzar `go.sum` con `go.mod`:** no presentar automáticamente todos los módulos históricos o de checksums de `go.sum` como dependencias actualmente resueltas; marcar como resueltas solo las coherentes con `go.mod` (`require` directo/indirecto). |
-| **Extensiones posteriores** | `npm` | `pnpm-lock.yaml`, `yarn.lock` | `package.json` | Fuera de 4A v1; si aparecen sin `package-lock.json`, reportar `unsupported_lockfile_format` + datos de manifiesto (`manifest_only_unpinned`). |
-| **Extensiones posteriores** | `PyPI` | `poetry.lock`, `uv.lock` | `pyproject.toml` | Fuera de 4A v1; hasta implementarse, reportar `unsupported_lockfile_format`. |
+| **Primera implementación (4A v1)** | `Go` | `go.sum` | `go.mod` | **Cruzar `go.sum` con `go.mod`:** extraer `require` directos e `// indirect` desde `go.mod`; aplicar `exclude` (nunca marcar pares excluidos como resueltos); para `replace` local (`=> ./ruta`), registrar `local_replace_path` sin versión externa; para `replace` de módulo (`=> mod vX`), usar el destino reemplazado. `go.sum` solo confirma checksums para pares de `go.mod`. Si un módulo tiene varias versiones en `go.sum` sin desambiguación en `go.mod`, o existe `go.work` (workspaces), conservar `locked_version: null` (`unknown` / `partial_manifest_only`) sin ejecutar `go`. |
+| **Extensiones posteriores** | `npm` | `pnpm-lock.yaml`, `yarn.lock` | `package.json` | Fuera de 4A v1; si aparecen sin `package-lock.json`, reportar `unsupported_lockfile_format` y **conservar las dependencias directas declaradas en `package.json`** (`locked_version: null`). |
+| **Extensiones posteriores** | `PyPI` | `poetry.lock`, `uv.lock` | `pyproject.toml` | Fuera de 4A v1; hasta implementarse, reportar `unsupported_lockfile_format` y conservar las dependencias directas de `pyproject.toml` cuando sean legibles (`locked_version: null`). |
 | **Parcial / No completo** | `PyPI` | `requirements.txt` | `pyproject.toml` (opcional) | **Nunca asumir que `requirements.txt` representa un lockfile completo** ni un grafo transitivo completo; si se lee en el futuro, etiquetarlo como `partial_manifest_only`. |
 
 ### 2.2 Correspondencia entre paquetes e imports por ecosistema
@@ -120,10 +154,11 @@ Las fuentes **OSV.dev** (`/v1/querybatch`), **CISA KEV** y **FIRST EPSS** (o un 
   * `error_or_limitation` (`null` si fue exitosa).
   * `data_received` (resumen/conteo de registros efectivamente obtenidos).
 * **Regla de veracidad:** nunca presentar una fuente como consultada si no se realizó efectivamente esa consulta (su estado obligatorio es `NOT_QUERIED`).
-* **Cobertura global (`query_status`):**
-  * `VERIFIED_COMPLETE`: todas las fuentes habilitadas respondieron sin error.
-  * `PARTIAL_COVERAGE`: al menos una fuente clave (p. ej. OSV) respondió con éxito, pero otra fuente (p. ej. EPSS o CISA KEV) falló o no se consultó; los hallazgos confirmados por las fuentes exitosas **permanecen disponibles**.
-  * `INCONCLUSIVE`: ninguna fuente autoritativa pudo completarse (ej. sin red y sin `advisory_bundle_path`).
+* **Cobertura global (`query_status`) respecto a `sources_requested` y `sources_completed`:**
+  * El reporte declara explícitamente `sources_requested` y `sources_completed`.
+  * `VERIFIED_COMPLETE`: `sources_requested` es no vacío y `sources_completed == sources_requested` (p. ej. si solo se solicitó `["osv"]` y respondió sin error).
+  * `PARTIAL_COVERAGE`: `sources_completed` es subconjunto estricto no vacío de `sources_requested` y al menos una fuente primaria (`osv` u `offline_bundle`) completó; los hallazgos confirmados por las fuentes exitosas **permanecen disponibles** con `vulnerability_status` derivado por la precedencia de la Sección 1.2.
+  * `INCONCLUSIVE`: ninguna fuente primaria de vulnerabilidades de `sources_requested` pudo completarse (ej. sin red y sin `advisory_bundle_path`).
 
 ### 3.3 Procedencia y reproducibilidad de advisories
 Cada hallazgo reportado en 4B debe incluir, cuando estén disponibles:
@@ -149,8 +184,9 @@ Cada hallazgo reportado en 4B debe incluir, cuando estén disponibles:
 ### Bloque 4A (Inventario offline)
 1. **`Cargo.lock` + `Cargo.toml`:** extrae versiones fijadas, deriva `dependency_kind` desde las raíces de `Cargo.toml` (`direct`, `dev`, `build`, `transitive`, o `unknown` si es ambigua), resuelve aliases `package = "..."` y mapea directas a `usage_sites` sin afirmar que `-` → `_` cubre todos los casos.
 2. **`package-lock.json` + `package.json`:** extrae versiones fijadas, distingue `dependencies` vs `devDependencies`, y normaliza subrutas y paquetes scoped (`@scope/pkg/subpath` → `@scope/pkg`).
-3. **`go.mod` + `go.sum`:** cruza ambos archivos para no presentar entradas históricas/huérfanas de `go.sum` como dependencias resueltas y resuelve imports mediante el prefijo de módulo de `go.mod`.
-4. **Cero red y cero regresión:** `0` peticiones externas y todas las pruebas de Etapas 1–3 siguen pasando.
+3. **`go.mod` + `go.sum` (+ `go.work`):** cruza `go.mod` y `go.sum` distinguiendo `direct` vs `// indirect`, respeta `exclude` y `replace`, evita presentar entradas huérfanas de `go.sum` como resueltas, deja como `unknown`/`partial_manifest_only` las versiones múltiples sin desambiguar o proyectos con `go.work`, y resuelve imports mediante el prefijo de módulo de `go.mod`.
+4. **Lockfiles no soportados y mixtos:** en repos con `package.json` + `yarn.lock` (o `Cargo.lock` + `yarn.lock`), preserva el estado por unidad (`unsupported_lockfile_format`), extrae las dependencias directas del manifiesto (`locked_version: null`) y agrega el repositorio según la tabla de precedencia de la Sección 1.1.
+5. **Cero red y cero regresión:** `0` peticiones externas y todas las pruebas de Etapas 1–3 siguen pasando.
 
 ### Bloque 4B (Inteligencia de advisories opt-in)
 1. **Opt-in estricto y cliente mínimo:** `profile_init` / `expand_context` realizan `0` peticiones externas; la auditoría de `Cargo.lock` tras integrar el cliente HTTP confirma ausencia de `tokio` y `openssl-sys`, usando únicamente `rustls` con timeouts y límite de tamaño.
