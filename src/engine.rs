@@ -1,4 +1,4 @@
-use crate::blocks::{extract_file_blocks, FileBlocksReport};
+use crate::blocks::{extract_file_blocks, extract_file_blocks_from_bytes, FileBlocksReport};
 use crate::git_util::{current_git_ref, sha256_file, sha256_line_range};
 use crate::models::{
     BlockSpec, DiscrepancyInput, EvidenceInput, NextStep, RelationInput, StorageMode, ToolEnvelope,
@@ -14,10 +14,19 @@ use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
 
 const AST_MEM_CACHE_MAX_ENTRIES: usize = 2048;
+const AST_MEM_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+struct CacheEntry {
+    sha: String,
+    report: FileBlocksReport,
+    approx_bytes: usize,
+    last_tick: u64,
+}
 
 struct AstMemCache {
-    entries: HashMap<(String, String), (String, FileBlocksReport, u64)>,
+    entries: HashMap<(String, String), CacheEntry>,
     lru_order: VecDeque<((String, String), u64)>,
+    total_bytes: usize,
     tick: u64,
 }
 
@@ -26,9 +35,131 @@ impl AstMemCache {
         Self {
             entries: HashMap::new(),
             lru_order: VecDeque::new(),
+            total_bytes: 0,
             tick: 0,
         }
     }
+
+    fn remove_key(&mut self, key: &(String, String)) {
+        if let Some(old) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.approx_bytes);
+        }
+    }
+
+    fn compact_lru_if_needed(&mut self) {
+        let limit = self.entries.len().saturating_mul(2).max(64);
+        if self.lru_order.len() <= limit {
+            return;
+        }
+        let mut live: Vec<((String, String), u64)> = self
+            .entries
+            .iter()
+            .map(|(k, v)| (k.clone(), v.last_tick))
+            .collect();
+        live.sort_by_key(|(_, t)| *t);
+        self.lru_order = live.into_iter().collect();
+    }
+
+    fn get_if_fresh(&mut self, key: &(String, String), sha: &str) -> Option<FileBlocksReport> {
+        let is_match = self
+            .entries
+            .get(key)
+            .is_some_and(|e| e.sha == sha);
+        if !is_match {
+            return None;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let t = self.tick;
+        let rep = {
+            let entry = self.entries.get_mut(key)?;
+            entry.last_tick = t;
+            entry.report.clone()
+        };
+        self.lru_order.push_back((key.clone(), t));
+        self.compact_lru_if_needed();
+        Some(rep)
+    }
+
+    fn insert_bounded(
+        &mut self,
+        key: (String, String),
+        sha: String,
+        report: FileBlocksReport,
+        approx_bytes: usize,
+        max_entries: usize,
+        max_bytes: usize,
+    ) {
+        if approx_bytes > max_bytes || max_entries == 0 {
+            self.remove_key(&key);
+            return;
+        }
+        self.remove_key(&key);
+        self.tick = self.tick.wrapping_add(1);
+        let t = self.tick;
+        self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
+        self.entries.insert(
+            key.clone(),
+            CacheEntry {
+                sha,
+                report,
+                approx_bytes,
+                last_tick: t,
+            },
+        );
+        self.lru_order.push_back((key, t));
+
+        while self.entries.len() > max_entries || self.total_bytes > max_bytes {
+            let Some((old_k, old_t)) = self.lru_order.pop_front() else {
+                break;
+            };
+            if self.entries.get(&old_k).is_some_and(|e| e.last_tick == old_t) {
+                self.remove_key(&old_k);
+            }
+        }
+        self.compact_lru_if_needed();
+    }
+}
+
+fn estimate_report_bytes(rep: &FileBlocksReport) -> usize {
+    let mut bytes = std::mem::size_of::<FileBlocksReport>()
+        + rep.analyzer.capacity()
+        + rep.file_path.capacity()
+        + rep.file_sha256.capacity()
+        + rep.reference_extraction_status.capacity();
+    for b in &rep.blocks {
+        bytes += std::mem::size_of::<crate::blocks::ExtractedBlock>()
+            + b.symbol.capacity()
+            + b.symbol_identity.capacity()
+            + b.kind.capacity()
+            + b.node_type.capacity()
+            + b.parent_symbol.as_ref().map_or(0, |s| s.capacity())
+            + b.visibility.as_ref().map_or(0, |s| s.capacity())
+            + b.block_sha256.capacity()
+            + b.signature.capacity();
+    }
+    for sr in &rep.static_references {
+        bytes += std::mem::size_of::<crate::ast::StaticReference>()
+            + sr.from_ref.capacity()
+            + sr.to_ref.capacity()
+            + sr.epistemic_origin.capacity()
+            + sr.semantic_type.capacity()
+            + sr.resolution_status.capacity()
+            + sr.target_identity.as_ref().map_or(0, |s| s.capacity());
+        for ib in &sr.import_bindings {
+            bytes += std::mem::size_of::<crate::ast::ImportBinding>()
+                + ib.imported_name.capacity()
+                + ib.local_alias.capacity();
+        }
+    }
+    for u in &rep.unresolved_items {
+        bytes += std::mem::size_of::<crate::ast::UnresolvedItem>()
+            + u.category.capacity()
+            + u.detail.capacity();
+    }
+    for s in &rep.unresolved {
+        bytes += std::mem::size_of::<String>() + s.capacity();
+    }
+    bytes
 }
 
 fn ast_mem_cache() -> &'static Mutex<AstMemCache> {
@@ -47,18 +178,13 @@ fn ast_cache_key(repo_root: &Path, rel_path: &str) -> (String, String) {
 }
 
 fn extract_file_blocks_cached(repo_root: &Path, rel_path: &str) -> Result<FileBlocksReport, String> {
-    if std::env::var("EXP_B_CACHE_MODE").ok().as_deref() == Some("none") {
-        return extract_file_blocks(repo_root, rel_path);
-    }
-
-    let audit_stats = std::env::var("EXP_B_AUDIT_STATS").ok().as_deref() == Some("1");
     let key = ast_cache_key(repo_root, rel_path);
 
     let full = match crate::git_util::resolve_safe_read_path(repo_root, rel_path) {
         Ok(p) => p,
         Err(e) => {
             if let Ok(mut guard) = ast_mem_cache().lock() {
-                guard.entries.remove(&key);
+                guard.remove_key(&key);
             }
             return Err(e);
         }
@@ -66,69 +192,34 @@ fn extract_file_blocks_cached(repo_root: &Path, rel_path: &str) -> Result<FileBl
 
     let bytes = match std::fs::read(&full) {
         Ok(b) => b,
-        Err(_) => {
+        Err(e) => {
             if let Ok(mut guard) = ast_mem_cache().lock() {
-                guard.entries.remove(&key);
+                guard.remove_key(&key);
             }
-            if audit_stats {
-                eprintln!("EXP_B_STAT:read_err:{}", key.1);
-            }
-            return extract_file_blocks(repo_root, rel_path);
+            return Err(format!("Failed to read {}: {}", rel_path, e));
         }
     };
     let sha = crate::git_util::sha256_bytes(&bytes);
 
     if let Ok(mut guard) = ast_mem_cache().lock() {
-        let hit_rep = guard
-            .entries
-            .get(&key)
-            .and_then(|(csha, rep, _)| if *csha == sha { Some(rep.clone()) } else { None });
-        if let Some(rep) = hit_rep {
-            guard.tick = guard.tick.wrapping_add(1);
-            let t = guard.tick;
-            if let Some(entry) = guard.entries.get_mut(&key) {
-                entry.2 = t;
-            }
-            guard.lru_order.push_back((key.clone(), t));
-            if audit_stats {
-                eprintln!("EXP_B_STAT:hit:{}", key.1);
-            }
+        if let Some(rep) = guard.get_if_fresh(&key, &sha) {
             return Ok(rep);
         }
     }
 
-    let res = extract_file_blocks(repo_root, rel_path);
-    match res {
-        Ok(rep) => {
-            if let Ok(mut guard) = ast_mem_cache().lock() {
-                guard.tick = guard.tick.wrapping_add(1);
-                let t = guard.tick;
-                guard
-                    .entries
-                    .insert(key.clone(), (rep.file_sha256.clone(), rep.clone(), t));
-                guard.lru_order.push_back((key.clone(), t));
-                while guard.entries.len() > AST_MEM_CACHE_MAX_ENTRIES {
-                    if let Some((old_k, old_t)) = guard.lru_order.pop_front() {
-                        if guard.entries.get(&old_k).map(|e| e.2) == Some(old_t) {
-                            guard.entries.remove(&old_k);
-                        }
-                    } else {
-                        break;
-                    }
-                }
-            }
-            if audit_stats {
-                eprintln!("EXP_B_STAT:miss:{}", key.1);
-            }
-            Ok(rep)
-        }
-        Err(e) => {
-            if let Ok(mut guard) = ast_mem_cache().lock() {
-                guard.entries.remove(&key);
-            }
-            Err(e)
-        }
+    let rep = extract_file_blocks_from_bytes(rel_path, &bytes, sha.clone());
+    let approx_bytes = estimate_report_bytes(&rep);
+    if let Ok(mut guard) = ast_mem_cache().lock() {
+        guard.insert_bounded(
+            key,
+            sha,
+            rep.clone(),
+            approx_bytes,
+            AST_MEM_CACHE_MAX_ENTRIES,
+            AST_MEM_CACHE_MAX_BYTES,
+        );
     }
+    Ok(rep)
 }
 
 pub fn tool_definitions() -> Value {
@@ -1810,4 +1901,129 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
         warnings: out_warnings,
     })
 }
+
+#[cfg(test)]
+mod ast_cache_tests {
+    use super::*;
+    use crate::git_util::sha256_bytes;
+
+    fn dummy_report(path: &str, bytes: &[u8]) -> FileBlocksReport {
+        let sha = sha256_bytes(bytes);
+        extract_file_blocks_from_bytes(path, bytes, sha)
+    }
+
+    #[test]
+    fn lru_order_stays_bounded_under_repeated_hits() {
+        let mut cache = AstMemCache::new();
+        for i in 0..10 {
+            let path = format!("src/f{}.ts", i);
+            let src = format!("export function fn{}() {{ return {}; }}", i, i);
+            let rep = dummy_report(&path, src.as_bytes());
+            let approx = estimate_report_bytes(&rep);
+            cache.insert_bounded(
+                ("/tmp/repo_lru".to_string(), path),
+                rep.file_sha256.clone(),
+                rep,
+                approx,
+                2048,
+                32 * 1024 * 1024,
+            );
+        }
+        assert_eq!(cache.entries.len(), 10);
+
+        for round in 0..2000 {
+            let idx = round % 10;
+            let path = format!("src/f{}.ts", idx);
+            let src = format!("export function fn{}() {{ return {}; }}", idx, idx);
+            let sha = sha256_bytes(src.as_bytes());
+            let hit = cache.get_if_fresh(&("/tmp/repo_lru".to_string(), path), &sha);
+            assert!(hit.is_some());
+        }
+
+        assert_eq!(cache.entries.len(), 10);
+        assert!(
+            cache.lru_order.len() <= 64,
+            "lru_order must compact and stay bounded, got {}",
+            cache.lru_order.len()
+        );
+    }
+
+    #[test]
+    fn byte_budget_evicts_lru_entries() {
+        let mut cache = AstMemCache::new();
+        let rep0 = dummy_report("src/f0.ts", b"export function f0() { return 0; }");
+        let sz0 = estimate_report_bytes(&rep0);
+        let rep1 = dummy_report("src/f1.ts", b"export function f1() { return 1; }");
+        let sz1 = estimate_report_bytes(&rep1);
+        let rep2 = dummy_report("src/f2.ts", b"export function f2() { return 2; }");
+        let sz2 = estimate_report_bytes(&rep2);
+
+        let budget = sz0 + sz1;
+        cache.insert_bounded(
+            ("/tmp/repo_bytes".to_string(), "src/f0.ts".to_string()),
+            rep0.file_sha256.clone(),
+            rep0.clone(),
+            sz0,
+            100,
+            budget,
+        );
+        cache.insert_bounded(
+            ("/tmp/repo_bytes".to_string(), "src/f1.ts".to_string()),
+            rep1.file_sha256.clone(),
+            rep1.clone(),
+            sz1,
+            100,
+            budget,
+        );
+        // Touch f0 so f1 becomes the least recently used
+        assert!(cache
+            .get_if_fresh(
+                &("/tmp/repo_bytes".to_string(), "src/f0.ts".to_string()),
+                &rep0.file_sha256
+            )
+            .is_some());
+
+        // Inserting f2 must evict f1 (LRU) while keeping f0 and total_bytes <= budget
+        cache.insert_bounded(
+            ("/tmp/repo_bytes".to_string(), "src/f2.ts".to_string()),
+            rep2.file_sha256.clone(),
+            rep2,
+            sz2,
+            100,
+            budget,
+        );
+
+        assert!(cache.total_bytes <= budget);
+        assert!(cache
+            .entries
+            .contains_key(&("/tmp/repo_bytes".to_string(), "src/f0.ts".to_string())));
+        assert!(!cache
+            .entries
+            .contains_key(&("/tmp/repo_bytes".to_string(), "src/f1.ts".to_string())));
+        assert!(cache
+            .entries
+            .contains_key(&("/tmp/repo_bytes".to_string(), "src/f2.ts".to_string())));
+    }
+
+    #[test]
+    fn single_read_hash_matches_parsed_bytes_and_invalidates_on_change() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let src_dir = dir.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let file = src_dir.join("mod.ts");
+
+        let v1 = b"export function v1(): number { return 1; }\n";
+        std::fs::write(&file, v1).unwrap();
+        let rep1 = extract_file_blocks_cached(dir.path(), "src/mod.ts").unwrap();
+        assert_eq!(rep1.file_sha256, sha256_bytes(v1));
+        assert_eq!(rep1.blocks[0].symbol, "v1");
+
+        let v2 = b"export function v2(): number { return 2; }\n";
+        std::fs::write(&file, v2).unwrap();
+        let rep2 = extract_file_blocks_cached(dir.path(), "src/mod.ts").unwrap();
+        assert_eq!(rep2.file_sha256, sha256_bytes(v2));
+        assert_eq!(rep2.blocks[0].symbol, "v2");
+    }
+}
+
 

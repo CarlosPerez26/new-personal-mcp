@@ -106,12 +106,19 @@ pub fn extract_file_blocks(repo_root: &Path, rel_path: &str) -> Result<FileBlock
     let raw_bytes = fs::read(&full)
         .map_err(|e| format!("Failed to read {}: {}", rel_path, e))?;
     let file_sha256 = sha256_bytes(&raw_bytes);
+    Ok(extract_file_blocks_from_bytes(rel_path, &raw_bytes, file_sha256))
+}
 
-    let content = match std::str::from_utf8(&raw_bytes) {
+pub fn extract_file_blocks_from_bytes(
+    rel_path: &str,
+    raw_bytes: &[u8],
+    file_sha256: String,
+) -> FileBlocksReport {
+    let content = match std::str::from_utf8(raw_bytes) {
         Ok(s) => s,
         Err(_) => {
             let msg = format!("Archivo binario o no-UTF8 omitido: {}", rel_path);
-            return Ok(FileBlocksReport {
+            return FileBlocksReport {
                 analyzer: "binary_skip_v1".to_string(),
                 file_path: rel_path.to_string(),
                 file_sha256,
@@ -127,7 +134,7 @@ pub fn extract_file_blocks(repo_root: &Path, rel_path: &str) -> Result<FileBlock
                 }],
                 coverage: None,
                 unresolved: vec![msg],
-            });
+            };
         }
     };
 
@@ -175,7 +182,7 @@ pub fn extract_file_blocks(repo_root: &Path, rel_path: &str) -> Result<FileBlock
             let ref_status =
                 derive_reference_extraction_status(Some(&coverage), &static_refs, &unresolved_items);
 
-            return Ok(FileBlocksReport {
+            return FileBlocksReport {
                 analyzer: coverage.metadata.analyzer_id.clone(),
                 file_path: rel_path.to_string(),
                 file_sha256,
@@ -186,7 +193,7 @@ pub fn extract_file_blocks(repo_root: &Path, rel_path: &str) -> Result<FileBlock
                 unresolved_items,
                 coverage: Some(coverage),
                 unresolved,
-            });
+            };
         }
     }
 
@@ -237,7 +244,7 @@ pub fn extract_file_blocks(repo_root: &Path, rel_path: &str) -> Result<FileBlock
         })
         .collect();
 
-    Ok(FileBlocksReport {
+    FileBlocksReport {
         analyzer: "block_extractor_v1".to_string(),
         file_path: rel_path.to_string(),
         file_sha256,
@@ -248,7 +255,7 @@ pub fn extract_file_blocks(repo_root: &Path, rel_path: &str) -> Result<FileBlock
         unresolved_items,
         coverage: None,
         unresolved,
-    })
+    }
 }
 
 fn make_block(lines: &[&str], symbol: &str, kind: &str, start: usize, end: usize) -> ExtractedBlock {
