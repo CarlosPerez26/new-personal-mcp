@@ -5587,6 +5587,84 @@ fn stage3c_static_references_normalize_multiline_chains_and_filter_builtins() {
     );
 }
 
+#[test]
+fn stage3c_utf8_truncation_local_builtin_shadowing_and_homonymous_scopes() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("package.json"),
+        "{\n  \"name\": \"s3c-edge\",\n  \"version\": \"0.1.0\"\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/errors.ts"),
+        "export class Map {\n  setItem(k: string): void {}\n}\nexport function Date(): string {\n  return 'custom-date';\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/db.ts"),
+        "export class StudioDatabase {\n  createTable(name: string): void {}\n}\n",
+    )
+    .unwrap();
+    // 1. UTF-8 multibyte identifier > 80 bytes in chained call (76 ASCII + 'ááá' so byte 77 splits 'á')
+    // 2. Imported Map and Date shadowing globals, plus local Error() shadowing global Error
+    // 3. Homonymous `const db` in two separate functions (conservative file-wide limit)
+    fs::write(
+        repo.join("src/app.ts"),
+        "import { Map, Date } from './errors.ts';\nimport { StudioDatabase } from './db.ts';\nfunction Error(msg: string): string { return msg; }\nexport function runEdge(): void {\n  const longObj = { aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaááá: () => {} };\n  longObj.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaááá();\n  const m = new Map();\n  Date();\n  Error('local');\n  console.log(m);\n}\nexport function scopeOne(): void {\n  const db = new StudioDatabase();\n  db.createTable('one');\n}\nexport function scopeTwo(): void {\n  const db = new StudioDatabase();\n  db.createTable('two');\n}\n",
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    // Must not panic on UTF-8 boundary and must preserve shadowed Map, Date, Error while filtering console.log
+    let insp = dispatch_tool(
+        "inspect_blocks",
+        &json!({ "repo_path": repo_str, "file_path": "src/app.ts" }),
+    )
+    .unwrap();
+    let refs = insp.data["files"][0]["static_references"]
+        .as_array()
+        .unwrap();
+
+    assert!(
+        refs.iter().any(|r| r["to_ref"].as_str() == Some("Map") && r["semantic_type"].as_str() == Some("instantiates")),
+        "imported Map shadowing global Map must not be filtered"
+    );
+    assert!(
+        refs.iter().any(|r| r["to_ref"].as_str() == Some("Date") && r["semantic_type"].as_str() == Some("calls")),
+        "imported Date shadowing global Date must not be filtered"
+    );
+    assert!(
+        refs.iter().any(|r| r["to_ref"].as_str() == Some("Error") && r["semantic_type"].as_str() == Some("calls")),
+        "local Error shadowing global Error must not be filtered"
+    );
+    assert!(
+        !refs.iter().any(|r| r["to_ref"].as_str() == Some("console.log")),
+        "unshadowed global console.log must still be filtered"
+    );
+
+    // Conservative homonymous-scope behavior: two `const db` in same file remain unresolved
+    let exp_meth = dispatch_tool(
+        "expand_context",
+        &json!({
+            "repo_path": repo_str,
+            "target": "src/db.ts::StudioDatabase.createTable#method",
+            "direction": "incoming",
+            "depth": 1
+        }),
+    )
+    .unwrap();
+    let meth_edges = exp_meth.data["relations"].as_array().unwrap();
+    assert!(
+        meth_edges.is_empty(),
+        "conservative file-wide reassignment/homonym check leaves duplicate `db` declarations unresolved"
+    );
+}
+
+
 
 
 

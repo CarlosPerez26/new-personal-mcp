@@ -1001,7 +1001,7 @@ fn walk_ts_refs(
         "new_expression" => {
             if let Some(ctor) = node.child_by_field_name("constructor") {
                 let target = normalize_ts_callee(ctor, source);
-                if !target.is_empty() && !is_ts_builtin_call(&target) {
+                if !target.is_empty() && !is_ts_builtin_call(&target, units, refs) {
                     let from = enclosing_identity(node, units, rel_path);
                     let (res_status, tid) = resolve_target_identity(&target, units);
                     if dedup.insert((from.clone(), target.clone(), "instantiates".into())) {
@@ -1060,7 +1060,7 @@ fn walk_ts_refs(
         "call_expression" => {
             if let Some(func) = node.child_by_field_name("function") {
                 let target = normalize_ts_callee(func, source);
-                if !target.is_empty() && !is_ts_builtin_call(&target) {
+                if !target.is_empty() && !is_ts_builtin_call(&target, units, refs) {
                     let from = enclosing_identity(node, units, rel_path);
                     let (res_status, tid) = resolve_target_identity(&target, units);
                     if dedup.insert((from.clone(), target.clone(), "calls".into())) {
@@ -1118,15 +1118,31 @@ fn normalize_ts_callee(node: Node, source: &str) -> String {
             .collect::<Vec<_>>()
             .join(" "),
     };
-    if raw.len() > 80 {
-        format!("{}...", &raw[..77])
+    if raw.chars().count() > 80 {
+        let prefix: String = raw.chars().take(77).collect();
+        format!("{}...", prefix)
     } else {
         raw
     }
 }
 
-fn is_ts_builtin_call(target: &str) -> bool {
+fn is_ts_builtin_call(
+    target: &str,
+    units: &[NormalizedUnit],
+    refs: &[StaticReference],
+) -> bool {
     let root = target.split(&['.', '('][..]).next().unwrap_or(target);
+    let is_local_symbol = units
+        .iter()
+        .any(|u| u.symbol == root || u.symbol.split('.').next() == Some(root));
+    let is_imported_symbol = refs.iter().any(|r| {
+        r.semantic_type == "imports"
+            && r.import_bindings.iter().any(|b| b.local_alias == root)
+    });
+    if is_local_symbol || is_imported_symbol {
+        return false;
+    }
+
     matches!(
         root,
         "console"
@@ -1166,6 +1182,12 @@ fn is_ts_builtin_call(target: &str) -> bool {
     ) || matches!(target, "process.exit" | "process.cwd" | "process.nextTick")
 }
 
+/// Comprobación conservadora a nivel de archivo completo (sin análisis de scopes) para detectar
+/// reasignaciones o múltiples declaraciones de un identificador de instancia (`var_name`).
+///
+/// Límite conocido: si dos ámbitos distintos dentro del mismo archivo declaran una variable
+/// homónima (p. ej. `const db = new ...` en dos funciones), `decl_count > 1` hace que ambas
+/// permanezcan sin resolver para evitar falsos positivos entre instancias.
 fn is_ts_reassigned_in_file(declarator: Node, source: &str, var_name: &str) -> bool {
     let mut root = declarator;
     while let Some(p) = root.parent() {
