@@ -7061,6 +7061,144 @@ fn stage4a_red_h4_workspace_repeated_dep_keeps_consistent_base_dir() {
     );
 }
 
+#[test]
+fn stage4a_red_h4b_workspace_repeated_dep_preserves_all_member_declarations() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("crates/m1/local_lib_one/src")).unwrap();
+    fs::create_dir_all(repo.join("crates/m2/local_lib_two/src")).unwrap();
+    fs::create_dir_all(repo.join("crates/m1/src")).unwrap();
+    fs::create_dir_all(repo.join("crates/m2/src")).unwrap();
+
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/m1\", \"crates/m2\"]\n",
+    )
+    .unwrap();
+    let m1_toml = "[package]\nname = \"m1\"\nversion = \"0.1.0\"\n[dependencies]\nshared_local = { path = \"local_lib_one\" }\n";
+    let m2_toml = "[package]\nname = \"m2\"\nversion = \"0.1.0\"\n\n[dependencies]\nshared_local = { path = \"local_lib_two\" }\n";
+    fs::write(repo.join("crates/m1/Cargo.toml"), m1_toml).unwrap();
+    fs::write(repo.join("crates/m2/Cargo.toml"), m2_toml).unwrap();
+
+    fs::write(
+        repo.join("crates/m1/local_lib_one/Cargo.toml"),
+        "[package]\nname = \"shared_local\"\nversion = \"0.1.0\"\n[lib]\nname = \"lib_one_mod\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("crates/m1/local_lib_one/src/lib.rs"), "pub fn one() {}\n").unwrap();
+    fs::write(
+        repo.join("crates/m2/local_lib_two/Cargo.toml"),
+        "[package]\nname = \"shared_local\"\nversion = \"0.1.0\"\n[lib]\nname = \"lib_two_mod\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("crates/m2/local_lib_two/src/lib.rs"), "pub fn two() {}\n").unwrap();
+
+    fs::write(repo.join("crates/m1/src/lib.rs"), "use lib_one_mod::one;\npub fn call() { one(); }\n").unwrap();
+    fs::write(repo.join("crates/m2/src/lib.rs"), "pub fn unused() {}\n").unwrap();
+    fs::write(
+        repo.join("Cargo.lock"),
+        "version = 3\n\n[[package]]\nname = \"m1\"\nversion = \"0.1.0\"\ndependencies = [\n \"shared_local\",\n]\n\n[[package]]\nname = \"m2\"\nversion = \"0.1.0\"\ndependencies = [\n \"shared_local\",\n]\n\n[[package]]\nname = \"shared_local\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let out = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+
+    let deps = out.data["dependencies"].as_array().unwrap();
+    let pinned_shared: Vec<&serde_json::Value> = deps
+        .iter()
+        .filter(|d| d["name"] == "shared_local" && d["lockfile_inventory_status"] == "pinned_in_lockfile")
+        .collect();
+    assert_eq!(
+        pinned_shared.len(),
+        2,
+        "both m1 and m2 declarations of shared_local must be preserved in workspace lockfile unit: {:?}",
+        pinned_shared
+    );
+
+    let m1_dep = pinned_shared
+        .iter()
+        .find(|d| d["declared_in"] == "crates/m1/Cargo.toml")
+        .expect("m1 declaration must be present");
+    assert_eq!(m1_dep["declared_line"], 5);
+    assert_eq!(m1_dep["usage_reachability_status"], "direct_import_observed");
+
+    let m2_dep = pinned_shared
+        .iter()
+        .find(|d| d["declared_in"] == "crates/m2/Cargo.toml")
+        .expect("m2 declaration must be present");
+    assert_eq!(m2_dep["declared_line"], 6);
+    assert_eq!(m2_dep["usage_reachability_status"], "no_static_import_observed");
+}
+
+#[test]
+fn stage4a_red_h1b_workspace_package_version_inheritance_vs_external_crate() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("crates/foo/src")).unwrap();
+    fs::create_dir_all(repo.join("crates/unver/src")).unwrap();
+    fs::create_dir_all(repo.join("crates/consumer/src")).unwrap();
+
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/foo\", \"crates/unver\", \"crates/consumer\"]\n\n[workspace.package]\nversion = \"1.5.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("crates/foo/Cargo.toml"),
+        "[package]\nname = \"foo\"\nversion.workspace = true\n",
+    )
+    .unwrap();
+    fs::write(repo.join("crates/foo/src/lib.rs"), "pub fn local_foo() {}\n").unwrap();
+
+    // Member without a resolvable version (no version field at all)
+    fs::write(
+        repo.join("crates/unver/Cargo.toml"),
+        "[package]\nname = \"unver\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("crates/unver/src/lib.rs"), "pub fn local_unver() {}\n").unwrap();
+
+    fs::write(
+        repo.join("crates/consumer/Cargo.toml"),
+        "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\n[dependencies]\nfoo = \"2.0\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("crates/consumer/src/lib.rs"), "use foo::ext;\npub fn run() { ext(); }\n").unwrap();
+
+    fs::write(
+        repo.join("Cargo.lock"),
+        "version = 3\n\n[[package]]\nname = \"foo\"\nversion = \"1.5.0\"\n\n[[package]]\nname = \"foo\"\nversion = \"2.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"unver\"\nversion = \"0.9.9\"\n\n[[package]]\nname = \"consumer\"\nversion = \"0.1.0\"\ndependencies = [\n \"foo 2.0.0\",\n]\n",
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let out = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+
+    let deps = out.data["dependencies"].as_array().unwrap();
+    // 1. Local foo@1.5.0 (resolved via version.workspace = true) must be excluded as workspace member
+    assert!(
+        !deps.iter().any(|d| d["name"] == "foo" && d["resolved_version"] == "1.5.0"),
+        "workspace member foo@1.5.0 (inherited version) must be excluded: {:?}",
+        deps
+    );
+    // 2. External foo@2.0.0 must be preserved as direct
+    assert!(
+        deps.iter().any(|d| d["name"] == "foo" && d["resolved_version"] == "2.0.0" && d["dependency_kind"] == "direct"),
+        "external foo@2.0.0 must be preserved: {:?}",
+        deps
+    );
+    // 3. unver@0.9.9 has no resolvable workspace member version, so must NOT be excluded by name alone
+    assert!(
+        deps.iter().any(|d| d["name"] == "unver" && d["resolved_version"] == "0.9.9"),
+        "package unver@0.9.9 must NOT be excluded by name-only fallback when member version is unknown: {:?}",
+        deps
+    );
+}
+
+
 
 
 

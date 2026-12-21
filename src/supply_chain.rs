@@ -253,8 +253,9 @@ struct CargoManifestData {
     package_version: Option<String>,
     lib_name: Option<String>,
     workspace_members: Vec<String>,
+    workspace_package_version: Option<String>,
     workspace_deps: HashMap<String, (Option<String>, Option<String>, Option<String>)>,
-    deps: BTreeMap<String, CargoDepSpec>,
+    deps: BTreeMap<String, Vec<CargoDepSpec>>,
 }
 
 fn parse_cargo_dep_table(
@@ -265,23 +266,24 @@ fn parse_cargo_dep_table(
     base_dir: &Path,
     manifest_file: &str,
     manifest_sha256: &str,
-    out: &mut BTreeMap<String, CargoDepSpec>,
+    out: &mut BTreeMap<String, Vec<CargoDepSpec>>,
 ) {
     for (key, val) in tbl {
         let line = find_key_line(raw_text, key);
         match val {
             toml::Value::String(ver) => {
-                let entry = out.entry(key.clone()).or_insert_with(|| CargoDepSpec {
+                let mut import_names = BTreeSet::new();
+                import_names.insert(key.replace('-', "_"));
+                out.entry(key.clone()).or_default().push(CargoDepSpec {
                     declared_req: Some(ver.clone()),
                     kind: kind.to_string(),
-                    import_names: BTreeSet::new(),
+                    import_names,
                     local_path: None,
                     base_dir: base_dir.to_path_buf(),
                     manifest_file: manifest_file.to_string(),
                     manifest_sha256: manifest_sha256.to_string(),
                     line,
                 });
-                entry.import_names.insert(key.replace('-', "_"));
             }
             toml::Value::Table(t) => {
                 let is_ws = t.get("workspace").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -303,28 +305,24 @@ fn parse_cargo_dep_table(
                     .map(|s| s.to_string())
                     .or_else(|| ws_info.and_then(|w| w.2.clone()));
 
-                let entry = out.entry(real_pkg.clone()).or_insert_with(|| CargoDepSpec {
-                    declared_req: req.clone(),
+                let mut import_names = BTreeSet::new();
+                if t.contains_key("package") || ws_info.and_then(|w| w.1.as_ref()).is_some() {
+                    import_names.insert(key.replace('-', "_"));
+                    import_names.insert(key.clone());
+                } else {
+                    import_names.insert(real_pkg.replace('-', "_"));
+                }
+
+                out.entry(real_pkg.clone()).or_default().push(CargoDepSpec {
+                    declared_req: req,
                     kind: kind.to_string(),
-                    import_names: BTreeSet::new(),
-                    local_path: local_path.clone(),
+                    import_names,
+                    local_path,
                     base_dir: base_dir.to_path_buf(),
                     manifest_file: manifest_file.to_string(),
                     manifest_sha256: manifest_sha256.to_string(),
                     line,
                 });
-                if entry.declared_req.is_none() {
-                    entry.declared_req = req;
-                }
-                if entry.local_path.is_none() {
-                    entry.local_path = local_path;
-                }
-                if t.contains_key("package") || ws_info.and_then(|w| w.1.as_ref()).is_some() {
-                    entry.import_names.insert(key.replace('-', "_"));
-                    entry.import_names.insert(key.clone());
-                } else {
-                    entry.import_names.insert(real_pkg.replace('-', "_"));
-                }
             }
             _ => {}
         }
@@ -337,6 +335,7 @@ fn parse_cargo_toml(
     manifest_file: &str,
     manifest_sha256: &str,
     inherited_ws_deps: Option<&HashMap<String, (Option<String>, Option<String>, Option<String>)>>,
+    inherited_ws_pkg_version: Option<&str>,
 ) -> Result<CargoManifestData, String> {
     let val: toml::Value =
         toml::from_str(content).map_err(|e| format!("TOML inválido en Cargo.toml: {}", e))?;
@@ -345,14 +344,6 @@ fn parse_cargo_toml(
         .ok_or_else(|| "Cargo.toml no es una tabla TOML válida".to_string())?;
 
     let mut data = CargoManifestData::default();
-    if let Some(pkg) = root.get("package").and_then(|v| v.as_table()) {
-        data.package_name = pkg.get("name").and_then(|v| v.as_str()).map(|s| s.to_string());
-        data.package_version = pkg.get("version").and_then(|v| v.as_str()).map(|s| s.to_string());
-    }
-    if let Some(lib) = root.get("lib").and_then(|v| v.as_table()) {
-        data.lib_name = lib.get("name").and_then(|v| v.as_str()).map(|s| s.to_string());
-    }
-
     if let Some(ws) = root.get("workspace").and_then(|v| v.as_table()) {
         if let Some(members) = ws.get("members").and_then(|v| v.as_array()) {
             for m in members {
@@ -360,6 +351,12 @@ fn parse_cargo_toml(
                     data.workspace_members.push(ms.to_string());
                 }
             }
+        }
+        if let Some(ws_pkg) = ws.get("package").and_then(|v| v.as_table()) {
+            data.workspace_package_version = ws_pkg
+                .get("version")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
         }
         if let Some(wdeps) = ws.get("dependencies").and_then(|v| v.as_table()) {
             for (k, v) in wdeps {
@@ -377,6 +374,23 @@ fn parse_cargo_toml(
                 }
             }
         }
+    }
+
+    let ws_pkg_ver = inherited_ws_pkg_version.or(data.workspace_package_version.as_deref());
+    if let Some(pkg) = root.get("package").and_then(|v| v.as_table()) {
+        data.package_name = pkg.get("name").and_then(|v| v.as_str()).map(|s| s.to_string());
+        data.package_version = match pkg.get("version") {
+            Some(toml::Value::String(s)) => Some(s.clone()),
+            Some(toml::Value::Table(t))
+                if t.get("workspace").and_then(|v| v.as_bool()) == Some(true) =>
+            {
+                ws_pkg_ver.map(|s| s.to_string())
+            }
+            _ => None,
+        };
+    }
+    if let Some(lib) = root.get("lib").and_then(|v| v.as_table()) {
+        data.lib_name = lib.get("name").and_then(|v| v.as_str()).map(|s| s.to_string());
     }
 
     let ws_ref = inherited_ws_deps.unwrap_or(&data.workspace_deps);
@@ -551,7 +565,7 @@ fn resolve_local_cargo_lib_name(base_dir: &Path, rel_path: &str) -> Option<Strin
     let sub_dir = base_dir.join(rel_path);
     let sub_toml = sub_dir.join("Cargo.toml");
     let content = fs::read_to_string(&sub_toml).ok()?;
-    parse_cargo_toml(&content, &sub_dir, rel_path, "", None)
+    parse_cargo_toml(&content, &sub_dir, rel_path, "", None, None)
         .ok()?
         .lib_name
 }
@@ -588,6 +602,7 @@ fn process_rust_unit(
             &toml_rel,
             &toml_sha,
             None,
+            None,
         ) {
             Ok(m) => m,
             Err(e) => {
@@ -601,9 +616,8 @@ fn process_rust_unit(
         CargoManifestData::default()
     };
 
-    // Merge workspace members' dependencies (inheriting [workspace.dependencies] for workspace = true)
+    // Merge workspace members' dependencies (inheriting [workspace.dependencies] and [workspace.package].version)
     let mut workspace_member_ids: HashSet<CargoPkgId> = HashSet::new();
-    let mut workspace_member_names_no_ver: HashSet<String> = HashSet::new();
     for m_rel in &manifest.workspace_members.clone() {
         let m_dir = unit_dir_abs.join(m_rel);
         let m_toml = m_dir.join("Cargo.toml");
@@ -617,39 +631,30 @@ fn process_rust_unit(
                 &m_toml_rel,
                 &m_sha,
                 Some(&manifest.workspace_deps),
+                manifest.workspace_package_version.as_deref(),
             ) {
-                if let Some(pn) = &m_data.package_name {
-                    if let Some(pv) = &m_data.package_version {
-                        workspace_member_ids.insert(CargoPkgId {
-                            name: pn.clone(),
-                            version: pv.clone(),
-                            source: None,
-                        });
-                    } else {
-                        workspace_member_names_no_ver.insert(pn.clone());
-                    }
+                if let (Some(pn), Some(pv)) = (&m_data.package_name, &m_data.package_version) {
+                    workspace_member_ids.insert(CargoPkgId {
+                        name: pn.clone(),
+                        version: pv.clone(),
+                        source: None,
+                    });
                 }
-                for (dep_name, spec) in m_data.deps {
-                    manifest.deps.entry(dep_name).or_insert(spec);
+                for (dep_name, specs) in m_data.deps {
+                    manifest.deps.entry(dep_name).or_default().extend(specs);
                 }
             }
         }
     }
-    if let Some(pn) = &manifest.package_name {
-        if let Some(pv) = &manifest.package_version {
-            workspace_member_ids.insert(CargoPkgId {
-                name: pn.clone(),
-                version: pv.clone(),
-                source: None,
-            });
-        } else {
-            workspace_member_names_no_ver.insert(pn.clone());
-        }
+    if let (Some(pn), Some(pv)) = (&manifest.package_name, &manifest.package_version) {
+        workspace_member_ids.insert(CargoPkgId {
+            name: pn.clone(),
+            version: pv.clone(),
+            source: None,
+        });
     }
     let is_workspace_member_id = |id: &CargoPkgId| -> bool {
-        id.source.is_none()
-            && (workspace_member_ids.contains(id)
-                || workspace_member_names_no_ver.contains(&id.name))
+        id.source.is_none() && workspace_member_ids.contains(id)
     };
 
     let mut lockfiles_detected = Vec::new();
@@ -698,52 +703,54 @@ fn process_rust_unit(
     });
 
     let Some(lock_pkgs) = lock_pkgs_opt else {
-        for (pkg, spec) in manifest.deps {
-            let mut import_names = spec.import_names;
-            if let Some(lp) = &spec.local_path {
-                if let Some(lib_name) = resolve_local_cargo_lib_name(&spec.base_dir, lp) {
-                    import_names.insert(lib_name);
+        for (pkg, specs) in manifest.deps {
+            for spec in specs {
+                let mut import_names = spec.import_names;
+                if let Some(lp) = &spec.local_path {
+                    if let Some(lib_name) = resolve_local_cargo_lib_name(&spec.base_dir, lp) {
+                        import_names.insert(lib_name);
+                    }
                 }
-            }
-            let mut sites = Vec::new();
-            for iname in &import_names {
-                if let Some(found) = imports.rust_imports.get(iname) {
-                    sites.extend(found.clone());
+                let mut sites = Vec::new();
+                for iname in &import_names {
+                    if let Some(found) = imports.rust_imports.get(iname) {
+                        sites.extend(found.clone());
+                    }
                 }
+                let reach = reachability_for_direct(&sites, "crates.io", imports);
+                let src_file = if spec.manifest_file.is_empty() {
+                    toml_rel.clone()
+                } else {
+                    spec.manifest_file
+                };
+                let src_sha = if spec.manifest_sha256.is_empty() {
+                    toml_sha.clone()
+                } else {
+                    spec.manifest_sha256
+                };
+                deps_out.push(DependencyEntry {
+                    ecosystem: "crates.io".to_string(),
+                    name: pkg.clone(),
+                    declared_requirement: spec.declared_req,
+                    checksum_observed: None,
+                    checksum_details: vec![],
+                    resolved_version: None,
+                    source: None,
+                    install_path: None,
+                    declared_in: Some(src_file.clone()),
+                    declared_line: Some(spec.line),
+                    dependency_kind: spec.kind,
+                    source_file: src_file,
+                    line_start: spec.line,
+                    line_end: spec.line,
+                    file_sha256: src_sha,
+                    lockfile_inventory_status: unit_status.clone(),
+                    usage_reachability_status: reach.to_string(),
+                    usage_sites: sites,
+                    dependency_edges: vec![],
+                    directives: vec![],
+                });
             }
-            let reach = reachability_for_direct(&sites, "crates.io", imports);
-            let src_file = if spec.manifest_file.is_empty() {
-                toml_rel.clone()
-            } else {
-                spec.manifest_file
-            };
-            let src_sha = if spec.manifest_sha256.is_empty() {
-                toml_sha.clone()
-            } else {
-                spec.manifest_sha256
-            };
-            deps_out.push(DependencyEntry {
-                ecosystem: "crates.io".to_string(),
-                name: pkg,
-                declared_requirement: spec.declared_req,
-                checksum_observed: None,
-                checksum_details: vec![],
-                resolved_version: None,
-                source: None,
-                install_path: None,
-                declared_in: Some(src_file.clone()),
-                declared_line: Some(spec.line),
-                dependency_kind: spec.kind,
-                source_file: src_file,
-                line_start: spec.line,
-                line_end: spec.line,
-                file_sha256: src_sha,
-                lockfile_inventory_status: unit_status.clone(),
-                usage_reachability_status: reach.to_string(),
-                usage_sites: sites,
-                dependency_edges: vec![],
-                directives: vec![],
-            });
         }
         return;
     };
@@ -798,14 +805,16 @@ fn process_rust_unit(
         if is_workspace_member_id(id) {
             continue;
         }
-        if let Some(spec) = manifest.deps.get(&id.name) {
+        if let Some(specs) = manifest.deps.get(&id.name) {
             let is_direct = if has_root_lock_entry && !root_member_direct_ids.is_empty() {
                 root_member_direct_ids.contains(id)
             } else {
-                spec.declared_req
-                    .as_deref()
-                    .is_none_or(|r| cargo_version_matches_req(&id.version, r))
-                    && spec.local_path.as_ref().is_none_or(|_| id.source.is_none())
+                specs.iter().any(|spec| {
+                    spec.declared_req
+                        .as_deref()
+                        .is_none_or(|r| cargo_version_matches_req(&id.version, r))
+                        && spec.local_path.as_ref().is_none_or(|_| id.source.is_none())
+                })
             };
             if is_direct {
                 direct_ids.insert(id.clone());
@@ -844,46 +853,66 @@ fn process_rust_unit(
             .unwrap_or_default();
 
         if direct_ids.contains(&p.id) {
-            let spec = manifest.deps.get(&p.id.name).cloned().unwrap_or_default();
-            let mut import_names = spec.import_names;
-            if let Some(lp) = &spec.local_path {
-                if let Some(lib_name) = resolve_local_cargo_lib_name(&spec.base_dir, lp) {
-                    import_names.insert(lib_name);
+            let all_specs = manifest.deps.get(&p.id.name).cloned().unwrap_or_default();
+            let matching_specs: Vec<CargoDepSpec> = all_specs
+                .iter()
+                .filter(|spec| {
+                    spec.declared_req
+                        .as_deref()
+                        .is_none_or(|r| cargo_version_matches_req(&p.id.version, r))
+                        && spec.local_path.as_ref().is_none_or(|_| p.id.source.is_none())
+                })
+                .cloned()
+                .collect();
+            let specs_to_emit = if !matching_specs.is_empty() {
+                matching_specs
+            } else if !all_specs.is_empty() {
+                all_specs
+            } else {
+                vec![CargoDepSpec::default()]
+            };
+
+            for spec in specs_to_emit {
+                let mut import_names = spec.import_names;
+                if let Some(lp) = &spec.local_path {
+                    if let Some(lib_name) = resolve_local_cargo_lib_name(&spec.base_dir, lp) {
+                        import_names.insert(lib_name);
+                    }
                 }
-            }
-            let mut sites = Vec::new();
-            for iname in &import_names {
-                if let Some(found) = imports.rust_imports.get(iname) {
-                    sites.extend(found.clone());
+                let mut sites = Vec::new();
+                for iname in &import_names {
+                    if let Some(found) = imports.rust_imports.get(iname) {
+                        sites.extend(found.clone());
+                    }
                 }
+                let reach = reachability_for_direct(&sites, "crates.io", imports);
+                deps_out.push(DependencyEntry {
+                    ecosystem: "crates.io".to_string(),
+                    name: p.id.name.clone(),
+                    declared_requirement: spec.declared_req,
+                    checksum_observed: p.checksum.clone(),
+                    checksum_details: vec![],
+                    resolved_version: Some(p.id.version.clone()),
+                    source: p.id.source.clone(),
+                    install_path: None,
+                    declared_in: if spec.manifest_file.is_empty() {
+                        None
+                    } else {
+                        Some(spec.manifest_file)
+                    },
+                    declared_line: if spec.line == 0 { None } else { Some(spec.line) },
+                    dependency_kind: spec.kind,
+                    source_file: lock_rel.clone(),
+                    line_start: p.line_start,
+                    line_end: p.line_end,
+                    file_sha256: lock_sha.clone(),
+                    lockfile_inventory_status: unit_status.clone(),
+                    usage_reachability_status: reach.to_string(),
+                    usage_sites: sites,
+                    dependency_edges: edges.clone(),
+                    directives: vec![],
+                });
             }
-            let reach = reachability_for_direct(&sites, "crates.io", imports);
-            deps_out.push(DependencyEntry {
-                ecosystem: "crates.io".to_string(),
-                name: p.id.name,
-                declared_requirement: spec.declared_req,
-                checksum_observed: p.checksum,
-                checksum_details: vec![],
-                resolved_version: Some(p.id.version),
-                source: p.id.source,
-                install_path: None,
-                declared_in: if spec.manifest_file.is_empty() {
-                    None
-                } else {
-                    Some(spec.manifest_file)
-                },
-                declared_line: if spec.line == 0 { None } else { Some(spec.line) },
-                dependency_kind: spec.kind,
-                source_file: lock_rel.clone(),
-                line_start: p.line_start,
-                line_end: p.line_end,
-                file_sha256: lock_sha.clone(),
-                lockfile_inventory_status: unit_status.clone(),
-                usage_reachability_status: reach.to_string(),
-                usage_sites: sites,
-                dependency_edges: edges,
-                directives: vec![],
-            });
         } else {
             let kind = if transitive_ids.contains(&p.id) {
                 "transitive"
