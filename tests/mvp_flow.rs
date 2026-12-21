@@ -140,7 +140,7 @@ fn mcp_jsonrpc_initialize_and_tools_list() {
     let list_req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
     let list_resp = handle_jsonrpc_message(list_req).expect("should return tools list");
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 11);
 }
 
 #[test]
@@ -6003,6 +6003,379 @@ export function useDirect(): number {
         direct_unresolved
     );
 }
+
+#[test]
+fn stage4a_rust_cargo_lock_alias_lib_name_and_transitive_edges() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join("crates/custom_pkg/src")).unwrap();
+
+    fs::write(
+        repo.join("Cargo.toml"),
+        r#"[package]
+name = "demo-rust"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rusqlite = { version = "0.44", features = ["bundled"] }
+my_alias = { version = "0.1.0", package = "custom-pkg", path = "crates/custom_pkg" }
+
+[dev-dependencies]
+tempfile = "3"
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("crates/custom_pkg/Cargo.toml"),
+        r#"[package]
+name = "custom-pkg"
+version = "0.1.0"
+
+[lib]
+name = "custom_mod"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("crates/custom_pkg/src/lib.rs"),
+        "pub fn greet() -> i32 { 1 }\n",
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("Cargo.lock"),
+        r#"version = 3
+
+[[package]]
+name = "demo-rust"
+version = "0.1.0"
+dependencies = [
+ "custom-pkg",
+ "rusqlite",
+ "tempfile",
+]
+
+[[package]]
+name = "rusqlite"
+version = "0.44.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aaaa1111"
+dependencies = [
+ "libsqlite3-sys",
+]
+
+[[package]]
+name = "libsqlite3-sys"
+version = "0.41.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbbb2222"
+
+[[package]]
+name = "custom-pkg"
+version = "0.1.0"
+
+[[package]]
+name = "tempfile"
+version = "3.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cccc3333"
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("src/storage.rs"),
+        "use rusqlite::Connection;\nuse my_alias::greet;\nuse custom_mod::greet as g2;\npub fn open_db() { let _ = greet() + g2(); }\n",
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    let out = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+    assert_eq!(out.data["lockfile_inventory_status"], "pinned_in_lockfile");
+
+    let deps = out.data["dependencies"].as_array().unwrap();
+    let rusqlite = deps.iter().find(|d| d["name"] == "rusqlite").expect("rusqlite present");
+    assert_eq!(rusqlite["resolved_version"], "0.44.0");
+    assert_eq!(rusqlite["dependency_kind"], "direct");
+    assert_eq!(rusqlite["usage_reachability_status"], "direct_import_observed");
+    assert!(rusqlite["usage_sites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|u| u["file_path"] == "src/storage.rs"));
+
+    let libsqlite = deps
+        .iter()
+        .find(|d| d["name"] == "libsqlite3-sys")
+        .expect("libsqlite3-sys present");
+    assert_eq!(libsqlite["resolved_version"], "0.41.0");
+    assert_eq!(libsqlite["dependency_kind"], "transitive");
+    assert_eq!(libsqlite["usage_reachability_status"], "transitive_or_indirect");
+    assert!(
+        libsqlite["usage_sites"].as_array().unwrap().is_empty(),
+        "transitive libsqlite3-sys must never attribute direct imports to src/storage.rs"
+    );
+    assert!(libsqlite["dependency_edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e.as_str() == Some("rusqlite -> libsqlite3-sys")));
+
+    let custom_pkg = deps.iter().find(|d| d["name"] == "custom-pkg").expect("custom-pkg present");
+    assert_eq!(custom_pkg["dependency_kind"], "direct");
+    assert_eq!(custom_pkg["usage_reachability_status"], "direct_import_observed");
+
+    let tempfile_dep = deps.iter().find(|d| d["name"] == "tempfile").expect("tempfile present");
+    assert_eq!(tempfile_dep["dependency_kind"], "dev");
+}
+
+#[test]
+fn stage4a_npm_package_lock_scoped_subpaths_yarn_and_ambiguous_lockfiles() {
+    // 1. npm with package-lock.json + scoped subpath import
+    {
+        let tmp = TempDir::new().expect("create temp dir");
+        let repo = tmp.path();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(
+            repo.join("package.json"),
+            r#"{
+  "name": "npm-pinned",
+  "version": "1.0.0",
+  "dependencies": { "@scope/pkg": "^2.1.0" },
+  "devDependencies": { "vitest": "^1.0.0" }
+}"#,
+        )
+        .unwrap();
+        fs::write(
+            repo.join("package-lock.json"),
+            r#"{
+  "name": "npm-pinned",
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "name": "npm-pinned", "version": "1.0.0" },
+    "node_modules/@scope/pkg": { "version": "2.1.4", "integrity": "sha512-abc" },
+    "node_modules/vitest": { "version": "1.2.0", "dev": true }
+  }
+}"#,
+        )
+        .unwrap();
+        fs::write(
+            repo.join("src/index.ts"),
+            "import { x } from '@scope/pkg/sub/path';\nexport const y = x;\n",
+        )
+        .unwrap();
+
+        let repo_str = repo.to_string_lossy().to_string();
+        dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+        let out = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+        assert_eq!(out.data["lockfile_inventory_status"], "pinned_in_lockfile");
+        let deps = out.data["dependencies"].as_array().unwrap();
+        let scoped = deps.iter().find(|d| d["name"] == "@scope/pkg").unwrap();
+        assert_eq!(scoped["resolved_version"], "2.1.4");
+        assert_eq!(scoped["dependency_kind"], "direct");
+        assert_eq!(scoped["usage_reachability_status"], "direct_import_observed");
+        let vitest = deps.iter().find(|d| d["name"] == "vitest").unwrap();
+        assert_eq!(vitest["dependency_kind"], "dev");
+    }
+
+    // 2. npm with yarn.lock only (no package-lock.json) -> unsupported_lockfile_format + direct deps preserved
+    {
+        let tmp = TempDir::new().expect("create temp dir");
+        let repo = tmp.path();
+        fs::write(
+            repo.join("package.json"),
+            r#"{ "name": "yarn-only", "dependencies": { "lodash": "^4.17.21" } }"#,
+        )
+        .unwrap();
+        fs::write(repo.join("yarn.lock"), "# yarn lockfile v1\n").unwrap();
+        let repo_str = repo.to_string_lossy().to_string();
+        dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+        let out = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+        assert_eq!(out.data["lockfile_inventory_status"], "unsupported_lockfile_format");
+        let deps = out.data["dependencies"].as_array().unwrap();
+        let lodash = deps.iter().find(|d| d["name"] == "lodash").unwrap();
+        assert!(lodash["resolved_version"].is_null());
+        assert_eq!(lodash["declared_requirement"], "^4.17.21");
+    }
+
+    // 3. npm with package-lock.json + yarn.lock AND package-lock.json + pnpm-lock.yaml -> ambiguous_multiple_lockfiles
+    for second_lock in ["yarn.lock", "pnpm-lock.yaml"] {
+        let tmp = TempDir::new().expect("create temp dir");
+        let repo = tmp.path();
+        fs::write(
+            repo.join("package.json"),
+            r#"{ "name": "ambig", "dependencies": { "zod": "^3.0.0" } }"#,
+        )
+        .unwrap();
+        fs::write(
+            repo.join("package-lock.json"),
+            r#"{ "lockfileVersion": 3, "packages": { "node_modules/zod": { "version": "3.22.4" } } }"#,
+        )
+        .unwrap();
+        fs::write(repo.join(second_lock), "# competing lockfile\n").unwrap();
+        let repo_str = repo.to_string_lossy().to_string();
+        dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+        let out = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+        assert_eq!(
+            out.data["lockfile_inventory_status"], "ambiguous_multiple_lockfiles",
+            "competing {} must trigger ambiguous_multiple_lockfiles",
+            second_lock
+        );
+        let deps = out.data["dependencies"].as_array().unwrap();
+        let zod = deps.iter().find(|d| d["name"] == "zod").unwrap();
+        assert!(
+            zod["resolved_version"].is_null(),
+            "resolved_version must stay null under ambiguous_multiple_lockfiles"
+        );
+    }
+}
+
+#[test]
+fn stage4a_go_mod_sum_replace_exclude_and_go_work() {
+    // 1. Go with go.mod + go.sum + replace + exclude
+    {
+        let tmp = TempDir::new().expect("create temp dir");
+        let repo = tmp.path();
+        fs::create_dir_all(repo.join("cmd")).unwrap();
+        fs::write(
+            repo.join("go.mod"),
+            r#"module example.com/app
+
+go 1.22
+
+require (
+	github.com/pkg/errors v0.9.1
+	golang.org/x/sys v0.18.0 // indirect
+)
+
+exclude github.com/old/bad v1.0.0
+
+replace github.com/pkg/errors => ./local/errors
+"#,
+        )
+        .unwrap();
+        fs::write(
+            repo.join("go.sum"),
+            r#"github.com/pkg/errors v0.9.1 h1:FEBLx1zS214owpjy7qsBeixbURkuhQAwrK5UwLGTwt4=
+github.com/orphan/unused v1.2.3 h1:ZZZZ=
+"#,
+        )
+        .unwrap();
+        fs::write(
+            repo.join("cmd/main.go"),
+            "package main\nimport \"github.com/pkg/errors\"\nfunc main() { _ = errors.New(\"x\") }\n",
+        )
+        .unwrap();
+
+        let repo_str = repo.to_string_lossy().to_string();
+        dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+        let out = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+        assert_eq!(out.data["lockfile_inventory_status"], "partial_manifest_only");
+
+        let deps = out.data["dependencies"].as_array().unwrap();
+        assert!(
+            !deps.iter().any(|d| d["name"] == "github.com/orphan/unused"),
+            "orphan go.sum entry must not be presented as a resolved dependency"
+        );
+        let errors_pkg = deps.iter().find(|d| d["name"] == "github.com/pkg/errors").unwrap();
+        assert!(errors_pkg["resolved_version"].is_null(), "Go v1 resolved_version must always be null");
+        assert_eq!(errors_pkg["declared_requirement"], "v0.9.1");
+        assert!(errors_pkg["checksum_observed"].as_str().is_some());
+        assert_eq!(errors_pkg["usage_reachability_status"], "direct_import_observed");
+        assert!(errors_pkg["directives"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s.as_str().unwrap_or("").contains("local_replace_path")));
+
+        let unit = &out.data["manifest_units"].as_array().unwrap()[0];
+        assert!(unit["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n.as_str().unwrap_or("").contains("exclude")));
+    }
+
+    // 2. Go workspace (go.work)
+    {
+        let tmp = TempDir::new().expect("create temp dir");
+        let repo = tmp.path();
+        fs::create_dir_all(repo.join("svc_a")).unwrap();
+        fs::create_dir_all(repo.join("svc_b")).unwrap();
+        fs::write(repo.join("go.work"), "go 1.22\n\nuse (\n\t./svc_a\n\t./svc_b\n)\n").unwrap();
+        fs::write(repo.join("svc_a/go.mod"), "module example.com/svc_a\ngo 1.22\n").unwrap();
+        fs::write(repo.join("svc_b/go.mod"), "module example.com/svc_b\ngo 1.22\n").unwrap();
+
+        let repo_str = repo.to_string_lossy().to_string();
+        dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+        let out = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+        assert_eq!(out.data["lockfile_inventory_status"], "partial_manifest_only");
+        assert!(out.warnings
+            .iter()
+            .any(|w| w.contains("go.work")));
+    }
+}
+
+#[test]
+fn stage4a_multi_manifest_mixed_aggregation_and_events_untouched() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("frontend")).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"mix\"\nversion = \"0.1.0\"\n[dependencies]\nserde = \"1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("Cargo.lock"),
+        "version = 3\n[[package]]\nname = \"mix\"\nversion = \"0.1.0\"\ndependencies = [\"serde\"]\n[[package]]\nname = \"serde\"\nversion = \"1.0.210\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("frontend/package.json"),
+        r#"{ "name": "fe", "dependencies": { "svelte": "^4.0.0" } }"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("frontend/package-lock.json"),
+        r#"{ "lockfileVersion": 3, "packages": { "node_modules/svelte": { "version": "4.2.0" } } }"#,
+    )
+    .unwrap();
+    fs::write(repo.join("frontend/yarn.lock"), "# yarn\n").unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let events_path = repo.join(".personal-mcp/events.jsonl");
+    let events_before = if events_path.exists() {
+        Some(fs::read(&events_path).unwrap())
+    } else {
+        None
+    };
+
+    let out = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+    assert_eq!(out.data["lockfile_inventory_status"], "partial_manifest_only");
+
+    let units = out.data["manifest_units"].as_array().unwrap();
+    assert!(units
+        .iter()
+        .any(|u| u["ecosystem"] == "crates.io" && u["lockfile_inventory_status"] == "pinned_in_lockfile"));
+    assert!(units
+        .iter()
+        .any(|u| u["ecosystem"] == "npm" && u["lockfile_inventory_status"] == "ambiguous_multiple_lockfiles"));
+
+    let events_after = if events_path.exists() {
+        Some(fs::read(&events_path).unwrap())
+    } else {
+        None
+    };
+    assert_eq!(events_before, events_after, "dependency_inventory must not mutate events.jsonl");
+}
+
 
 
 

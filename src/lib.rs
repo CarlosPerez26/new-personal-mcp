@@ -8,4 +8,5 @@ pub mod profile;
 pub mod scanner;
 pub mod stage2b;
 pub mod storage;
+pub mod supply_chain;
 pub mod twin;

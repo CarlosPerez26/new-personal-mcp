@@ -177,7 +177,7 @@ fn ast_cache_key(repo_root: &Path, rel_path: &str) -> (String, String) {
     (canonical_repo, normalized_rel)
 }
 
-fn extract_file_blocks_cached(repo_root: &Path, rel_path: &str) -> Result<FileBlocksReport, String> {
+pub(crate) fn extract_file_blocks_cached(repo_root: &Path, rel_path: &str) -> Result<FileBlocksReport, String> {
     let key = ast_cache_key(repo_root, rel_path);
 
     let full = match crate::git_util::resolve_safe_read_path(repo_root, rel_path) {
@@ -262,6 +262,17 @@ pub fn tool_definitions() -> Value {
                     "repo_path": { "type": "string" },
                     "max_files": { "type": "integer", "default": 200 },
                     "include_tests": { "type": "boolean", "default": true }
+                },
+                "required": ["repo_path"]
+            }
+        },
+        {
+            "name": "dependency_inventory",
+            "description": "Inventario determinista 100% offline de dependencias (Cargo, npm, Go) desde lockfiles/manifiestos, con alcanzabilidad AST en código fuente y aristas transitivas.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo_path": { "type": "string", "description": "Ruta al repositorio objetivo" }
                 },
                 "required": ["repo_path"]
             }
@@ -381,6 +392,7 @@ pub fn dispatch_tool(tool_name: &str, args: &Value) -> Result<ToolEnvelope, Stri
         "resolve_discrepancy" => crate::stage2b::handle_resolve_discrepancy(args),
         "spec_record" => crate::stage2b::handle_spec_record(args),
         "spec_query" => crate::stage2b::handle_spec_query(args),
+        "dependency_inventory" => crate::supply_chain::handle_dependency_inventory(args),
         _ => Err(format!("Unknown tool: {}", tool_name)),
     }
 }

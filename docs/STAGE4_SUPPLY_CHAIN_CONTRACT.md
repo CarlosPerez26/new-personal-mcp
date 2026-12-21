@@ -117,8 +117,8 @@ La vinculación entre un paquete del inventario y los `imports` del AST debe res
    * Conservar explícitamente las limitaciones cuando un módulo contiene múltiples subpaquetes o reemplazos locales (`replace`).
 4. **PyPI (`PyPI`, cuando se habilite en extensiones posteriores):**
    * Declarar explícitamente que la correspondencia entre nombre de distribución y módulo importable es **best-effort**.
+   * **Limitación actual de AST (`.py`):** mientras Python no disponga de adaptador Tree-sitter en `src/ast.rs` (actualmente cae en `block_extractor_v1` con `reference_extraction_status: "not_supported_for_references"`), toda dependencia Python debe reportar `usage_reachability_status: "unknown"` y **nunca** `"no_static_import_observed"`.
    * Prohibido asumir equivalencias como `scikit-learn` ≡ `sklearn`, `Pillow` ≡ `PIL` o `PyYAML` ≡ `yaml` sin evidencia de un mapeo explícito.
-   * Si no existe un mapeo fiable, utilizar `usage_reachability_status: "unknown"` o `"no_static_import_observed"` según corresponda, sin afirmar inalcanzabilidad.
 
 ### 2.3 Estructura por dependencia extraída
 Cada entrada del inventario de 4A debe incluir:
