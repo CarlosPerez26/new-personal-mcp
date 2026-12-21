@@ -137,6 +137,9 @@ pub fn sync_twin(
 
     let block_covered_by_direct_evidence = |b: &crate::blocks::ExtractedBlock| -> bool {
         for c in &active_claims {
+            if c["epistemic_kind"].as_str() != Some("direct_evidence") {
+                continue;
+            }
             if c["symbol_identity"].as_str() == Some(b.symbol_identity.as_str())
                 || range_overlaps(c["line_start"].as_i64(), c["line_end"].as_i64(), b.line_start, b.line_end)
             {

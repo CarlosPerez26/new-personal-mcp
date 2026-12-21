@@ -4504,6 +4504,98 @@ fn stage3a_twin_sync_check_only_reports_stage3_axes_and_counts() {
     assert!(!repo.join("src/lib.rs.md").exists());
 }
 
+#[test]
+fn stage3a_architectural_inference_is_projected_but_does_not_cover_block() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"s3a_inf\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn compute(x: i32) -> i32 {\n    x + 1\n}\n",
+    )
+    .unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    // 1. Registrar architectural_inference en estado analyzed sobre el bloque comportamental compute
+    dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "dimension": "architecture",
+            "statement": "compute actúa como adaptador de transformación pura.",
+            "epistemic_kind": "architectural_inference",
+            "status": "analyzed",
+            "evidence": [{
+                "file_path": "src/lib.rs",
+                "line_start": 1,
+                "line_end": 3,
+                "symbol": "compute",
+                "symbol_identity": "src/lib.rs::compute#function",
+                "summary": "Inferencia arquitectónica sobre compute"
+            }]
+        }),
+    )
+    .unwrap();
+
+    // Debe proyectarse y contarse normalmente, pero NO cubrir el bloque comportamental
+    let sync_inf = dispatch_tool(
+        "twin_sync",
+        &json!({ "repo_path": repo_str, "target_file": "src/lib.rs" }),
+    )
+    .unwrap();
+    assert_eq!(sync_inf.data["claims_count"], 1);
+    assert_eq!(sync_inf.data["knowledge_validity"], "fresh");
+    assert_eq!(
+        sync_inf.data["investigation_coverage"], "partially_investigated",
+        "architectural_inference must not cover behavioral blocks as direct_evidence"
+    );
+
+    let md_inf = fs::read_to_string(repo.join("src/lib.rs.md")).unwrap();
+    assert!(
+        md_inf.contains("compute actúa como adaptador de transformación pura."),
+        "architectural_inference must still be projected in Markdown"
+    );
+    assert!(md_inf.contains("architectural_inference"));
+
+    // 2. Agregar direct_evidence vigente sobre compute -> ahora sí cubre el bloque
+    dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "dimension": "capabilities",
+            "statement": "compute incrementa x en 1.",
+            "epistemic_kind": "direct_evidence",
+            "status": "analyzed",
+            "evidence": [{
+                "file_path": "src/lib.rs",
+                "line_start": 1,
+                "line_end": 3,
+                "symbol": "compute",
+                "symbol_identity": "src/lib.rs::compute#function",
+                "summary": "Línea 2 retorna x + 1"
+            }]
+        }),
+    )
+    .unwrap();
+
+    let sync_dir = dispatch_tool(
+        "twin_sync",
+        &json!({ "repo_path": repo_str, "target_file": "src/lib.rs" }),
+    )
+    .unwrap();
+    assert_eq!(sync_dir.data["claims_count"], 2);
+    assert_eq!(sync_dir.data["knowledge_validity"], "fresh");
+    assert_eq!(sync_dir.data["investigation_coverage"], "investigated");
+}
+
+
 
 
 
