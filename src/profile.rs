@@ -1,6 +1,5 @@
 use crate::git_util::ensure_line_in_file;
 use crate::models::{ProjectProfile, StorageMode};
-use chrono::Utc;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -165,7 +164,7 @@ pub fn init_or_load_profile(
 
     let profile_file = storage_dir.join("profile.json");
     let existed = profile_file.exists();
-    let now = Utc::now().to_rfc3339();
+    let now = jiff::Timestamp::now().to_string();
     let manifests = detect_manifests(&canon_repo);
 
     let mut profile = if existed {

@@ -226,7 +226,7 @@ pub fn handle_resolve_discrepancy(args: &Value) -> Result<ToolEnvelope, String> 
         }
     }
 
-    let resolved_at = chrono::Utc::now().to_rfc3339();
+    let resolved_at = jiff::Timestamp::now().to_string();
     let ev = store.record_event(
         session_id,
         "discrepancy",

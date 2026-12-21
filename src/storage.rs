@@ -1,7 +1,6 @@
 use crate::blocks::extract_file_blocks;
 use crate::git_util::{resolve_safe_read_path, sha256_file, sha256_line_range};
 use crate::models::{HistoryEvent, ProjectProfile};
-use chrono::Utc;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -397,7 +396,7 @@ impl KnowledgeStore {
             action: action.to_string(),
             payload,
             git_ref: git_ref.to_string(),
-            ts: Utc::now().to_rfc3339(),
+            ts: jiff::Timestamp::now().to_string(),
         };
 
         let line = serde_json::to_string(&ev)
