@@ -7325,6 +7325,212 @@ fn stage4a_red_h6_workspace_member_invalid_toml_degrades_unit_and_warns() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn stage4a_red_h6_1_workspace_glob_walk_error_degrades_unit() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("crates/ok_member/src")).unwrap();
+    let locked_dir = repo.join("crates/locked_dir");
+    fs::create_dir_all(&locked_dir).unwrap();
+
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/*\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("crates/ok_member/Cargo.toml"),
+        "[package]\nname = \"ok_member\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("crates/ok_member/src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    fs::write(
+        repo.join("Cargo.lock"),
+        "version = 3\n\n[[package]]\nname = \"ok_member\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+
+    // Make crates/locked_dir unreadable so WalkDir fails during glob expansion
+    fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    let init_res = dispatch_tool("profile_init", &json!({ "repo_path": repo_str }));
+    let inv_res = if init_res.is_ok() {
+        Some(dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })))
+    } else {
+        None
+    };
+
+    // Always restore permissions so TempDir cleanup succeeds
+    let _ = fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755));
+
+    init_res.unwrap();
+    let out = inv_res.unwrap().unwrap();
+    let units = out.data["manifest_units"].as_array().unwrap();
+    let root_unit = units
+        .iter()
+        .find(|u| u["manifest_file"] == "Cargo.toml")
+        .expect("root workspace unit must exist");
+    assert_eq!(
+        root_unit["lockfile_inventory_status"], "partial_manifest_only",
+        "WalkDir error during glob expansion must degrade unit to partial_manifest_only: {:?}",
+        root_unit
+    );
+}
+
+#[test]
+fn stage4a_red_h7_implicit_path_workspace_member_and_exclude_nested() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("crates/api/src")).unwrap();
+    fs::create_dir_all(repo.join("crates/shared/src")).unwrap();
+    fs::create_dir_all(repo.join("crates/excluded_pkg/src")).unwrap();
+    fs::create_dir_all(repo.join("crates/nested_pkg/src")).unwrap();
+
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/api\"]\nexclude = [\"crates/excluded_pkg\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("crates/api/Cargo.toml"),
+        "[package]\nname = \"api\"\nversion = \"0.1.0\"\n[dependencies]\nshared = { path = \"../shared\" }\nexcluded_pkg = { path = \"../excluded_pkg\" }\nnested_pkg = { path = \"../nested_pkg\" }\n",
+    )
+    .unwrap();
+    fs::write(repo.join("crates/api/src/lib.rs"), "pub fn api() {}\n").unwrap();
+
+    // Implicit workspace member (inside workspace, not in exclude, no [workspace] table)
+    fs::write(
+        repo.join("crates/shared/Cargo.toml"),
+        "[package]\nname = \"shared\"\nversion = \"0.1.0\"\n[dependencies]\nserde = \"1.0\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("crates/shared/src/lib.rs"), "pub fn shared() {}\n").unwrap();
+
+    // Excluded package (in workspace.exclude)
+    fs::write(
+        repo.join("crates/excluded_pkg/Cargo.toml"),
+        "[package]\nname = \"excluded_pkg\"\nversion = \"0.1.0\"\n[dependencies]\nexcluded_dep = \"1.0\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("crates/excluded_pkg/src/lib.rs"), "pub fn ex() {}\n").unwrap();
+
+    // Nested workspace package (has its own [workspace])
+    fs::write(
+        repo.join("crates/nested_pkg/Cargo.toml"),
+        "[workspace]\n[package]\nname = \"nested_pkg\"\nversion = \"0.1.0\"\n[dependencies]\nnested_dep = \"1.0\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("crates/nested_pkg/src/lib.rs"), "pub fn nested() {}\n").unwrap();
+
+    fs::write(
+        repo.join("Cargo.lock"),
+        "version = 3\n\n[[package]]\nname = \"api\"\nversion = \"0.1.0\"\ndependencies = [\n \"shared\",\n \"excluded_pkg\",\n \"nested_pkg\",\n]\n\n[[package]]\nname = \"shared\"\nversion = \"0.1.0\"\ndependencies = [\n \"serde\",\n]\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.200\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"excluded_pkg\"\nversion = \"0.1.0\"\ndependencies = [\n \"excluded_dep\",\n]\n\n[[package]]\nname = \"excluded_dep\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"nested_pkg\"\nversion = \"0.1.0\"\ndependencies = [\n \"nested_dep\",\n]\n\n[[package]]\nname = \"nested_dep\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let out = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+
+    let deps = out.data["dependencies"].as_array().unwrap();
+    // 1. serde declared by implicit path member crates/shared must be direct in pinned_in_lockfile
+    assert!(
+        deps.iter().any(|d| {
+            d["name"] == "serde"
+                && d["lockfile_inventory_status"] == "pinned_in_lockfile"
+                && d["dependency_kind"] == "direct"
+                && d["declared_in"] == "crates/shared/Cargo.toml"
+        }),
+        "implicit path member crates/shared must contribute its direct dep serde: {:?}",
+        deps
+    );
+    // 2. excluded_dep from workspace.exclude must NOT become a direct dep of the root workspace
+    assert!(
+        !deps.iter().any(|d| {
+            d["name"] == "excluded_dep"
+                && d["lockfile_inventory_status"] == "pinned_in_lockfile"
+                && d["dependency_kind"] == "direct"
+        }),
+        "excluded_pkg must not be incorporated as a workspace member: {:?}",
+        deps
+    );
+    // 3. nested_dep from nested [workspace] must NOT become a direct dep of the outer workspace
+    assert!(
+        !deps.iter().any(|d| {
+            d["name"] == "nested_dep"
+                && d["lockfile_inventory_status"] == "pinned_in_lockfile"
+                && d["dependency_kind"] == "direct"
+        }),
+        "nested workspace must not be incorporated as a member of the outer workspace: {:?}",
+        deps
+    );
+}
+
+#[test]
+fn stage4a_red_h8_workspace_members_glob_character_class() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("crates/m1/src")).unwrap();
+    fs::create_dir_all(repo.join("crates/m2/src")).unwrap();
+    fs::create_dir_all(repo.join("crates/m3/src")).unwrap();
+
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/m[12]\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("crates/m1/Cargo.toml"),
+        "[package]\nname = \"m1\"\nversion = \"0.1.0\"\n[dependencies]\ndep_one = \"1.0\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("crates/m1/src/lib.rs"), "pub fn f1() {}\n").unwrap();
+    fs::write(
+        repo.join("crates/m2/Cargo.toml"),
+        "[package]\nname = \"m2\"\nversion = \"0.1.0\"\n[dependencies]\ndep_two = \"1.0\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("crates/m2/src/lib.rs"), "pub fn f2() {}\n").unwrap();
+    fs::write(
+        repo.join("crates/m3/Cargo.toml"),
+        "[package]\nname = \"m3\"\nversion = \"0.1.0\"\n[dependencies]\ndep_three = \"1.0\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("crates/m3/src/lib.rs"), "pub fn f3() {}\n").unwrap();
+
+    fs::write(
+        repo.join("Cargo.lock"),
+        "version = 3\n\n[[package]]\nname = \"m1\"\nversion = \"0.1.0\"\ndependencies = [\n \"dep_one\",\n]\n\n[[package]]\nname = \"m2\"\nversion = \"0.1.0\"\ndependencies = [\n \"dep_two\",\n]\n\n[[package]]\nname = \"m3\"\nversion = \"0.1.0\"\ndependencies = [\n \"dep_three\",\n]\n\n[[package]]\nname = \"dep_one\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"dep_two\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"dep_three\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let out = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+
+    let deps = out.data["dependencies"].as_array().unwrap();
+    assert!(
+        deps.iter().any(|d| d["name"] == "dep_one" && d["lockfile_inventory_status"] == "pinned_in_lockfile" && d["dependency_kind"] == "direct"),
+        "m1 matched by m[12] must contribute dep_one as direct: {:?}",
+        deps
+    );
+    assert!(
+        deps.iter().any(|d| d["name"] == "dep_two" && d["lockfile_inventory_status"] == "pinned_in_lockfile" && d["dependency_kind"] == "direct"),
+        "m2 matched by m[12] must contribute dep_two as direct: {:?}",
+        deps
+    );
+    assert!(
+        !deps.iter().any(|d| d["name"] == "dep_three" && d["lockfile_inventory_status"] == "pinned_in_lockfile" && d["dependency_kind"] == "direct"),
+        "m3 NOT matched by m[12] must NOT contribute dep_three as direct: {:?}",
+        deps
+    );
+}
+
+
 
 
 

@@ -258,6 +258,7 @@ struct CargoManifestData {
     workspace_deps: HashMap<String, (Option<String>, Option<String>, Option<String>)>,
     deps: BTreeMap<String, Vec<CargoDepSpec>>,
     has_target_deps: bool,
+    is_workspace_root: bool,
 }
 
 fn parse_cargo_dep_table(
@@ -347,6 +348,7 @@ fn parse_cargo_toml(
 
     let mut data = CargoManifestData::default();
     if let Some(ws) = root.get("workspace").and_then(|v| v.as_table()) {
+        data.is_workspace_root = true;
         if let Some(members) = ws.get("members").and_then(|v| v.as_array()) {
             for m in members {
                 if let Some(ms) = m.as_str() {
@@ -585,22 +587,99 @@ fn resolve_local_cargo_lib_name(base_dir: &Path, rel_path: &str) -> Option<Strin
         .lib_name
 }
 
+#[derive(Clone)]
+enum GlobTok {
+    Star,
+    Any,
+    Char(char),
+    Class {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+    },
+}
+
+fn parse_glob_tokens(pat: &str) -> Vec<GlobTok> {
+    let chars: Vec<char> = pat.chars().collect();
+    let mut toks = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '*' => {
+                toks.push(GlobTok::Star);
+                i += 1;
+            }
+            '?' => {
+                toks.push(GlobTok::Any);
+                i += 1;
+            }
+            '[' => {
+                if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == ']') {
+                    let end = i + 1 + rel_end;
+                    let mut inner = &chars[i + 1..end];
+                    let negated = if inner.first().is_some_and(|&c| c == '!' || c == '^') {
+                        inner = &inner[1..];
+                        true
+                    } else {
+                        false
+                    };
+                    let mut ranges = Vec::new();
+                    let mut j = 0;
+                    while j < inner.len() {
+                        if j + 2 < inner.len() && inner[j + 1] == '-' {
+                            ranges.push((inner[j], inner[j + 2]));
+                            j += 3;
+                        } else {
+                            ranges.push((inner[j], inner[j]));
+                            j += 1;
+                        }
+                    }
+                    toks.push(GlobTok::Class { negated, ranges });
+                    i = end + 1;
+                } else {
+                    toks.push(GlobTok::Char('['));
+                    i += 1;
+                }
+            }
+            c => {
+                toks.push(GlobTok::Char(c));
+                i += 1;
+            }
+        }
+    }
+    toks
+}
+
 fn cargo_glob_segment_match(pat: &str, seg: &str) -> bool {
-    let p: Vec<char> = pat.chars().collect();
+    let p = parse_glob_tokens(pat);
     let s: Vec<char> = seg.chars().collect();
     let mut dp = vec![vec![false; s.len() + 1]; p.len() + 1];
     dp[0][0] = true;
     for i in 1..=p.len() {
-        if p[i - 1] == '*' {
+        if matches!(p[i - 1], GlobTok::Star) {
             dp[i][0] = dp[i - 1][0];
         }
     }
     for i in 1..=p.len() {
         for j in 1..=s.len() {
-            if p[i - 1] == '*' {
-                dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
-            } else if p[i - 1] == '?' || p[i - 1] == s[j - 1] {
-                dp[i][j] = dp[i - 1][j - 1];
+            match &p[i - 1] {
+                GlobTok::Star => {
+                    dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
+                }
+                GlobTok::Any => {
+                    dp[i][j] = dp[i - 1][j - 1];
+                }
+                GlobTok::Char(c) => {
+                    if *c == s[j - 1] {
+                        dp[i][j] = dp[i - 1][j - 1];
+                    }
+                }
+                GlobTok::Class { negated, ranges } => {
+                    let ch = s[j - 1];
+                    let in_range = ranges.iter().any(|&(lo, hi)| ch >= lo && ch <= hi);
+                    if in_range != *negated {
+                        dp[i][j] = dp[i - 1][j - 1];
+                    }
+                }
             }
         }
     }
@@ -629,23 +708,41 @@ fn cargo_glob_matches(pattern: &str, rel_path: &str) -> bool {
     match_segs(&p_segs, &r_segs)
 }
 
+fn is_workspace_excluded(rel: &str, excludes: &[String]) -> bool {
+    let rel_clean = rel.trim_start_matches("./").trim_end_matches('/');
+    excludes.iter().any(|ex| {
+        let ex_clean = ex.trim_start_matches("./").trim_end_matches('/');
+        rel_clean == ex_clean
+            || rel_clean.starts_with(&format!("{}/", ex_clean))
+            || cargo_glob_matches(ex_clean, rel_clean)
+    })
+}
+
+fn normalize_lexical_path(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp);
+                }
+            }
+            _ => out.push(comp),
+        }
+    }
+    out
+}
+
 fn expand_cargo_workspace_members(
     unit_dir_abs: &Path,
     members: &[String],
     excludes: &[String],
     notes: &mut Vec<String>,
     warnings_out: &mut Vec<String>,
-) -> Vec<PathBuf> {
-    let is_excluded = |rel: &str| -> bool {
-        excludes.iter().any(|ex| {
-            let ex_clean = ex.trim_start_matches("./").trim_end_matches('/');
-            rel == ex_clean
-                || rel.starts_with(&format!("{}/", ex_clean))
-                || cargo_glob_matches(ex_clean, rel)
-        })
-    };
-
+) -> (Vec<PathBuf>, bool) {
     let mut out: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut walk_failed = false;
     let has_glob = members
         .iter()
         .any(|m| m.contains('*') || m.contains('?') || m.contains('['));
@@ -671,6 +768,7 @@ fn expand_cargo_workspace_members(
                     }
                 }
                 Err(e) => {
+                    walk_failed = true;
                     let msg = format!("Error recorriendo workspace.members glob: {}", e);
                     notes.push(msg.clone());
                     warnings_out.push(msg);
@@ -685,16 +783,16 @@ fn expand_cargo_workspace_members(
         let pat_clean = pat.trim_start_matches("./").trim_end_matches('/');
         if pat.contains('*') || pat.contains('?') || pat.contains('[') {
             for (rel, abs) in &discovered_dirs {
-                if cargo_glob_matches(pat_clean, rel) && !is_excluded(rel) {
+                if cargo_glob_matches(pat_clean, rel) && !is_workspace_excluded(rel, excludes) {
                     out.insert(abs.clone());
                 }
             }
-        } else if !is_excluded(pat_clean) {
-            out.insert(unit_dir_abs.join(pat));
+        } else if !is_workspace_excluded(pat_clean, excludes) {
+            out.insert(normalize_lexical_path(&unit_dir_abs.join(pat)));
         }
     }
 
-    out.into_iter().collect()
+    (out.into_iter().collect(), walk_failed)
 }
 
 fn process_rust_unit(
@@ -752,17 +850,57 @@ fn process_rust_unit(
         warnings_out.push(msg);
     }
 
-    // Merge workspace members' dependencies (expanding globs and inheriting [workspace.dependencies] / [workspace.package].version)
+    // Merge workspace members' dependencies (expanding globs, inheriting [workspace.dependencies] / [workspace.package].version,
+    // and discovering implicit internal path dependencies when this unit is a [workspace] root)
     let mut workspace_member_ids: HashSet<CargoPkgId> = HashSet::new();
-    let expanded_members = expand_cargo_workspace_members(
+    let (expanded_members, walk_failed) = expand_cargo_workspace_members(
         unit_dir_abs,
         &manifest.workspace_members,
         &manifest.workspace_excludes,
         &mut notes,
         warnings_out,
     );
-    for m_dir in expanded_members {
+    if walk_failed {
+        parse_failed = true;
+    }
+
+    let unit_dir_norm = normalize_lexical_path(unit_dir_abs);
+    let mut member_queue: VecDeque<(PathBuf, bool)> = expanded_members
+        .into_iter()
+        .map(|d| (d, true))
+        .collect();
+    let mut visited_member_dirs: HashSet<PathBuf> = HashSet::new();
+    visited_member_dirs.insert(unit_dir_norm.clone());
+
+    if manifest.is_workspace_root {
+        for specs in manifest.deps.values() {
+            for spec in specs {
+                if let Some(lp) = &spec.local_path {
+                    let cand = normalize_lexical_path(&spec.base_dir.join(lp));
+                    if cand.starts_with(&unit_dir_norm) && cand != unit_dir_norm {
+                        let rel = cand
+                            .strip_prefix(&unit_dir_norm)
+                            .unwrap_or(&cand)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        if !is_workspace_excluded(&rel, &manifest.workspace_excludes) {
+                            member_queue.push_back((cand, false));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    while let Some((m_dir_raw, is_explicit)) = member_queue.pop_front() {
+        let m_dir = normalize_lexical_path(&m_dir_raw);
+        if !visited_member_dirs.insert(m_dir.clone()) {
+            continue;
+        }
         let m_toml = m_dir.join("Cargo.toml");
+        if !is_explicit && !m_toml.is_file() {
+            continue;
+        }
         let m_toml_rel = normalize_rel(repo_root, &m_toml);
         match fs::read(&m_toml) {
             Ok(m_bytes) => {
@@ -777,6 +915,10 @@ fn process_rust_unit(
                     manifest.workspace_package_version.as_deref(),
                 ) {
                     Ok(m_data) => {
+                        // Do not incorporate a nested [workspace] into the outer workspace
+                        if !is_explicit && m_data.is_workspace_root {
+                            continue;
+                        }
                         if m_data.has_target_deps {
                             let msg = format!(
                                 "{}: contiene [target.<cfg>.dependencies] no evaluadas en 4A v1; cobertura por plataforma parcial",
@@ -791,6 +933,25 @@ fn process_rust_unit(
                                 version: pv.clone(),
                                 source: None,
                             });
+                        }
+                        if manifest.is_workspace_root {
+                            for specs in m_data.deps.values() {
+                                for spec in specs {
+                                    if let Some(lp) = &spec.local_path {
+                                        let cand = normalize_lexical_path(&spec.base_dir.join(lp));
+                                        if cand.starts_with(&unit_dir_norm) && cand != unit_dir_norm {
+                                            let rel = cand
+                                                .strip_prefix(&unit_dir_norm)
+                                                .unwrap_or(&cand)
+                                                .to_string_lossy()
+                                                .replace('\\', "/");
+                                            if !is_workspace_excluded(&rel, &manifest.workspace_excludes) {
+                                                member_queue.push_back((cand, false));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                         for (dep_name, specs) in m_data.deps {
                             manifest.deps.entry(dep_name).or_default().extend(specs);
@@ -968,7 +1129,11 @@ fn process_rust_unit(
     // Determine exact set of direct CargoPkgIds (disambiguating multiple versions/sources of the same crate)
     let mut direct_ids: HashSet<CargoPkgId> = HashSet::new();
     for id in &all_ids {
-        if is_workspace_member_id(id) {
+        let has_local_path_dep = manifest
+            .deps
+            .get(&id.name)
+            .is_some_and(|specs| specs.iter().any(|s| s.local_path.is_some()));
+        if is_workspace_member_id(id) && !has_local_path_dep {
             continue;
         }
         if let Some(specs) = manifest.deps.get(&id.name) {
@@ -1010,7 +1175,7 @@ fn process_rust_unit(
     }
 
     for p in lock_pkgs {
-        if is_workspace_member_id(&p.id) {
+        if is_workspace_member_id(&p.id) && !direct_ids.contains(&p.id) {
             continue;
         }
         let edges: Vec<String> = parent_edges_by_id
