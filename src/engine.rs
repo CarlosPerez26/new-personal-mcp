@@ -1,4 +1,4 @@
-use crate::blocks::extract_file_blocks;
+use crate::blocks::{extract_file_blocks, FileBlocksReport};
 use crate::git_util::{current_git_ref, sha256_file, sha256_line_range};
 use crate::models::{
     BlockSpec, DiscrepancyInput, EvidenceInput, NextStep, RelationInput, StorageMode, ToolEnvelope,
@@ -8,8 +8,128 @@ use crate::scanner::run_panoramic_scan;
 use crate::storage::KnowledgeStore;
 use crate::twin::{sync_all_twins, sync_twin};
 use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
+
+const AST_MEM_CACHE_MAX_ENTRIES: usize = 2048;
+
+struct AstMemCache {
+    entries: HashMap<(String, String), (String, FileBlocksReport, u64)>,
+    lru_order: VecDeque<((String, String), u64)>,
+    tick: u64,
+}
+
+impl AstMemCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            lru_order: VecDeque::new(),
+            tick: 0,
+        }
+    }
+}
+
+fn ast_mem_cache() -> &'static Mutex<AstMemCache> {
+    static CACHE: OnceLock<Mutex<AstMemCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(AstMemCache::new()))
+}
+
+fn ast_cache_key(repo_root: &Path, rel_path: &str) -> (String, String) {
+    let canonical_repo = std::fs::canonicalize(repo_root)
+        .unwrap_or_else(|_| repo_root.to_path_buf())
+        .to_string_lossy()
+        .to_string();
+    let normalized_rel = rel_path.replace('\\', "/");
+    let normalized_rel = normalized_rel.trim_start_matches("./").to_string();
+    (canonical_repo, normalized_rel)
+}
+
+fn extract_file_blocks_cached(repo_root: &Path, rel_path: &str) -> Result<FileBlocksReport, String> {
+    if std::env::var("EXP_B_CACHE_MODE").ok().as_deref() == Some("none") {
+        return extract_file_blocks(repo_root, rel_path);
+    }
+
+    let audit_stats = std::env::var("EXP_B_AUDIT_STATS").ok().as_deref() == Some("1");
+    let key = ast_cache_key(repo_root, rel_path);
+
+    let full = match crate::git_util::resolve_safe_read_path(repo_root, rel_path) {
+        Ok(p) => p,
+        Err(e) => {
+            if let Ok(mut guard) = ast_mem_cache().lock() {
+                guard.entries.remove(&key);
+            }
+            return Err(e);
+        }
+    };
+
+    let bytes = match std::fs::read(&full) {
+        Ok(b) => b,
+        Err(_) => {
+            if let Ok(mut guard) = ast_mem_cache().lock() {
+                guard.entries.remove(&key);
+            }
+            if audit_stats {
+                eprintln!("EXP_B_STAT:read_err:{}", key.1);
+            }
+            return extract_file_blocks(repo_root, rel_path);
+        }
+    };
+    let sha = crate::git_util::sha256_bytes(&bytes);
+
+    if let Ok(mut guard) = ast_mem_cache().lock() {
+        let hit_rep = guard
+            .entries
+            .get(&key)
+            .and_then(|(csha, rep, _)| if *csha == sha { Some(rep.clone()) } else { None });
+        if let Some(rep) = hit_rep {
+            guard.tick = guard.tick.wrapping_add(1);
+            let t = guard.tick;
+            if let Some(entry) = guard.entries.get_mut(&key) {
+                entry.2 = t;
+            }
+            guard.lru_order.push_back((key.clone(), t));
+            if audit_stats {
+                eprintln!("EXP_B_STAT:hit:{}", key.1);
+            }
+            return Ok(rep);
+        }
+    }
+
+    let res = extract_file_blocks(repo_root, rel_path);
+    match res {
+        Ok(rep) => {
+            if let Ok(mut guard) = ast_mem_cache().lock() {
+                guard.tick = guard.tick.wrapping_add(1);
+                let t = guard.tick;
+                guard
+                    .entries
+                    .insert(key.clone(), (rep.file_sha256.clone(), rep.clone(), t));
+                guard.lru_order.push_back((key.clone(), t));
+                while guard.entries.len() > AST_MEM_CACHE_MAX_ENTRIES {
+                    if let Some((old_k, old_t)) = guard.lru_order.pop_front() {
+                        if guard.entries.get(&old_k).map(|e| e.2) == Some(old_t) {
+                            guard.entries.remove(&old_k);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if audit_stats {
+                eprintln!("EXP_B_STAT:miss:{}", key.1);
+            }
+            Ok(rep)
+        }
+        Err(e) => {
+            if let Ok(mut guard) = ast_mem_cache().lock() {
+                guard.entries.remove(&key);
+            }
+            Err(e)
+        }
+    }
+}
 
 pub fn tool_definitions() -> Value {
     let mut tools = json!([
@@ -444,7 +564,7 @@ fn handle_inspect_blocks(args: &Value) -> Result<ToolEnvelope, String> {
     let mut next_offset: Option<usize> = None;
 
     if let Some(fp) = file_path_opt {
-        let rep = extract_file_blocks(repo_root, fp)?;
+        let rep = extract_file_blocks_cached(repo_root, fp)?;
         for w in &rep.unresolved {
             warnings.push(format!("{}: {}", fp, w));
         }
@@ -475,7 +595,7 @@ fn handle_inspect_blocks(args: &Value) -> Result<ToolEnvelope, String> {
         }
 
         for f in &candidates[start..end] {
-            let rep = extract_file_blocks(repo_root, &f.path)?;
+            let rep = extract_file_blocks_cached(repo_root, &f.path)?;
             for w in &rep.unresolved {
                 warnings.push(format!("{}: {}", f.path, w));
             }
@@ -1007,7 +1127,7 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
     > = std::collections::HashMap::new();
 
     for sf in &scan_files {
-        if let Ok(rep) = extract_file_blocks(repo_root, sf) {
+        if let Ok(rep) = extract_file_blocks_cached(repo_root, sf) {
             file_ref_status.insert(sf.clone(), rep.reference_extraction_status.clone());
             for b in rep.blocks {
                 symbol_visibility.insert(b.symbol_identity.clone(), b.visibility);
@@ -1635,7 +1755,7 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
     let target_file_rel = target.split("::").next().unwrap_or(target);
     let target_ref_status = file_ref_status.get(target_file_rel).cloned().or_else(|| {
         if repo_root.join(target_file_rel).is_file() {
-            extract_file_blocks(repo_root, target_file_rel)
+            extract_file_blocks_cached(repo_root, target_file_rel)
                 .ok()
                 .map(|r| r.reference_extraction_status)
         } else {
