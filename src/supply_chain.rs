@@ -6,7 +6,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 #[derive(Debug, Clone, Serialize)]
@@ -23,6 +23,10 @@ pub struct DependencyEntry {
     pub declared_requirement: Option<String>,
     pub checksum_observed: Option<String>,
     pub resolved_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_path: Option<String>,
     pub dependency_kind: String,
     pub source_file: String,
     pub line_start: usize,
@@ -59,6 +63,7 @@ struct CollectedImports {
     rust_imports: HashMap<String, Vec<UsageSite>>,
     npm_imports: HashMap<String, Vec<UsageSite>>,
     go_imports: Vec<(String, UsageSite)>,
+    walk_warnings: BTreeSet<String>,
 }
 
 fn normalize_rel(root: &Path, path: &Path) -> String {
@@ -66,6 +71,17 @@ fn normalize_rel(root: &Path, path: &Path) -> String {
         .unwrap_or(path)
         .to_string_lossy()
         .replace('\\', "/")
+}
+
+fn find_key_line(text: &str, key: &str) -> usize {
+    let quoted = format!("\"{}\"", key);
+    for (idx, line) in text.lines().enumerate() {
+        let t = line.trim();
+        if t.contains(&quoted) || t.starts_with(&format!("{} ", key)) || t.starts_with(&format!("{}=", key)) {
+            return idx + 1;
+        }
+    }
+    1
 }
 
 fn normalize_npm_import(spec: &str) -> Option<String> {
@@ -100,8 +116,9 @@ fn collect_source_imports(repo_root: &Path) -> CollectedImports {
     let mut rust_imports: HashMap<String, Vec<UsageSite>> = HashMap::new();
     let mut npm_imports: HashMap<String, Vec<UsageSite>> = HashMap::new();
     let mut go_imports: Vec<(String, UsageSite)> = Vec::new();
+    let mut walk_warnings: BTreeSet<String> = BTreeSet::new();
 
-    for entry in WalkDir::new(repo_root)
+    for res in WalkDir::new(repo_root)
         .into_iter()
         .filter_entry(|e| {
             let name = e.file_name().to_string_lossy();
@@ -110,8 +127,18 @@ fn collect_source_imports(repo_root: &Path) -> CollectedImports {
                 ".git" | ".personal-mcp" | "node_modules" | "target" | "dist" | "build"
             )
         })
-        .filter_map(|e| e.ok())
     {
+        let entry = match res {
+            Ok(e) => e,
+            Err(err) => {
+                let p = err
+                    .path()
+                    .map(|p| normalize_rel(repo_root, p))
+                    .unwrap_or_else(|| "<unknown>".to_string());
+                walk_warnings.insert(format!("Error de recorrido en '{}': {}", p, err));
+                continue;
+            }
+        };
         if !entry.file_type().is_file() {
             continue;
         }
@@ -154,212 +181,268 @@ fn collect_source_imports(repo_root: &Path) -> CollectedImports {
         rust_imports,
         npm_imports,
         go_imports,
+        walk_warnings,
     }
+}
+
+#[derive(Clone, Default)]
+struct CargoDepSpec {
+    declared_req: Option<String>,
+    kind: String,
+    import_names: BTreeSet<String>,
+    local_path: Option<String>,
+    line: usize,
 }
 
 #[derive(Default)]
 struct CargoManifestData {
     package_name: Option<String>,
     lib_name: Option<String>,
-    // key = dependency package name (after package = "..." resolution)
-    // value = (declared_req, kind, crate_import_names, local_path)
-    deps: BTreeMap<String, (Option<String>, String, BTreeSet<String>, Option<String>)>,
+    workspace_members: Vec<String>,
+    workspace_deps: HashMap<String, (Option<String>, Option<String>, Option<String>)>,
+    deps: BTreeMap<String, CargoDepSpec>,
 }
 
-fn unquote(s: &str) -> String {
-    let t = s.trim();
-    if (t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')) {
-        t[1..t.len().saturating_sub(1)].to_string()
-    } else {
-        t.to_string()
-    }
-}
+fn parse_cargo_dep_table(
+    tbl: &toml::map::Map<String, toml::Value>,
+    kind: &str,
+    ws_deps: &HashMap<String, (Option<String>, Option<String>, Option<String>)>,
+    raw_text: &str,
+    out: &mut BTreeMap<String, CargoDepSpec>,
+) {
+    for (key, val) in tbl {
+        let line = find_key_line(raw_text, key);
+        match val {
+            toml::Value::String(ver) => {
+                let entry = out.entry(key.clone()).or_insert_with(|| CargoDepSpec {
+                    declared_req: Some(ver.clone()),
+                    kind: kind.to_string(),
+                    import_names: BTreeSet::new(),
+                    local_path: None,
+                    line,
+                });
+                entry.import_names.insert(key.replace('-', "_"));
+            }
+            toml::Value::Table(t) => {
+                let is_ws = t.get("workspace").and_then(|v| v.as_bool()).unwrap_or(false);
+                let ws_info = if is_ws { ws_deps.get(key) } else { None };
+                let real_pkg = t
+                    .get("package")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .or_else(|| ws_info.and_then(|w| w.1.clone()))
+                    .unwrap_or_else(|| key.clone());
+                let req = t
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .or_else(|| ws_info.and_then(|w| w.0.clone()));
+                let local_path = t
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .or_else(|| ws_info.and_then(|w| w.2.clone()));
 
-fn parse_inline_toml_table(val: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    let trimmed = val.trim();
-    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
-        return map;
-    }
-    let inner = &trimmed[1..trimmed.len() - 1];
-    let mut depth = 0usize;
-    let mut in_str = false;
-    let mut start = 0usize;
-    let bytes = inner.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        match b {
-            b'"' => in_str = !in_str,
-            b'[' | b'{' if !in_str => depth += 1,
-            b']' | b'}' if !in_str => depth = depth.saturating_sub(1),
-            b',' if !in_str && depth == 0 => {
-                if let Some((k, v)) = inner[start..i].split_once('=') {
-                    map.insert(k.trim().to_string(), unquote(v));
+                let entry = out.entry(real_pkg.clone()).or_insert_with(|| CargoDepSpec {
+                    declared_req: req.clone(),
+                    kind: kind.to_string(),
+                    import_names: BTreeSet::new(),
+                    local_path: local_path.clone(),
+                    line,
+                });
+                if entry.declared_req.is_none() {
+                    entry.declared_req = req;
                 }
-                start = i + 1;
+                if entry.local_path.is_none() {
+                    entry.local_path = local_path;
+                }
+                if t.contains_key("package") || ws_info.and_then(|w| w.1.as_ref()).is_some() {
+                    entry.import_names.insert(key.replace('-', "_"));
+                    entry.import_names.insert(key.clone());
+                } else {
+                    entry.import_names.insert(real_pkg.replace('-', "_"));
+                }
             }
             _ => {}
         }
     }
-    if start < inner.len() {
-        if let Some((k, v)) = inner[start..].split_once('=') {
-            map.insert(k.trim().to_string(), unquote(v));
-        }
-    }
-    map
 }
 
-fn parse_cargo_toml(content: &str) -> CargoManifestData {
-    let mut data = CargoManifestData::default();
-    let mut section = String::new();
-    for raw_line in content.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            section = line[1..line.len() - 1].trim().to_string();
-            continue;
-        }
-        let Some((k_raw, v_raw)) = line.split_once('=') else {
-            continue;
-        };
-        let key = unquote(k_raw);
-        let val = v_raw.trim();
+fn parse_cargo_toml(
+    content: &str,
+    inherited_ws_deps: Option<&HashMap<String, (Option<String>, Option<String>, Option<String>)>>,
+) -> Result<CargoManifestData, String> {
+    let val: toml::Value =
+        toml::from_str(content).map_err(|e| format!("TOML inválido en Cargo.toml: {}", e))?;
+    let root = val
+        .as_table()
+        .ok_or_else(|| "Cargo.toml no es una tabla TOML válida".to_string())?;
 
-        if section == "package" && key == "name" {
-            data.package_name = Some(unquote(val));
-        } else if section == "lib" && key == "name" {
-            data.lib_name = Some(unquote(val));
-        } else if matches!(
-            section.as_str(),
-            "dependencies" | "dev-dependencies" | "build-dependencies"
-        ) {
-            let kind = match section.as_str() {
-                "dev-dependencies" => "dev",
-                "build-dependencies" => "build",
-                _ => "direct",
-            };
-            if val.starts_with('{') {
-                let tbl = parse_inline_toml_table(val);
-                let real_pkg = tbl.get("package").cloned().unwrap_or_else(|| key.clone());
-                let req = tbl.get("version").cloned();
-                let local_path = tbl.get("path").cloned();
-                let entry = data
-                    .deps
-                    .entry(real_pkg.clone())
-                    .or_insert_with(|| (req.clone(), kind.to_string(), BTreeSet::new(), local_path.clone()));
-                if entry.0.is_none() {
-                    entry.0 = req;
+    let mut data = CargoManifestData::default();
+    if let Some(pkg) = root.get("package").and_then(|v| v.as_table()) {
+        data.package_name = pkg.get("name").and_then(|v| v.as_str()).map(|s| s.to_string());
+    }
+    if let Some(lib) = root.get("lib").and_then(|v| v.as_table()) {
+        data.lib_name = lib.get("name").and_then(|v| v.as_str()).map(|s| s.to_string());
+    }
+
+    if let Some(ws) = root.get("workspace").and_then(|v| v.as_table()) {
+        if let Some(members) = ws.get("members").and_then(|v| v.as_array()) {
+            for m in members {
+                if let Some(ms) = m.as_str() {
+                    data.workspace_members.push(ms.to_string());
                 }
-                if entry.3.is_none() {
-                    entry.3 = local_path;
+            }
+        }
+        if let Some(wdeps) = ws.get("dependencies").and_then(|v| v.as_table()) {
+            for (k, v) in wdeps {
+                match v {
+                    toml::Value::String(ver) => {
+                        data.workspace_deps.insert(k.clone(), (Some(ver.clone()), None, None));
+                    }
+                    toml::Value::Table(t) => {
+                        let ver = t.get("version").and_then(|x| x.as_str()).map(|s| s.to_string());
+                        let pkg = t.get("package").and_then(|x| x.as_str()).map(|s| s.to_string());
+                        let lp = t.get("path").and_then(|x| x.as_str()).map(|s| s.to_string());
+                        data.workspace_deps.insert(k.clone(), (ver, pkg, lp));
+                    }
+                    _ => {}
                 }
-                if tbl.contains_key("package") {
-                    entry.2.insert(key.replace('-', "_"));
-                    entry.2.insert(key);
-                } else {
-                    entry.2.insert(real_pkg.replace('-', "_"));
-                }
-            } else {
-                let req = Some(unquote(val));
-                let entry = data
-                    .deps
-                    .entry(key.clone())
-                    .or_insert_with(|| (req, kind.to_string(), BTreeSet::new(), None));
-                entry.2.insert(key.replace('-', "_"));
             }
         }
     }
-    data
+
+    let ws_ref = inherited_ws_deps.unwrap_or(&data.workspace_deps);
+    if let Some(t) = root.get("dependencies").and_then(|v| v.as_table()) {
+        parse_cargo_dep_table(t, "direct", ws_ref, content, &mut data.deps);
+    }
+    if let Some(t) = root.get("dev-dependencies").and_then(|v| v.as_table()) {
+        parse_cargo_dep_table(t, "dev", ws_ref, content, &mut data.deps);
+    }
+    if let Some(t) = root.get("build-dependencies").and_then(|v| v.as_table()) {
+        parse_cargo_dep_table(t, "build", ws_ref, content, &mut data.deps);
+    }
+
+    Ok(data)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct CargoPkgId {
+    name: String,
+    version: String,
+    source: Option<String>,
 }
 
 struct CargoLockPkg {
-    name: String,
-    version: String,
+    id: CargoPkgId,
     checksum: Option<String>,
-    deps: Vec<String>,
+    dep_specs: Vec<String>,
     line_start: usize,
     line_end: usize,
 }
 
-fn parse_cargo_lock(content: &str) -> Vec<CargoLockPkg> {
-    let mut pkgs = Vec::new();
-    let mut cur: Option<CargoLockPkg> = None;
-    let mut in_deps = false;
+fn parse_cargo_lock(content: &str) -> Result<Vec<CargoLockPkg>, String> {
+    if content.trim().is_empty() {
+        return Err("Cargo.lock está vacío".to_string());
+    }
+    let val: toml::Value =
+        toml::from_str(content).map_err(|e| format!("TOML inválido en Cargo.lock: {}", e))?;
+    let root = val
+        .as_table()
+        .ok_or_else(|| "Cargo.lock no es una tabla TOML válida".to_string())?;
+    let pkg_arr = root
+        .get("package")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "Cargo.lock no contiene entradas [[package]]".to_string())?;
 
-    for (idx, raw_line) in content.lines().enumerate() {
-        let line_no = idx + 1;
-        let line = raw_line.trim();
-        if line == "[[package]]" {
-            if let Some(mut p) = cur.take() {
-                p.line_end = line_no.saturating_sub(1).max(p.line_start);
-                pkgs.push(p);
-            }
-            cur = Some(CargoLockPkg {
-                name: String::new(),
-                version: String::new(),
-                checksum: None,
-                deps: Vec::new(),
-                line_start: line_no,
-                line_end: line_no,
-            });
-            in_deps = false;
-            continue;
-        }
-        let Some(p) = cur.as_mut() else {
-            continue;
-        };
-        if in_deps {
-            if line.starts_with(']') {
-                in_deps = false;
-                continue;
-            }
-            let cleaned = line.trim_end_matches(',');
-            let item = unquote(cleaned);
-            if let Some(dep_name) = item.split_whitespace().next() {
-                if !dep_name.is_empty() {
-                    p.deps.push(dep_name.to_string());
-                }
-            }
-            continue;
-        }
-        if let Some((k, v)) = line.split_once('=') {
-            let key = k.trim();
-            let val = v.trim();
-            match key {
-                "name" => p.name = unquote(val),
-                "version" => p.version = unquote(val),
-                "checksum" => p.checksum = Some(unquote(val)),
-                "dependencies" => {
-                    if val.starts_with('[') && val.ends_with(']') {
-                        let inner = &val[1..val.len() - 1];
-                        for part in inner.split(',') {
-                            let item = unquote(part);
-                            if let Some(dep_name) = item.split_whitespace().next() {
-                                if !dep_name.is_empty() {
-                                    p.deps.push(dep_name.to_string());
-                                }
-                            }
-                        }
-                    } else if val.starts_with('[') {
-                        in_deps = true;
-                    }
-                }
-                _ => {}
-            }
+    // Collect [[package]] line ranges in order
+    let mut pkg_lines: Vec<(usize, usize)> = Vec::new();
+    let mut starts: Vec<usize> = Vec::new();
+    for (idx, line) in content.lines().enumerate() {
+        if line.trim() == "[[package]]" {
+            starts.push(idx + 1);
         }
     }
-    if let Some(mut p) = cur {
-        p.line_end = content.lines().count().max(p.line_start);
-        pkgs.push(p);
+    let total_lines = content.lines().count().max(1);
+    for (i, &s) in starts.iter().enumerate() {
+        let e = starts
+            .get(i + 1)
+            .map(|ns| ns.saturating_sub(1).max(s))
+            .unwrap_or(total_lines);
+        pkg_lines.push((s, e));
     }
-    pkgs
+
+    let mut pkgs = Vec::with_capacity(pkg_arr.len());
+    for (i, pv) in pkg_arr.iter().enumerate() {
+        let pt = pv
+            .as_table()
+            .ok_or_else(|| format!("Entrada [[package]] #{} inválida en Cargo.lock", i))?;
+        let name = pt
+            .get("name")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("Entrada [[package]] #{} sin 'name' en Cargo.lock", i))?
+            .to_string();
+        let version = pt
+            .get("version")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("Entrada [[package]] '{}' sin 'version' en Cargo.lock", name))?
+            .to_string();
+        let source = pt
+            .get("source")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let checksum = pt
+            .get("checksum")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let mut dep_specs = Vec::new();
+        if let Some(deps) = pt.get("dependencies").and_then(|v| v.as_array()) {
+            for d in deps {
+                if let Some(ds) = d.as_str() {
+                    dep_specs.push(ds.to_string());
+                }
+            }
+        }
+        let (line_start, line_end) = pkg_lines.get(i).copied().unwrap_or((1, 1));
+        pkgs.push(CargoLockPkg {
+            id: CargoPkgId {
+                name,
+                version,
+                source,
+            },
+            checksum,
+            dep_specs,
+            line_start,
+            line_end,
+        });
+    }
+    Ok(pkgs)
 }
 
-fn resolve_local_cargo_lib_name(unit_dir: &Path, rel_path: &str) -> Option<String> {
-    let sub_toml = unit_dir.join(rel_path).join("Cargo.toml");
+fn resolve_cargo_dep_spec(spec: &str, all_ids: &[CargoPkgId]) -> Vec<CargoPkgId> {
+    // Format in Cargo.lock: "name", "name version", or "name version (source)"
+    let mut parts = spec.splitn(3, ' ');
+    let name = parts.next().unwrap_or("").trim();
+    let ver = parts.next().map(|s| s.trim());
+    let src = parts
+        .next()
+        .map(|s| s.trim().trim_start_matches('(').trim_end_matches(')'));
+
+    all_ids
+        .iter()
+        .filter(|id| {
+            id.name == name
+                && ver.is_none_or(|v| id.version == v)
+                && src.is_none_or(|s| id.source.as_deref() == Some(s))
+        })
+        .cloned()
+        .collect()
+}
+
+fn resolve_local_cargo_lib_name(base_dir: &Path, rel_path: &str) -> Option<String> {
+    let sub_toml = base_dir.join(rel_path).join("Cargo.toml");
     let content = fs::read_to_string(sub_toml).ok()?;
-    parse_cargo_toml(&content).lib_name
+    parse_cargo_toml(&content, None).ok()?.lib_name
 }
 
 fn process_rust_unit(
@@ -369,6 +452,7 @@ fn process_rust_unit(
     imports: &CollectedImports,
     units_out: &mut Vec<ManifestUnitReport>,
     deps_out: &mut Vec<DependencyEntry>,
+    warnings_out: &mut Vec<String>,
 ) {
     let toml_path = unit_dir_abs.join("Cargo.toml");
     let lock_path = unit_dir_abs.join("Cargo.lock");
@@ -383,18 +467,79 @@ fn process_rust_unit(
 
     let toml_bytes = fs::read(&toml_path).unwrap_or_default();
     let toml_sha = sha256_bytes(&toml_bytes);
-    let manifest = if has_toml {
-        parse_cargo_toml(&String::from_utf8_lossy(&toml_bytes))
+    let mut notes = Vec::new();
+    let mut parse_failed = false;
+
+    let mut manifest = if has_toml {
+        match parse_cargo_toml(&String::from_utf8_lossy(&toml_bytes), None) {
+            Ok(m) => m,
+            Err(e) => {
+                parse_failed = true;
+                notes.push(e.clone());
+                warnings_out.push(format!("{}: {}", toml_rel, e));
+                CargoManifestData::default()
+            }
+        }
     } else {
         CargoManifestData::default()
     };
+
+    // Merge workspace members' dependencies (inheriting [workspace.dependencies] for workspace = true)
+    let mut workspace_member_names: HashSet<String> = HashSet::new();
+    let mut member_dep_base_dirs: HashMap<String, PathBuf> = HashMap::new();
+    for m_rel in &manifest.workspace_members.clone() {
+        let m_dir = unit_dir_abs.join(m_rel);
+        let m_toml = m_dir.join("Cargo.toml");
+        if let Ok(m_text) = fs::read_to_string(&m_toml) {
+            if let Ok(m_data) = parse_cargo_toml(&m_text, Some(&manifest.workspace_deps)) {
+                if let Some(pn) = &m_data.package_name {
+                    workspace_member_names.insert(pn.clone());
+                }
+                for (dep_name, spec) in m_data.deps {
+                    member_dep_base_dirs.insert(dep_name.clone(), m_dir.clone());
+                    manifest.deps.entry(dep_name).or_insert(spec);
+                }
+            }
+        }
+    }
+    if let Some(pn) = &manifest.package_name {
+        workspace_member_names.insert(pn.clone());
+    }
 
     let mut lockfiles_detected = Vec::new();
     if has_lock {
         lockfiles_detected.push(lock_rel.clone());
     }
 
-    let unit_status = if has_lock {
+    let mut lock_pkgs_opt: Option<Vec<CargoLockPkg>> = None;
+    if has_lock {
+        match fs::read(&lock_path) {
+            Ok(lock_bytes) => {
+                let lock_sha = sha256_bytes(&lock_bytes);
+                match parse_cargo_lock(&String::from_utf8_lossy(&lock_bytes)) {
+                    Ok(pkgs) => {
+                        lock_pkgs_opt = Some(pkgs);
+                        let _ = lock_sha;
+                    }
+                    Err(e) => {
+                        parse_failed = true;
+                        notes.push(e.clone());
+                        warnings_out.push(format!("{}: {}", lock_rel, e));
+                    }
+                }
+            }
+            Err(e) => {
+                parse_failed = true;
+                let msg = format!("No se pudo leer {}: {}", lock_rel, e);
+                notes.push(msg.clone());
+                warnings_out.push(msg);
+            }
+        }
+    }
+
+    let unit_status = if parse_failed {
+        "partial_manifest_only".to_string()
+    } else if has_lock && lock_pkgs_opt.is_some() {
         "pinned_in_lockfile".to_string()
     } else {
         "manifest_only_unpinned".to_string()
@@ -407,13 +552,15 @@ fn process_rust_unit(
         lockfiles_detected,
         lockfile_inventory_status: unit_status.clone(),
         unsupported_lockfiles_detected: vec![],
-        notes: vec![],
+        notes,
     });
 
-    if !has_lock {
-        for (pkg, (req, kind, mut import_names, local_path)) in manifest.deps {
-            if let Some(lp) = &local_path {
-                if let Some(lib_name) = resolve_local_cargo_lib_name(unit_dir_abs, lp) {
+    let Some(lock_pkgs) = lock_pkgs_opt else {
+        for (pkg, spec) in manifest.deps {
+            let mut import_names = spec.import_names;
+            if let Some(lp) = &spec.local_path {
+                let base = member_dep_base_dirs.get(&pkg).map(|p| p.as_path()).unwrap_or(unit_dir_abs);
+                if let Some(lib_name) = resolve_local_cargo_lib_name(base, lp) {
                     import_names.insert(lib_name);
                 }
             }
@@ -431,13 +578,15 @@ fn process_rust_unit(
             deps_out.push(DependencyEntry {
                 ecosystem: "crates.io".to_string(),
                 name: pkg,
-                declared_requirement: req,
+                declared_requirement: spec.declared_req,
                 checksum_observed: None,
                 resolved_version: None,
-                dependency_kind: kind,
+                source: None,
+                install_path: None,
+                dependency_kind: spec.kind,
                 source_file: toml_rel.clone(),
-                line_start: 1,
-                line_end: 1,
+                line_start: spec.line,
+                line_end: spec.line,
                 file_sha256: toml_sha.clone(),
                 lockfile_inventory_status: unit_status.clone(),
                 usage_reachability_status: reach.to_string(),
@@ -447,60 +596,83 @@ fn process_rust_unit(
             });
         }
         return;
-    }
+    };
 
     let lock_bytes = fs::read(&lock_path).unwrap_or_default();
     let lock_sha = sha256_bytes(&lock_bytes);
-    let lock_pkgs = parse_cargo_lock(&String::from_utf8_lossy(&lock_bytes));
 
-    let mut parent_edges: HashMap<String, BTreeSet<String>> = HashMap::new();
-    let mut children_by_pkg: HashMap<String, Vec<String>> = HashMap::new();
+    let all_ids: Vec<CargoPkgId> = lock_pkgs.iter().map(|p| p.id.clone()).collect();
+    let mut name_counts: HashMap<String, usize> = HashMap::new();
+    for id in &all_ids {
+        *name_counts.entry(id.name.clone()).or_insert(0) += 1;
+    }
+
+    let mut parent_edges_by_id: HashMap<CargoPkgId, BTreeSet<String>> = HashMap::new();
+    let mut children_by_id: HashMap<CargoPkgId, Vec<CargoPkgId>> = HashMap::new();
+
     for p in &lock_pkgs {
-        for child in &p.deps {
-            children_by_pkg.entry(p.name.clone()).or_default().push(child.clone());
-            parent_edges
-                .entry(child.clone())
-                .or_default()
-                .insert(format!("{} -> {}", p.name, child));
+        for spec in &p.dep_specs {
+            let resolved_children = resolve_cargo_dep_spec(spec, &all_ids);
+            for child_id in resolved_children {
+                children_by_id
+                    .entry(p.id.clone())
+                    .or_default()
+                    .push(child_id.clone());
+                let edge_label = if name_counts.get(&child_id.name).copied().unwrap_or(0) > 1
+                    || name_counts.get(&p.id.name).copied().unwrap_or(0) > 1
+                {
+                    format!("{}@{} -> {}@{}", p.id.name, p.id.version, child_id.name, child_id.version)
+                } else {
+                    format!("{} -> {}", p.id.name, child_id.name)
+                };
+                parent_edges_by_id
+                    .entry(child_id)
+                    .or_default()
+                    .insert(edge_label);
+            }
         }
     }
 
-    // Classify transitive reachability from Cargo.toml direct roots
-    let mut transitive_set: HashSet<String> = HashSet::new();
-    let mut queue: VecDeque<String> = VecDeque::new();
-    for root_pkg in manifest.deps.keys() {
-        if let Some(children) = children_by_pkg.get(root_pkg) {
-            for c in children {
-                if !manifest.deps.contains_key(c) && transitive_set.insert(c.clone()) {
-                    queue.push_back(c.clone());
+    let mut transitive_ids: HashSet<CargoPkgId> = HashSet::new();
+    let mut queue: VecDeque<CargoPkgId> = VecDeque::new();
+    for id in &all_ids {
+        if manifest.deps.contains_key(&id.name) {
+            if let Some(children) = children_by_id.get(id) {
+                for c in children {
+                    if !manifest.deps.contains_key(&c.name) && transitive_ids.insert(c.clone()) {
+                        queue.push_back(c.clone());
+                    }
                 }
             }
         }
     }
     while let Some(cur) = queue.pop_front() {
-        if let Some(children) = children_by_pkg.get(&cur) {
+        if let Some(children) = children_by_id.get(&cur) {
             for c in children {
-                if !manifest.deps.contains_key(c) && transitive_set.insert(c.clone()) {
+                if !manifest.deps.contains_key(&c.name) && transitive_ids.insert(c.clone()) {
                     queue.push_back(c.clone());
                 }
             }
         }
     }
 
-    let root_pkg_name = manifest.package_name.as_deref();
     for p in lock_pkgs {
-        if root_pkg_name == Some(p.name.as_str()) {
+        if workspace_member_names.contains(&p.id.name) {
             continue;
         }
-        let edges: Vec<String> = parent_edges
-            .get(&p.name)
+        let edges: Vec<String> = parent_edges_by_id
+            .get(&p.id)
             .map(|s| s.iter().cloned().collect())
             .unwrap_or_default();
 
-        if let Some((req, kind, mut import_names, local_path)) = manifest.deps.get(&p.name).cloned()
-        {
-            if let Some(lp) = &local_path {
-                if let Some(lib_name) = resolve_local_cargo_lib_name(unit_dir_abs, lp) {
+        if let Some(spec) = manifest.deps.get(&p.id.name).cloned() {
+            let mut import_names = spec.import_names;
+            if let Some(lp) = &spec.local_path {
+                let base = member_dep_base_dirs
+                    .get(&p.id.name)
+                    .map(|d| d.as_path())
+                    .unwrap_or(unit_dir_abs);
+                if let Some(lib_name) = resolve_local_cargo_lib_name(base, lp) {
                     import_names.insert(lib_name);
                 }
             }
@@ -517,11 +689,13 @@ fn process_rust_unit(
             };
             deps_out.push(DependencyEntry {
                 ecosystem: "crates.io".to_string(),
-                name: p.name,
-                declared_requirement: req,
+                name: p.id.name,
+                declared_requirement: spec.declared_req,
                 checksum_observed: p.checksum,
-                resolved_version: Some(p.version),
-                dependency_kind: kind,
+                resolved_version: Some(p.id.version),
+                source: p.id.source,
+                install_path: None,
+                dependency_kind: spec.kind,
                 source_file: lock_rel.clone(),
                 line_start: p.line_start,
                 line_end: p.line_end,
@@ -533,17 +707,19 @@ fn process_rust_unit(
                 directives: vec![],
             });
         } else {
-            let kind = if transitive_set.contains(&p.name) {
+            let kind = if transitive_ids.contains(&p.id) {
                 "transitive"
             } else {
                 "unknown"
             };
             deps_out.push(DependencyEntry {
                 ecosystem: "crates.io".to_string(),
-                name: p.name,
+                name: p.id.name,
                 declared_requirement: None,
                 checksum_observed: p.checksum,
-                resolved_version: Some(p.version),
+                resolved_version: Some(p.id.version),
+                source: p.id.source,
+                install_path: None,
                 dependency_kind: kind.to_string(),
                 source_file: lock_rel.clone(),
                 line_start: p.line_start,
@@ -559,6 +735,56 @@ fn process_rust_unit(
     }
 }
 
+struct NpmLockNode {
+    install_path: String,
+    name: String,
+    version: String,
+    integrity: Option<String>,
+    kind: String,
+    line: usize,
+}
+
+fn collect_npm_v1_deps(
+    deps: &serde_json::Map<String, Value>,
+    prefix: &str,
+    lock_text: &str,
+    out: &mut Vec<NpmLockNode>,
+) {
+    for (name, val) in deps {
+        let install_path = if prefix.is_empty() {
+            format!("node_modules/{}", name)
+        } else {
+            format!("{}/node_modules/{}", prefix, name)
+        };
+        if let Some(ver) = val.get("version").and_then(|v| v.as_str()) {
+            let integrity = val
+                .get("integrity")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let kind = if val.get("optional").and_then(|v| v.as_bool()).unwrap_or(false) {
+                "optional"
+            } else if val.get("peer").and_then(|v| v.as_bool()).unwrap_or(false) {
+                "peer"
+            } else if val.get("dev").and_then(|v| v.as_bool()).unwrap_or(false) {
+                "dev"
+            } else {
+                "transitive"
+            };
+            out.push(NpmLockNode {
+                install_path: install_path.clone(),
+                name: name.clone(),
+                version: ver.to_string(),
+                integrity,
+                kind: kind.to_string(),
+                line: find_key_line(lock_text, name),
+            });
+        }
+        if let Some(sub) = val.get("dependencies").and_then(|v| v.as_object()) {
+            collect_npm_v1_deps(sub, &install_path, lock_text, out);
+        }
+    }
+}
+
 fn process_npm_unit(
     repo_root: &Path,
     unit_dir_abs: &Path,
@@ -566,6 +792,7 @@ fn process_npm_unit(
     imports: &CollectedImports,
     units_out: &mut Vec<ManifestUnitReport>,
     deps_out: &mut Vec<DependencyEntry>,
+    warnings_out: &mut Vec<String>,
 ) {
     let pkg_json_path = unit_dir_abs.join("package.json");
     let pkg_lock_path = unit_dir_abs.join("package-lock.json");
@@ -597,45 +824,132 @@ fn process_npm_unit(
         unsupported_lockfiles.push(r);
     }
 
-    let unit_status = if lockfiles_detected.len() > 1 {
-        "ambiguous_multiple_lockfiles".to_string()
-    } else if has_pkg_lock {
-        "pinned_in_lockfile".to_string()
-    } else if has_yarn || has_pnpm {
-        "unsupported_lockfile_format".to_string()
+    let mut notes = Vec::new();
+    let pkg_rel = normalize_rel(repo_root, &pkg_json_path);
+    let pkg_bytes = fs::read(&pkg_json_path).unwrap_or_default();
+    let pkg_sha = sha256_bytes(&pkg_bytes);
+    let pkg_text = String::from_utf8_lossy(&pkg_bytes);
+    let mut pkg_parse_err = false;
+    let pkg_val: Value = if has_pkg {
+        match serde_json::from_slice(&pkg_bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                pkg_parse_err = true;
+                let msg = format!("JSON inválido en {}: {}", pkg_rel, e);
+                notes.push(msg.clone());
+                warnings_out.push(msg);
+                json!({})
+            }
+        }
     } else {
-        "manifest_only_unpinned".to_string()
+        json!({})
     };
 
-    let mut notes = Vec::new();
-    if unit_status == "ambiguous_multiple_lockfiles" {
+    let mut direct_reqs: BTreeMap<String, (String, String, usize)> = BTreeMap::new();
+    for (field, kind) in [
+        ("dependencies", "direct"),
+        ("devDependencies", "dev"),
+        ("optionalDependencies", "optional"),
+        ("peerDependencies", "peer"),
+    ] {
+        if let Some(obj) = pkg_val.get(field).and_then(|v| v.as_object()) {
+            for (k, v) in obj {
+                let lno = find_key_line(&pkg_text, k);
+                direct_reqs
+                    .entry(k.clone())
+                    .or_insert_with(|| (v.as_str().unwrap_or("*").to_string(), kind.to_string(), lno));
+            }
+        }
+    }
+
+    let lock_rel = normalize_rel(repo_root, &pkg_lock_path);
+    let lock_bytes = if has_pkg_lock {
+        fs::read(&pkg_lock_path).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let lock_sha = sha256_bytes(&lock_bytes);
+    let lock_text = String::from_utf8_lossy(&lock_bytes);
+
+    let mut lock_nodes: Vec<NpmLockNode> = Vec::new();
+    let mut lock_parse_err = false;
+    let mut lock_version_unsupported = false;
+
+    if has_pkg_lock {
+        match serde_json::from_slice::<Value>(&lock_bytes) {
+            Ok(lv) => {
+                let lver = lv.get("lockfileVersion").and_then(|v| v.as_u64());
+                if !matches!(lver, Some(1) | Some(2) | Some(3)) {
+                    lock_version_unsupported = true;
+                    let msg = format!(
+                        "lockfileVersion no soportada en {}: {:?}",
+                        lock_rel, lver
+                    );
+                    notes.push(msg.clone());
+                    warnings_out.push(msg);
+                } else if let Some(pkgs) = lv.get("packages").and_then(|v| v.as_object()) {
+                    for (k, entry) in pkgs {
+                        if k.is_empty() {
+                            continue;
+                        }
+                        let name = k.rsplit("node_modules/").next().unwrap_or(k).to_string();
+                        if let Some(ver) = entry.get("version").and_then(|v| v.as_str()) {
+                            let integrity = entry
+                                .get("integrity")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string());
+                            let kind = if entry.get("optional").and_then(|v| v.as_bool()).unwrap_or(false) {
+                                "optional"
+                            } else if entry.get("peer").and_then(|v| v.as_bool()).unwrap_or(false) {
+                                "peer"
+                            } else if entry.get("dev").and_then(|v| v.as_bool()).unwrap_or(false) {
+                                "dev"
+                            } else {
+                                "transitive"
+                            };
+                            lock_nodes.push(NpmLockNode {
+                                install_path: k.clone(),
+                                name,
+                                version: ver.to_string(),
+                                integrity,
+                                kind: kind.to_string(),
+                                line: find_key_line(&lock_text, k),
+                            });
+                        }
+                    }
+                } else if let Some(deps) = lv.get("dependencies").and_then(|v| v.as_object()) {
+                    collect_npm_v1_deps(deps, "", &lock_text, &mut lock_nodes);
+                } else {
+                    lock_parse_err = true;
+                    let msg = format!("{} no contiene 'packages' ni 'dependencies'", lock_rel);
+                    notes.push(msg.clone());
+                    warnings_out.push(msg);
+                }
+            }
+            Err(e) => {
+                lock_parse_err = true;
+                let msg = format!("JSON inválido en {}: {}", lock_rel, e);
+                notes.push(msg.clone());
+                warnings_out.push(msg);
+            }
+        }
+    }
+
+    let unit_status = if lockfiles_detected.len() > 1 {
         notes.push(format!(
             "Lockfiles competidores detectados ({}); señal de ambigüedad sin asumir cuál gobierna.",
             lockfiles_detected.join(", ")
         ));
-    }
-
-    let pkg_rel = normalize_rel(repo_root, &pkg_json_path);
-    let pkg_bytes = fs::read(&pkg_json_path).unwrap_or_default();
-    let pkg_sha = sha256_bytes(&pkg_bytes);
-    let pkg_val: Value = serde_json::from_slice(&pkg_bytes).unwrap_or(json!({}));
-
-    let mut direct_reqs: BTreeMap<String, (String, String)> = BTreeMap::new();
-    if let Some(obj) = pkg_val.get("dependencies").and_then(|v| v.as_object()) {
-        for (k, v) in obj {
-            direct_reqs.insert(
-                k.clone(),
-                (v.as_str().unwrap_or("*").to_string(), "direct".to_string()),
-            );
-        }
-    }
-    if let Some(obj) = pkg_val.get("devDependencies").and_then(|v| v.as_object()) {
-        for (k, v) in obj {
-            direct_reqs
-                .entry(k.clone())
-                .or_insert_with(|| (v.as_str().unwrap_or("*").to_string(), "dev".to_string()));
-        }
-    }
+        "ambiguous_multiple_lockfiles".to_string()
+    } else if lock_version_unsupported || (!has_pkg_lock && (has_yarn || has_pnpm)) {
+        "unsupported_lockfile_format".to_string()
+    } else if lock_parse_err || pkg_parse_err {
+        "partial_manifest_only".to_string()
+    } else if has_pkg_lock {
+        "pinned_in_lockfile".to_string()
+    } else {
+        "manifest_only_unpinned".to_string()
+    };
 
     units_out.push(ManifestUnitReport {
         unit_dir: unit_dir_rel.to_string(),
@@ -647,87 +961,44 @@ fn process_npm_unit(
         notes,
     });
 
-    let mut lock_versions: BTreeMap<String, (String, Option<String>, bool)> = BTreeMap::new();
-    let lock_rel = normalize_rel(repo_root, &pkg_lock_path);
-    let lock_bytes = if has_pkg_lock {
-        fs::read(&pkg_lock_path).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let lock_sha = sha256_bytes(&lock_bytes);
-
-    if has_pkg_lock {
-        if let Ok(lv) = serde_json::from_slice::<Value>(&lock_bytes) {
-            if let Some(pkgs) = lv.get("packages").and_then(|v| v.as_object()) {
-                for (k, entry) in pkgs {
-                    if k.is_empty() {
-                        continue;
-                    }
-                    let name = k
-                        .rsplit("node_modules/")
-                        .next()
-                        .unwrap_or(k)
-                        .to_string();
-                    if let Some(ver) = entry.get("version").and_then(|v| v.as_str()) {
-                        let integrity = entry
-                            .get("integrity")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string());
-                        let is_dev = entry.get("dev").and_then(|v| v.as_bool()).unwrap_or(false);
-                        lock_versions
-                            .entry(name)
-                            .or_insert_with(|| (ver.to_string(), integrity, is_dev));
-                    }
-                }
-            } else if let Some(deps) = lv.get("dependencies").and_then(|v| v.as_object()) {
-                for (k, entry) in deps {
-                    if let Some(ver) = entry.get("version").and_then(|v| v.as_str()) {
-                        let integrity = entry
-                            .get("integrity")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string());
-                        let is_dev = entry.get("dev").and_then(|v| v.as_bool()).unwrap_or(false);
-                        lock_versions
-                            .entry(k.clone())
-                            .or_insert_with(|| (ver.to_string(), integrity, is_dev));
-                    }
-                }
-            }
-        }
-    }
-
     let allow_resolved = unit_status == "pinned_in_lockfile";
-    let mut emitted: HashSet<String> = HashSet::new();
+    let mut emitted_top_direct: HashSet<String> = HashSet::new();
 
-    for (name, (req, kind)) in &direct_reqs {
-        emitted.insert(name.clone());
-        let (resolved, checksum, src_file, src_sha) = if let Some((ver, integ, _)) = lock_versions.get(name) {
-            (
-                if allow_resolved { Some(ver.clone()) } else { None },
-                integ.clone(),
-                lock_rel.clone(),
-                lock_sha.clone(),
-            )
+    for node in lock_nodes {
+        let is_top_level = node.install_path == format!("node_modules/{}", node.name);
+        let direct_info = if is_top_level {
+            direct_reqs.get(&node.name).cloned()
         } else {
-            (None, None, pkg_rel.clone(), pkg_sha.clone())
+            None
         };
-        let sites = imports.npm_imports.get(name).cloned().unwrap_or_default();
-        let reach = if !sites.is_empty() {
-            "direct_import_observed"
+        if direct_info.is_some() {
+            emitted_top_direct.insert(node.name.clone());
+        }
+        let (declared_req, kind, reach, sites) = if let Some((req, dk, _)) = direct_info {
+            let sites = imports.npm_imports.get(&node.name).cloned().unwrap_or_default();
+            let reach = if !sites.is_empty() {
+                "direct_import_observed"
+            } else {
+                "no_static_import_observed"
+            };
+            (Some(req), dk, reach, sites)
         } else {
-            "no_static_import_observed"
+            (None, node.kind, "transitive_or_indirect", vec![])
         };
+
         deps_out.push(DependencyEntry {
             ecosystem: "npm".to_string(),
-            name: name.clone(),
-            declared_requirement: Some(req.clone()),
-            checksum_observed: checksum,
-            resolved_version: resolved,
-            dependency_kind: kind.clone(),
-            source_file: src_file,
-            line_start: 1,
-            line_end: 1,
-            file_sha256: src_sha,
+            name: node.name,
+            declared_requirement: declared_req,
+            checksum_observed: node.integrity,
+            resolved_version: if allow_resolved { Some(node.version) } else { None },
+            source: None,
+            install_path: Some(node.install_path),
+            dependency_kind: kind,
+            source_file: lock_rel.clone(),
+            line_start: node.line,
+            line_end: node.line,
+            file_sha256: lock_sha.clone(),
             lockfile_inventory_status: unit_status.clone(),
             usage_reachability_status: reach.to_string(),
             usage_sites: sites,
@@ -736,25 +1007,32 @@ fn process_npm_unit(
         });
     }
 
-    for (name, (ver, integ, is_dev)) in lock_versions {
-        if emitted.contains(&name) {
+    for (name, (req, kind, lno)) in direct_reqs {
+        if emitted_top_direct.contains(&name) {
             continue;
         }
-        let kind = if is_dev { "dev" } else { "transitive" };
+        let sites = imports.npm_imports.get(&name).cloned().unwrap_or_default();
+        let reach = if !sites.is_empty() {
+            "direct_import_observed"
+        } else {
+            "no_static_import_observed"
+        };
         deps_out.push(DependencyEntry {
             ecosystem: "npm".to_string(),
             name,
-            declared_requirement: None,
-            checksum_observed: integ,
-            resolved_version: if allow_resolved { Some(ver) } else { None },
-            dependency_kind: kind.to_string(),
-            source_file: lock_rel.clone(),
-            line_start: 1,
-            line_end: 1,
-            file_sha256: lock_sha.clone(),
+            declared_requirement: Some(req),
+            checksum_observed: None,
+            resolved_version: None,
+            source: None,
+            install_path: None,
+            dependency_kind: kind,
+            source_file: pkg_rel.clone(),
+            line_start: lno,
+            line_end: lno,
+            file_sha256: pkg_sha.clone(),
             lockfile_inventory_status: unit_status.clone(),
-            usage_reachability_status: "transitive_or_indirect".to_string(),
-            usage_sites: vec![],
+            usage_reachability_status: reach.to_string(),
+            usage_sites: sites,
             dependency_edges: vec![],
             directives: vec![],
         });
@@ -828,12 +1106,13 @@ fn process_go_unit(
             continue;
         }
 
-        let parse_req_line = |s: &str, lno: usize, ind: bool, out: &mut Vec<(String, String, bool, usize)>| {
-            let toks: Vec<&str> = s.split_whitespace().collect();
-            if toks.len() >= 2 {
-                out.push((toks[0].to_string(), toks[1].to_string(), ind, lno));
-            }
-        };
+        let parse_req_line =
+            |s: &str, lno: usize, ind: bool, out: &mut Vec<(String, String, bool, usize)>| {
+                let toks: Vec<&str> = s.split_whitespace().collect();
+                if toks.len() >= 2 {
+                    out.push((toks[0].to_string(), toks[1].to_string(), ind, lno));
+                }
+            };
         let parse_rep_line = |s: &str, out: &mut HashMap<String, String>| {
             if let Some((lhs, rhs)) = s.split_once("=>") {
                 let mod_tok = lhs.split_whitespace().next().unwrap_or("").trim();
@@ -921,6 +1200,8 @@ fn process_go_unit(
             declared_requirement: Some(ver),
             checksum_observed: checksum,
             resolved_version: None,
+            source: None,
+            install_path: None,
             dependency_kind: if is_indirect { "transitive" } else { "direct" }.to_string(),
             source_file: mod_rel.clone(),
             line_start: line_no,
@@ -960,12 +1241,13 @@ pub fn handle_dependency_inventory(args: &Value) -> Result<ToolEnvelope, String>
     let git_ref = current_git_ref(repo_root);
 
     let imports = collect_source_imports(repo_root);
+    let mut warnings: Vec<String> = imports.walk_warnings.iter().cloned().collect();
 
     let mut unit_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     let go_work_path = repo_root.join("go.work");
     let has_go_work = go_work_path.is_file();
 
-    for entry in WalkDir::new(repo_root)
+    for res in WalkDir::new(repo_root)
         .into_iter()
         .filter_entry(|e| {
             let name = e.file_name().to_string_lossy();
@@ -974,8 +1256,21 @@ pub fn handle_dependency_inventory(args: &Value) -> Result<ToolEnvelope, String>
                 ".git" | ".personal-mcp" | "node_modules" | "target" | "dist" | "build"
             )
         })
-        .filter_map(|e| e.ok())
     {
+        let entry = match res {
+            Ok(e) => e,
+            Err(err) => {
+                let p = err
+                    .path()
+                    .map(|p| normalize_rel(repo_root, p))
+                    .unwrap_or_else(|| "<unknown>".to_string());
+                let msg = format!("Error de recorrido en '{}': {}", p, err);
+                if !warnings.contains(&msg) {
+                    warnings.push(msg);
+                }
+                continue;
+            }
+        };
         if !entry.file_type().is_file() {
             continue;
         }
@@ -1004,10 +1299,7 @@ pub fn handle_dependency_inventory(args: &Value) -> Result<ToolEnvelope, String>
         let dir_rel = if dir_abs == repo_root {
             ".".to_string()
         } else {
-            let rel = normalize_rel(repo_root, &dir_abs);
-            // Skip nested sub-crates inside crates/ if parent already has Cargo.lock, unless they have their own Cargo.lock or package.json/go.mod
-            let _ = Component::Normal("".as_ref());
-            rel
+            normalize_rel(repo_root, &dir_abs)
         };
 
         let is_local_subcrate = dir_abs != repo_root
@@ -1023,6 +1315,7 @@ pub fn handle_dependency_inventory(args: &Value) -> Result<ToolEnvelope, String>
                 &imports,
                 &mut manifest_units,
                 &mut dependencies,
+                &mut warnings,
             );
         }
         process_npm_unit(
@@ -1032,6 +1325,7 @@ pub fn handle_dependency_inventory(args: &Value) -> Result<ToolEnvelope, String>
             &imports,
             &mut manifest_units,
             &mut dependencies,
+            &mut warnings,
         );
         process_go_unit(
             repo_root,
@@ -1049,6 +1343,8 @@ pub fn handle_dependency_inventory(args: &Value) -> Result<ToolEnvelope, String>
             .cmp(&b.ecosystem)
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.resolved_version.cmp(&b.resolved_version))
+            .then_with(|| a.install_path.cmp(&b.install_path))
+            .then_with(|| a.source.cmp(&b.source))
             .then_with(|| a.source_file.cmp(&b.source_file))
     });
 
@@ -1061,7 +1357,6 @@ pub fn handle_dependency_inventory(args: &Value) -> Result<ToolEnvelope, String>
 
     let repo_status = aggregate_repo_status(&manifest_units);
 
-    let mut warnings = Vec::new();
     if has_go_work {
         warnings.push(
             "Workspace go.work detectado: resolución MVS completa de Go no verificada sin ejecutar CLI `go` (lockfile_inventory_status: partial_manifest_only).".to_string(),

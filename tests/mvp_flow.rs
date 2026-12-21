@@ -6376,6 +6376,256 @@ fn stage4a_multi_manifest_mixed_aggregation_and_events_untouched() {
     assert_eq!(events_before, events_after, "dependency_inventory must not mutate events.jsonl");
 }
 
+#[test]
+fn stage4a_cargo_two_versions_two_sources_workspace_true_and_invalid_toml() {
+    // 1. Cargo: two versions + two sources of same crate + workspace.dependencies / workspace = true
+    {
+        let tmp = TempDir::new().expect("create temp dir");
+        let repo = tmp.path();
+        fs::create_dir_all(repo.join("crates/member_a/src")).unwrap();
+
+        fs::write(
+            repo.join("Cargo.toml"),
+            r#"[workspace]
+members = ["crates/member_a"]
+resolver = "2"
+
+[workspace.dependencies]
+shared_ws = { version = "1.5.0", package = "ws-real" }
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            repo.join("crates/member_a/Cargo.toml"),
+            r#"[package]
+name = "member_a"
+version = "0.1.0"
+
+[dependencies]
+shared_ws = { workspace = true }
+alpha = "1.0"
+beta = "1.0"
+"#,
+        )
+        .unwrap();
+        fs::write(repo.join("crates/member_a/src/lib.rs"), "pub fn f() {}\n").unwrap();
+
+        fs::write(
+            repo.join("Cargo.lock"),
+            r#"version = 3
+
+[[package]]
+name = "member_a"
+version = "0.1.0"
+dependencies = [
+ "alpha",
+ "beta",
+ "ws-real",
+]
+
+[[package]]
+name = "alpha"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+dependencies = [
+ "dup_crate 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)",
+]
+
+[[package]]
+name = "beta"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+dependencies = [
+ "dup_crate 2.0.0 (git+https://example.com/dup_crate.git#abcd)",
+]
+
+[[package]]
+name = "dup_crate"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "dup_crate"
+version = "2.0.0"
+source = "git+https://example.com/dup_crate.git#abcd"
+
+[[package]]
+name = "ws-real"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#,
+        )
+        .unwrap();
+
+        let repo_str = repo.to_string_lossy().to_string();
+        dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+        let out = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+        assert_eq!(out.data["lockfile_inventory_status"], "pinned_in_lockfile");
+
+        let deps = out.data["dependencies"].as_array().unwrap();
+        let dups: Vec<_> = deps.iter().filter(|d| d["name"] == "dup_crate").collect();
+        assert_eq!(dups.len(), 2, "two versions/sources of dup_crate must remain distinct nodes: {:?}", dups);
+        assert!(dups.iter().any(|d| d["resolved_version"] == "1.0.0" && d["dependency_kind"] == "transitive"));
+        assert!(dups.iter().any(|d| d["resolved_version"] == "2.0.0" && d["dependency_kind"] == "transitive"));
+
+        let ws_real = deps.iter().find(|d| d["name"] == "ws-real").expect("workspace = true dep resolved");
+        assert_eq!(ws_real["dependency_kind"], "direct");
+        assert_eq!(ws_real["resolved_version"], "1.5.0");
+    }
+
+    // 2. Cargo: invalid Cargo.lock TOML must NOT report pinned_in_lockfile
+    {
+        let tmp = TempDir::new().expect("create temp dir");
+        let repo = tmp.path();
+        fs::write(repo.join("Cargo.toml"), "[package]\nname = \"bad\"\nversion = \"0.1.0\"\n").unwrap();
+        fs::write(repo.join("Cargo.lock"), "[[[broken toml ===").unwrap();
+        let repo_str = repo.to_string_lossy().to_string();
+        dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+        let out = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+        assert_ne!(
+            out.data["lockfile_inventory_status"], "pinned_in_lockfile",
+            "invalid Cargo.lock must never be reported as pinned_in_lockfile"
+        );
+        assert!(!out.warnings.is_empty(), "invalid Cargo.lock must emit warning");
+    }
+}
+
+#[test]
+fn stage4a_npm_nested_versions_optional_peer_invalid_json_and_bad_lockfile_version() {
+    // 1. Nested npm versions + optionalDependencies + peerDependencies + real line numbers
+    {
+        let tmp = TempDir::new().expect("create temp dir");
+        let repo = tmp.path();
+        fs::write(
+            repo.join("package.json"),
+            r#"{
+  "name": "npm-adv",
+  "version": "1.0.0",
+  "dependencies": { "parent": "^1.0.0" },
+  "optionalDependencies": { "fsevents": "^2.3.0" },
+  "peerDependencies": { "react": "^18.0.0" }
+}"#,
+        )
+        .unwrap();
+        fs::write(
+            repo.join("package-lock.json"),
+            r#"{
+  "name": "npm-adv",
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "version": "1.0.0" },
+    "node_modules/parent": { "version": "1.0.0" },
+    "node_modules/nested": { "version": "1.0.0" },
+    "node_modules/parent/node_modules/nested": { "version": "2.0.0" },
+    "node_modules/fsevents": { "version": "2.3.3", "optional": true },
+    "node_modules/react": { "version": "18.2.0", "peer": true }
+  }
+}"#,
+        )
+        .unwrap();
+
+        let repo_str = repo.to_string_lossy().to_string();
+        dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+        let out = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+        assert_eq!(out.data["lockfile_inventory_status"], "pinned_in_lockfile");
+
+        let deps = out.data["dependencies"].as_array().unwrap();
+        let nested: Vec<_> = deps.iter().filter(|d| d["name"] == "nested").collect();
+        assert_eq!(nested.len(), 2, "two nested npm versions must not collapse: {:?}", nested);
+        assert!(nested.iter().any(|d| d["resolved_version"] == "1.0.0"));
+        assert!(nested.iter().any(|d| d["resolved_version"] == "2.0.0"));
+
+        let opt = deps.iter().find(|d| d["name"] == "fsevents").unwrap();
+        assert_eq!(opt["dependency_kind"], "optional");
+        let peer = deps.iter().find(|d| d["name"] == "react").unwrap();
+        assert_eq!(peer["dependency_kind"], "peer");
+        assert!(peer["line_start"].as_u64().unwrap() > 1, "real line_start expected, got {}", peer["line_start"]);
+    }
+
+    // 2. Invalid package-lock.json must NOT report pinned_in_lockfile
+    {
+        let tmp = TempDir::new().expect("create temp dir");
+        let repo = tmp.path();
+        fs::write(repo.join("package.json"), r#"{"name":"bad-json","dependencies":{"zod":"^3.0.0"}}"#).unwrap();
+        fs::write(repo.join("package-lock.json"), "{ invalid json !!!").unwrap();
+        let repo_str = repo.to_string_lossy().to_string();
+        dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+        let out = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+        assert_ne!(out.data["lockfile_inventory_status"], "pinned_in_lockfile");
+        assert!(!out.warnings.is_empty());
+    }
+
+    // 3. Unsupported lockfileVersion (e.g. 99) must NOT report pinned_in_lockfile
+    {
+        let tmp = TempDir::new().expect("create temp dir");
+        let repo = tmp.path();
+        fs::write(repo.join("package.json"), r#"{"name":"future-lock","dependencies":{"zod":"^3.0.0"}}"#).unwrap();
+        fs::write(repo.join("package-lock.json"), r#"{"lockfileVersion": 99, "packages": {}}"#).unwrap();
+        let repo_str = repo.to_string_lossy().to_string();
+        dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+        let out = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+        assert_ne!(out.data["lockfile_inventory_status"], "pinned_in_lockfile");
+        assert!(!out.warnings.is_empty());
+    }
+}
+
+#[test]
+fn stage4a_go_replace_alternative_version_and_walkdir_permission_warning() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("secret_dir")).unwrap();
+    fs::write(
+        repo.join("go.mod"),
+        r#"module example.com/rep
+
+go 1.22
+
+require github.com/orig/mod v1.0.0
+
+replace github.com/orig/mod => github.com/fork/mod v1.2.3
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("go.sum"),
+        "github.com/fork/mod v1.2.3 h1:ABCD=\n",
+    )
+    .unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(repo.join("secret_dir"), fs::Permissions::from_mode(0o000));
+    }
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let out = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(repo.join("secret_dir"), fs::Permissions::from_mode(0o755));
+    }
+
+    let deps = out.data["dependencies"].as_array().unwrap();
+    let orig = deps.iter().find(|d| d["name"] == "github.com/orig/mod").unwrap();
+    assert!(orig["resolved_version"].is_null());
+    assert!(orig["directives"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d.as_str().unwrap_or("").contains("replace_target: github.com/fork/mod v1.2.3")));
+
+    assert!(
+        out.warnings.iter().any(|w| w.contains("secret_dir")),
+        "unreadable directory during WalkDir must be reported in warnings: {:?}",
+        out.warnings
+    );
+}
+
+
 
 
 
