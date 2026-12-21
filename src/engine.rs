@@ -999,9 +999,16 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
         String,
         Vec<(String, Vec<crate::ast::ImportBinding>)>,
     > = std::collections::HashMap::new();
+    let mut file_ref_status: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut ts_instance_bindings_by_file: std::collections::HashMap<
+        String,
+        std::collections::HashMap<String, String>,
+    > = std::collections::HashMap::new();
 
     for sf in &scan_files {
         if let Ok(rep) = extract_file_blocks(repo_root, sf) {
+            file_ref_status.insert(sf.clone(), rep.reference_extraction_status.clone());
             for b in rep.blocks {
                 symbol_visibility.insert(b.symbol_identity.clone(), b.visibility);
                 all_symbol_pairs.push((b.symbol, b.symbol_identity));
@@ -1022,6 +1029,11 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
                             .entry(sf.clone())
                             .or_default()
                             .push((sr.to_ref.clone(), sr.import_bindings.clone()));
+                    }
+                } else if sr.semantic_type == "instance_binding" {
+                    let entry = ts_instance_bindings_by_file.entry(sf.clone()).or_default();
+                    for b in &sr.import_bindings {
+                        entry.insert(b.local_alias.clone(), b.imported_name.clone());
                     }
                 } else if sr.semantic_type == "reexports" {
                     reexports_by_file
@@ -1079,6 +1091,13 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
         let exts = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
         if to_file == base {
             return true;
+        }
+        if let Some(stem) = base.strip_suffix(".js").or_else(|| base.strip_suffix(".jsx")) {
+            for ext in ["ts", "tsx", "mts", "cts"] {
+                if to_file == format!("{}.{}", stem, ext) {
+                    return true;
+                }
+            }
         }
         for ext in exts {
             if to_file == format!("{}.{}", base, ext)
@@ -1224,28 +1243,49 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
         out
     }
 
-    for sr in raw_static_refs {
-        if matches!(
-            sr.semantic_type.as_str(),
-            "package_decl" | "reexports" | "local_exports"
-        ) {
-            continue;
-        }
-        let (res_status, edge_to) = if let Some(tid) = sr.target_identity {
-            (sr.resolution_status, tid)
-        } else if sr.semantic_type == "calls" {
-            let from_file = sr.from_ref.split("::").next().unwrap_or("");
-            if is_ts_js_file(from_file) {
-                let mut resolved_ts: Option<String> = None;
-                let candidate_files: Vec<&str> = all_symbol_pairs
-                    .iter()
-                    .filter_map(|(_, id)| id.split("::").next())
-                    .collect();
-                if let Some(mod_entries) = ts_bindings_by_file.get(from_file) {
-                    if let Some((ns, member)) = sr.to_ref.split_once('.') {
-                        let mut candidates: Vec<String> = Vec::new();
-                        for (spec, bs) in mod_entries {
-                            if bs.iter().any(|b| b.is_namespace && b.local_alias == ns) {
+    let resolve_ts_symbol_in_file =
+        |from_file: &str, sym_expr: &str| -> Option<String> {
+            let candidate_files: Vec<&str> = all_symbol_pairs
+                .iter()
+                .filter_map(|(_, id)| id.split("::").next())
+                .collect();
+            if let Some(mod_entries) = ts_bindings_by_file.get(from_file) {
+                if let Some((ns, member)) = sym_expr.split_once('.') {
+                    let mut candidates: Vec<String> = Vec::new();
+                    for (spec, bs) in mod_entries {
+                        if bs.iter().any(|b| b.is_namespace && b.local_alias == ns) {
+                            let mut matched_files: Vec<String> = Vec::new();
+                            for cf in &candidate_files {
+                                if ts_module_matches_file(from_file, spec, cf)
+                                    && !matched_files.iter().any(|x| x == *cf)
+                                {
+                                    matched_files.push((*cf).to_string());
+                                }
+                            }
+                            for tf in matched_files {
+                                let mut vis_set = HashSet::new();
+                                candidates.extend(resolve_ts_exported_in_file(
+                                    &tf,
+                                    member,
+                                    false,
+                                    &all_symbol_pairs,
+                                    &symbol_visibility,
+                                    &local_exports_by_file,
+                                    &reexports_by_file,
+                                    &ts_module_matches_file,
+                                    &mut vis_set,
+                                ));
+                            }
+                        }
+                    }
+                    if candidates.len() == 1 {
+                        return Some(candidates[0].clone());
+                    }
+                } else {
+                    let mut candidates: Vec<String> = Vec::new();
+                    for (spec, bs) in mod_entries {
+                        for b in bs {
+                            if !b.is_namespace && b.local_alias == sym_expr {
                                 let mut matched_files: Vec<String> = Vec::new();
                                 for cf in &candidate_files {
                                     if ts_module_matches_file(from_file, spec, cf)
@@ -1254,12 +1294,13 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
                                         matched_files.push((*cf).to_string());
                                     }
                                 }
+                                let is_def = b.imported_name == "default";
                                 for tf in matched_files {
                                     let mut vis_set = HashSet::new();
                                     candidates.extend(resolve_ts_exported_in_file(
                                         &tf,
-                                        member,
-                                        false,
+                                        &b.imported_name,
+                                        is_def,
                                         &all_symbol_pairs,
                                         &symbol_visibility,
                                         &local_exports_by_file,
@@ -1270,42 +1311,57 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
                                 }
                             }
                         }
-                        if candidates.len() == 1 {
-                            resolved_ts = Some(candidates[0].clone());
-                        }
-                    } else {
-                        let mut candidates: Vec<String> = Vec::new();
-                        for (spec, bs) in mod_entries {
-                            for b in bs {
-                                if !b.is_namespace && b.local_alias == sr.to_ref {
-                                    let mut matched_files: Vec<String> = Vec::new();
-                                    for cf in &candidate_files {
-                                        if ts_module_matches_file(from_file, spec, cf)
-                                            && !matched_files.iter().any(|x| x == *cf)
-                                        {
-                                            matched_files.push((*cf).to_string());
-                                        }
+                    }
+                    if candidates.len() == 1 {
+                        return Some(candidates[0].clone());
+                    }
+                }
+            }
+            None
+        };
+
+    for sr in raw_static_refs {
+        if matches!(
+            sr.semantic_type.as_str(),
+            "package_decl" | "reexports" | "local_exports" | "instance_binding"
+        ) {
+            continue;
+        }
+        let (res_status, edge_to) = if let Some(tid) = sr.target_identity {
+            (sr.resolution_status, tid)
+        } else if matches!(sr.semantic_type.as_str(), "calls" | "instantiates") {
+            let from_file = sr.from_ref.split("::").next().unwrap_or("");
+            if is_ts_js_file(from_file) {
+                let mut resolved_ts = resolve_ts_symbol_in_file(from_file, &sr.to_ref);
+                if resolved_ts.is_none() && sr.semantic_type == "calls" {
+                    if let Some((obj_var, member)) = sr.to_ref.split_once('.') {
+                        if let Some(class_expr) = ts_instance_bindings_by_file
+                            .get(from_file)
+                            .and_then(|m| m.get(obj_var))
+                        {
+                            let class_tid = resolve_ts_symbol_in_file(from_file, class_expr)
+                                .or_else(|| {
+                                    let same_file_id =
+                                        format!("{}::{}#class", from_file, class_expr);
+                                    if all_symbol_pairs.iter().any(|(_, id)| id == &same_file_id) {
+                                        Some(same_file_id)
+                                    } else {
+                                        None
                                     }
-                                    let is_def = b.imported_name == "default";
-                                    for tf in matched_files {
-                                        let mut vis_set = HashSet::new();
-                                        candidates.extend(resolve_ts_exported_in_file(
-                                            &tf,
-                                            &b.imported_name,
-                                            is_def,
-                                            &all_symbol_pairs,
-                                            &symbol_visibility,
-                                            &local_exports_by_file,
-                                            &reexports_by_file,
-                                            &ts_module_matches_file,
-                                            &mut vis_set,
-                                        ));
+                                });
+                            if let Some(ctid) = class_tid {
+                                if let Some((target_file, class_part)) = ctid.split_once("::") {
+                                    let class_name =
+                                        class_part.split('#').next().unwrap_or(class_part);
+                                    let method_tid = format!(
+                                        "{}::{}.{}#method",
+                                        target_file, class_name, member
+                                    );
+                                    if all_symbol_pairs.iter().any(|(_, id)| id == &method_tid) {
+                                        resolved_ts = Some(method_tid);
                                     }
                                 }
                             }
-                        }
-                        if candidates.len() == 1 {
-                            resolved_ts = Some(candidates[0].clone());
                         }
                     }
                 }
@@ -1574,7 +1630,24 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
         }
     }
 
+    let target_file_rel = target.split("::").next().unwrap_or(target);
+    let target_ref_status = file_ref_status.get(target_file_rel).cloned().or_else(|| {
+        if repo_root.join(target_file_rel).is_file() {
+            extract_file_blocks(repo_root, target_file_rel)
+                .ok()
+                .map(|r| r.reference_extraction_status)
+        } else {
+            None
+        }
+    });
+
     let mut out_warnings = scan_warnings;
+    if target_ref_status.as_deref() == Some("not_supported_for_references") {
+        out_warnings.push(format!(
+            "El archivo '{}' no soporta extracción de referencias estáticas (reference_extraction_status: not_supported_for_references).",
+            target_file_rel
+        ));
+    }
     if truncated {
         out_warnings.push(format!(
             "Expansión truncada por límite (max_nodes={}, max_relations={}).",
@@ -1598,6 +1671,7 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
             "direction": direction,
             "depth": depth_limit,
             "truncated": truncated,
+            "reference_extraction_status": target_ref_status,
             "ast_files_scanned": ast_files_scanned,
             "ast_files_omitted": ast_files_omitted,
             "ast_scan_truncated": ast_scan_truncated,

@@ -5351,6 +5351,243 @@ fn stage3b_import_extraction_limits_side_effect_multiline_and_alias() {
     assert_eq!(gap_status("src/path_alias.ts"), "no_test_evidence_observed");
 }
 
+#[test]
+fn stage3c_svelte_exposes_not_supported_for_references_and_warnings() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src/ui")).unwrap();
+    fs::create_dir_all(repo.join("src/server")).unwrap();
+    fs::write(
+        repo.join("package.json"),
+        "{\n  \"name\": \"s3c-svelte\",\n  \"version\": \"0.1.0\"\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/ui/App.svelte"),
+        "<script lang=\"ts\">\n  import { greet } from '../server/util';\n  let count = 0;\n</script>\n<main>{count}</main>\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/server/util.ts"),
+        "export function helper(): number { return 1; }\nexport function greet(): number { return helper(); }\n",
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    let insp_sv = dispatch_tool(
+        "inspect_blocks",
+        &json!({ "repo_path": repo_str, "file_path": "src/ui/App.svelte" }),
+    )
+    .unwrap();
+    let sv_rep = &insp_sv.data["files"][0];
+    assert_eq!(
+        sv_rep["reference_extraction_status"],
+        "not_supported_for_references"
+    );
+    assert!(
+        !sv_rep["unresolved_items"].as_array().unwrap().is_empty(),
+        "App.svelte must report unresolved_items for unanalyzed <script> references"
+    );
+    assert!(
+        !insp_sv.warnings.is_empty(),
+        "inspect_blocks on App.svelte must emit explicit warning"
+    );
+
+    let insp_ts = dispatch_tool(
+        "inspect_blocks",
+        &json!({ "repo_path": repo_str, "file_path": "src/server/util.ts" }),
+    )
+    .unwrap();
+    assert_eq!(
+        insp_ts.data["files"][0]["reference_extraction_status"],
+        "analyzed_ok"
+    );
+
+    let exp_sv = dispatch_tool(
+        "expand_context",
+        &json!({ "repo_path": repo_str, "target": "src/ui/App.svelte" }),
+    )
+    .unwrap();
+    assert_eq!(
+        exp_sv.data["reference_extraction_status"],
+        "not_supported_for_references"
+    );
+    assert!(
+        !exp_sv.warnings.is_empty(),
+        "expand_context on App.svelte must emit explicit warning"
+    );
+}
+
+#[test]
+fn stage3c_ts_constants_with_call_or_new_are_not_classified_as_function() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("package.json"),
+        "{\n  \"name\": \"s3c-const\",\n  \"version\": \"0.1.0\"\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/index.ts"),
+        "import http from 'node:http';\nconst PORT = Number(process.env.PORT || 3000);\nconst server = http.createServer((req, res) => { res.end('ok'); });\nconst db = new StudioDatabase('studio.db');\nconst handler = (x: number) => x + 1;\nconst legacy = function(x: number) { return x * 2; };\nexport { PORT, server, db, handler, legacy };\n",
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    let insp = dispatch_tool(
+        "inspect_blocks",
+        &json!({ "repo_path": repo_str, "file_path": "src/index.ts" }),
+    )
+    .unwrap();
+    let blocks = insp.data["files"][0]["blocks"].as_array().unwrap();
+    let has_fn_id = |name: &str| -> bool {
+        blocks.iter().any(|b| {
+            b["symbol"].as_str() == Some(name) && b["kind"].as_str() == Some("function")
+        })
+    };
+
+    assert!(!has_fn_id("PORT"), "const PORT = Number(...) must NOT be #function");
+    assert!(!has_fn_id("server"), "const server = http.createServer(...) must NOT be #function");
+    assert!(!has_fn_id("db"), "const db = new StudioDatabase(...) must NOT be #function");
+    assert!(has_fn_id("handler"), "arrow_function const MUST be #function");
+    assert!(has_fn_id("legacy"), "function_expression const MUST be #function");
+}
+
+#[test]
+fn stage3c_ts_instantiation_and_instance_methods_in_expand_context() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src/server")).unwrap();
+    fs::write(
+        repo.join("package.json"),
+        "{\n  \"name\": \"s3c-inst\",\n  \"version\": \"0.1.0\"\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/server/db.ts"),
+        "export class StudioDatabase {\n  constructor(path: string) {}\n  createTable(name: string): void {}\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/server/other.ts"),
+        "export class OtherDatabase {\n  createTable(name: string): void {}\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/server/index.ts"),
+        "import { StudioDatabase } from './db.ts';\nexport function startServer(): void {\n  const db = new StudioDatabase('studio.db');\n  db.createTable('items');\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/server/poly.ts"),
+        "import { StudioDatabase } from './db.ts';\nimport { OtherDatabase } from './other.ts';\nexport function runPoly(): void {\n  let dyn: any = new StudioDatabase('a.db');\n  dyn = new OtherDatabase();\n  dyn.createTable('x');\n}\n",
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    // 1. expand_context on StudioDatabase#class -> incoming from src/server/index.ts::startServer#function
+    let exp_cls = dispatch_tool(
+        "expand_context",
+        &json!({
+            "repo_path": repo_str,
+            "target": "src/server/db.ts::StudioDatabase#class",
+            "direction": "incoming",
+            "depth": 1
+        }),
+    )
+    .unwrap();
+    let cls_edges = exp_cls.data["relations"].as_array().unwrap();
+    assert!(
+        cls_edges.iter().any(|r| {
+            r["from_ref"].as_str() == Some("src/server/index.ts::startServer#function")
+                && r["to_ref"].as_str() == Some("src/server/db.ts::StudioDatabase#class")
+        }),
+        "new StudioDatabase(...) must resolve to StudioDatabase#class"
+    );
+
+    // 2. expand_context on StudioDatabase.createTable#method -> incoming from startServer, NOT from poly.ts
+    let exp_meth = dispatch_tool(
+        "expand_context",
+        &json!({
+            "repo_path": repo_str,
+            "target": "src/server/db.ts::StudioDatabase.createTable#method",
+            "direction": "incoming",
+            "depth": 1
+        }),
+    )
+    .unwrap();
+    let meth_edges = exp_meth.data["relations"].as_array().unwrap();
+    assert!(
+        meth_edges.iter().any(|r| {
+            r["from_ref"].as_str() == Some("src/server/index.ts::startServer#function")
+                && r["to_ref"].as_str() == Some("src/server/db.ts::StudioDatabase.createTable#method")
+        }),
+        "db.createTable(...) must resolve to StudioDatabase.createTable#method"
+    );
+    assert!(
+        !meth_edges.iter().any(|r| {
+            r["from_ref"].as_str() == Some("src/server/poly.ts::runPoly#function")
+        }),
+        "reassigned/polymorphic dyn.createTable(...) must remain unresolved"
+    );
+}
+
+#[test]
+fn stage3c_static_references_normalize_multiline_chains_and_filter_builtins() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("package.json"),
+        "{\n  \"name\": \"s3c-norm\",\n  \"version\": \"0.1.0\"\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/parser.ts"),
+        "function helperFn(s: string): string { return s; }\nexport function parseBody(chunks: Buffer[]): string {\n  const raw = Buffer.concat(chunks)\n    .toString('utf8')\n    .trim();\n  const n = Number('42');\n  console.log(n, JSON.stringify({ raw }));\n  return helperFn(raw);\n}\n",
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    let insp = dispatch_tool(
+        "inspect_blocks",
+        &json!({ "repo_path": repo_str, "file_path": "src/parser.ts" }),
+    )
+    .unwrap();
+    let refs = insp.data["files"][0]["static_references"]
+        .as_array()
+        .unwrap();
+
+    for r in refs {
+        let to_ref = r["to_ref"].as_str().unwrap_or("");
+        assert!(
+            !to_ref.contains('\n'),
+            "static_references must not contain raw multiline strings: {:?}",
+            to_ref
+        );
+        assert!(
+            !matches!(to_ref, "console.log" | "Number" | "JSON.stringify" | "Buffer.concat"),
+            "standard builtins must be filtered from static_references: {}",
+            to_ref
+        );
+    }
+
+    assert!(
+        refs.iter().any(|r| r["to_ref"].as_str() == Some("helperFn")),
+        "project call helperFn must be preserved in static_references"
+    );
+}
+
+
 
 
 

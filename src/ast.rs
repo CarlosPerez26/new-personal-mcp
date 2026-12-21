@@ -763,14 +763,14 @@ fn walk_ts(
             return;
         }
         "lexical_declaration" => {
-            // Catch: const foo = (...) => { ... } or const server = http.createServer(...)
+            // Only arrow_function and function_expression initializers are #function (GAP-3-07)
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
                 if child.kind() == "variable_declarator" {
                     if let (Some(n), Some(v)) =
                         (child.child_by_field_name("name"), child.child_by_field_name("value"))
                     {
-                        if matches!(v.kind(), "arrow_function" | "function_expression" | "call_expression") {
+                        if matches!(v.kind(), "arrow_function" | "function_expression") {
                             let name = node_text(n, source).trim().to_string();
                             let vis = ts_visibility(node, source);
                             units.push(build_unit(
@@ -998,22 +998,83 @@ fn walk_ts_refs(
                 }
             }
         }
+        "new_expression" => {
+            if let Some(ctor) = node.child_by_field_name("constructor") {
+                let target = normalize_ts_callee(ctor, source);
+                if !target.is_empty() && !is_ts_builtin_call(&target) {
+                    let from = enclosing_identity(node, units, rel_path);
+                    let (res_status, tid) = resolve_target_identity(&target, units);
+                    if dedup.insert((from.clone(), target.clone(), "instantiates".into())) {
+                        refs.push(StaticReference {
+                            from_ref: from,
+                            to_ref: target,
+                            epistemic_origin: "static_reference".into(),
+                            semantic_type: "instantiates".into(),
+                            resolution_status: res_status,
+                            target_identity: tid,
+                            line: node.start_position().row + 1,
+                            import_bindings: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+        "variable_declarator" => {
+            if let (Some(name_n), Some(val_n)) =
+                (node.child_by_field_name("name"), node.child_by_field_name("value"))
+            {
+                if val_n.kind() == "new_expression" {
+                    let var_name = node_text(name_n, source).trim().to_string();
+                    if let Some(ctor) = val_n.child_by_field_name("constructor") {
+                        let class_name = normalize_ts_callee(ctor, source);
+                        if !var_name.is_empty()
+                            && !class_name.is_empty()
+                            && !is_ts_reassigned_in_file(node, source, &var_name)
+                        {
+                            let from = enclosing_identity(node, units, rel_path);
+                            if dedup.insert((
+                                from.clone(),
+                                format!("{}={}", var_name, class_name),
+                                "instance_binding".into(),
+                            )) {
+                                refs.push(StaticReference {
+                                    from_ref: from,
+                                    to_ref: class_name.clone(),
+                                    epistemic_origin: "static_reference".into(),
+                                    semantic_type: "instance_binding".into(),
+                                    resolution_status: "detected".into(),
+                                    target_identity: None,
+                                    line: node.start_position().row + 1,
+                                    import_bindings: vec![ImportBinding {
+                                        imported_name: class_name,
+                                        local_alias: var_name,
+                                        is_namespace: false,
+                                    }],
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
         "call_expression" => {
             if let Some(func) = node.child_by_field_name("function") {
-                let target = node_text(func, source).trim().to_string();
-                let from = enclosing_identity(node, units, rel_path);
-                let (res_status, tid) = resolve_target_identity(&target, units);
-                if dedup.insert((from.clone(), target.clone(), "calls".into())) {
-                    refs.push(StaticReference {
-                        from_ref: from,
-                        to_ref: target,
-                        epistemic_origin: "static_reference".into(),
-                        semantic_type: "calls".into(),
-                        resolution_status: res_status,
-                        target_identity: tid,
-                        line: node.start_position().row + 1,
-                        import_bindings: Vec::new(),
-                    });
+                let target = normalize_ts_callee(func, source);
+                if !target.is_empty() && !is_ts_builtin_call(&target) {
+                    let from = enclosing_identity(node, units, rel_path);
+                    let (res_status, tid) = resolve_target_identity(&target, units);
+                    if dedup.insert((from.clone(), target.clone(), "calls".into())) {
+                        refs.push(StaticReference {
+                            from_ref: from,
+                            to_ref: target,
+                            epistemic_origin: "static_reference".into(),
+                            semantic_type: "calls".into(),
+                            resolution_status: res_status,
+                            target_identity: tid,
+                            line: node.start_position().row + 1,
+                            import_bindings: Vec::new(),
+                        });
+                    }
                 }
             }
         }
@@ -1023,6 +1084,124 @@ fn walk_ts_refs(
     for child in node.children(&mut cursor) {
         walk_ts_refs(child, source, rel_path, units, refs, _unresolved, dedup);
     }
+}
+
+fn normalize_ts_callee(node: Node, source: &str) -> String {
+    let raw = match node.kind() {
+        "member_expression" => {
+            let obj_s = node
+                .child_by_field_name("object")
+                .map(|o| {
+                    if o.kind() == "call_expression" {
+                        o.child_by_field_name("function")
+                            .map(|f| format!("{}()", normalize_ts_callee(f, source)))
+                            .unwrap_or_else(|| "()".into())
+                    } else {
+                        normalize_ts_callee(o, source)
+                    }
+                })
+                .unwrap_or_default();
+            let prop_s = node
+                .child_by_field_name("property")
+                .map(|p| node_text(p, source).trim().to_string())
+                .unwrap_or_default();
+            if obj_s.is_empty() {
+                prop_s
+            } else if prop_s.is_empty() {
+                obj_s
+            } else {
+                format!("{}.{}", obj_s, prop_s)
+            }
+        }
+        _ => node_text(node, source)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
+    };
+    if raw.len() > 80 {
+        format!("{}...", &raw[..77])
+    } else {
+        raw
+    }
+}
+
+fn is_ts_builtin_call(target: &str) -> bool {
+    let root = target.split(&['.', '('][..]).next().unwrap_or(target);
+    matches!(
+        root,
+        "console"
+            | "Number"
+            | "String"
+            | "Boolean"
+            | "Symbol"
+            | "BigInt"
+            | "parseInt"
+            | "parseFloat"
+            | "isNaN"
+            | "isFinite"
+            | "JSON"
+            | "Math"
+            | "Object"
+            | "Array"
+            | "Promise"
+            | "Date"
+            | "RegExp"
+            | "Error"
+            | "TypeError"
+            | "RangeError"
+            | "Map"
+            | "Set"
+            | "WeakMap"
+            | "WeakSet"
+            | "Buffer"
+            | "setTimeout"
+            | "clearTimeout"
+            | "setInterval"
+            | "clearInterval"
+            | "queueMicrotask"
+            | "encodeURIComponent"
+            | "decodeURIComponent"
+            | "encodeURI"
+            | "decodeURI"
+    ) || matches!(target, "process.exit" | "process.cwd" | "process.nextTick")
+}
+
+fn is_ts_reassigned_in_file(declarator: Node, source: &str, var_name: &str) -> bool {
+    let mut root = declarator;
+    while let Some(p) = root.parent() {
+        root = p;
+    }
+    fn scan(n: Node, source: &str, var_name: &str, decl_count: &mut usize) -> bool {
+        match n.kind() {
+            "assignment_expression" | "augmented_assignment_expression" => {
+                if let Some(left) = n.child_by_field_name("left") {
+                    if node_text(left, source).trim() == var_name {
+                        return true;
+                    }
+                }
+            }
+            "variable_declarator" => {
+                if let Some(name_n) = n.child_by_field_name("name") {
+                    if node_text(name_n, source).trim() == var_name {
+                        *decl_count += 1;
+                        if *decl_count > 1 {
+                            return true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let mut c = n.walk();
+        for ch in n.children(&mut c) {
+            if scan(ch, source, var_name, decl_count) {
+                return true;
+            }
+        }
+        false
+    }
+    let mut decl_count = 0usize;
+    scan(root, source, var_name, &mut decl_count)
 }
 
 // ============================================================================

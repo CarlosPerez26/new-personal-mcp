@@ -78,11 +78,27 @@ pub struct FileBlocksReport {
     pub file_path: String,
     pub file_sha256: String,
     pub total_lines: usize,
+    pub reference_extraction_status: String,
     pub blocks: Vec<ExtractedBlock>,
     pub static_references: Vec<StaticReference>,
     pub unresolved_items: Vec<UnresolvedItem>,
     pub coverage: Option<CoverageReport>,
     pub unresolved: Vec<String>,
+}
+
+fn derive_reference_extraction_status(
+    coverage: Option<&CoverageReport>,
+    static_refs: &[StaticReference],
+    unresolved_items: &[UnresolvedItem],
+) -> String {
+    match coverage {
+        None => "not_supported_for_references".to_string(),
+        Some(cov) if !cov.parsed_ok || cov.syntax_error_nodes > 0 || !unresolved_items.is_empty() => {
+            "partial_with_unresolved".to_string()
+        }
+        Some(_) if static_refs.is_empty() => "none_found".to_string(),
+        Some(_) => "analyzed_ok".to_string(),
+    }
 }
 
 pub fn extract_file_blocks(repo_root: &Path, rel_path: &str) -> Result<FileBlocksReport, String> {
@@ -100,6 +116,7 @@ pub fn extract_file_blocks(repo_root: &Path, rel_path: &str) -> Result<FileBlock
                 file_path: rel_path.to_string(),
                 file_sha256,
                 total_lines: 0,
+                reference_extraction_status: "not_supported_for_references".to_string(),
                 blocks: vec![],
                 static_references: vec![],
                 unresolved_items: vec![UnresolvedItem {
@@ -155,11 +172,15 @@ pub fn extract_file_blocks(repo_root: &Path, rel_path: &str) -> Result<FileBlock
                 blocks.push(boot);
             }
 
+            let ref_status =
+                derive_reference_extraction_status(Some(&coverage), &static_refs, &unresolved_items);
+
             return Ok(FileBlocksReport {
                 analyzer: coverage.metadata.analyzer_id.clone(),
                 file_path: rel_path.to_string(),
                 file_sha256,
                 total_lines,
+                reference_extraction_status: ref_status,
                 blocks,
                 static_references: static_refs,
                 unresolved_items,
@@ -178,7 +199,13 @@ pub fn extract_file_blocks(repo_root: &Path, rel_path: &str) -> Result<FileBlock
 
     let mut unresolved = Vec::new();
     let mut blocks = match ext.as_str() {
-        "svelte" => extract_svelte_blocks(&lines, &mut unresolved),
+        "svelte" => {
+            let b = extract_svelte_blocks(&lines, &mut unresolved);
+            unresolved.push(
+                "Extractor heurístico block_extractor_v1 para .svelte: no soporta extracción de referencias estáticas (<script>/template).".to_string(),
+            );
+            b
+        }
         "ts" | "tsx" | "js" | "jsx" | "mts" | "cts" | "rs" | "go" => {
             extract_brace_blocks(&lines, &ext, &mut unresolved)
         }
@@ -215,6 +242,7 @@ pub fn extract_file_blocks(repo_root: &Path, rel_path: &str) -> Result<FileBlock
         file_path: rel_path.to_string(),
         file_sha256,
         total_lines,
+        reference_extraction_status: "not_supported_for_references".to_string(),
         blocks,
         static_references: vec![],
         unresolved_items,
