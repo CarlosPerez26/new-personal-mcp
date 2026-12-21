@@ -17,11 +17,19 @@ pub struct UsageSite {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ChecksumDetail {
+    pub artifact: String,
+    pub checksum: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct DependencyEntry {
     pub ecosystem: String,
     pub name: String,
     pub declared_requirement: Option<String>,
     pub checksum_observed: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checksum_details: Vec<ChecksumDetail>,
     pub resolved_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
@@ -233,6 +241,7 @@ struct CargoDepSpec {
     kind: String,
     import_names: BTreeSet<String>,
     local_path: Option<String>,
+    base_dir: PathBuf,
     manifest_file: String,
     manifest_sha256: String,
     line: usize,
@@ -241,6 +250,7 @@ struct CargoDepSpec {
 #[derive(Default)]
 struct CargoManifestData {
     package_name: Option<String>,
+    package_version: Option<String>,
     lib_name: Option<String>,
     workspace_members: Vec<String>,
     workspace_deps: HashMap<String, (Option<String>, Option<String>, Option<String>)>,
@@ -252,6 +262,7 @@ fn parse_cargo_dep_table(
     kind: &str,
     ws_deps: &HashMap<String, (Option<String>, Option<String>, Option<String>)>,
     raw_text: &str,
+    base_dir: &Path,
     manifest_file: &str,
     manifest_sha256: &str,
     out: &mut BTreeMap<String, CargoDepSpec>,
@@ -265,6 +276,7 @@ fn parse_cargo_dep_table(
                     kind: kind.to_string(),
                     import_names: BTreeSet::new(),
                     local_path: None,
+                    base_dir: base_dir.to_path_buf(),
                     manifest_file: manifest_file.to_string(),
                     manifest_sha256: manifest_sha256.to_string(),
                     line,
@@ -296,6 +308,7 @@ fn parse_cargo_dep_table(
                     kind: kind.to_string(),
                     import_names: BTreeSet::new(),
                     local_path: local_path.clone(),
+                    base_dir: base_dir.to_path_buf(),
                     manifest_file: manifest_file.to_string(),
                     manifest_sha256: manifest_sha256.to_string(),
                     line,
@@ -320,6 +333,7 @@ fn parse_cargo_dep_table(
 
 fn parse_cargo_toml(
     content: &str,
+    base_dir: &Path,
     manifest_file: &str,
     manifest_sha256: &str,
     inherited_ws_deps: Option<&HashMap<String, (Option<String>, Option<String>, Option<String>)>>,
@@ -333,6 +347,7 @@ fn parse_cargo_toml(
     let mut data = CargoManifestData::default();
     if let Some(pkg) = root.get("package").and_then(|v| v.as_table()) {
         data.package_name = pkg.get("name").and_then(|v| v.as_str()).map(|s| s.to_string());
+        data.package_version = pkg.get("version").and_then(|v| v.as_str()).map(|s| s.to_string());
     }
     if let Some(lib) = root.get("lib").and_then(|v| v.as_table()) {
         data.lib_name = lib.get("name").and_then(|v| v.as_str()).map(|s| s.to_string());
@@ -371,6 +386,7 @@ fn parse_cargo_toml(
             "direct",
             ws_ref,
             content,
+            base_dir,
             manifest_file,
             manifest_sha256,
             &mut data.deps,
@@ -382,6 +398,7 @@ fn parse_cargo_toml(
             "dev",
             ws_ref,
             content,
+            base_dir,
             manifest_file,
             manifest_sha256,
             &mut data.deps,
@@ -393,6 +410,7 @@ fn parse_cargo_toml(
             "build",
             ws_ref,
             content,
+            base_dir,
             manifest_file,
             manifest_sha256,
             &mut data.deps,
@@ -520,40 +538,22 @@ fn cargo_version_matches_req(version: &str, req: &str) -> bool {
     if r.is_empty() || r == "*" {
         return true;
     }
-    let parse_nums = |s: &str| -> Vec<u64> {
-        s.split(|c: char| !c.is_ascii_digit())
-            .filter(|p| !p.is_empty())
-            .filter_map(|p| p.parse::<u64>().ok())
-            .collect()
+    let Ok(v) = semver::Version::parse(version.trim()) else {
+        return false;
     };
-    let v_parts = parse_nums(version);
-    if let Some(exact) = r.strip_prefix('=') {
-        return parse_nums(exact.trim()) == v_parts;
-    }
-    let r_clean = r.trim_start_matches('^').trim_start_matches('~').trim();
-    let r_parts = parse_nums(r_clean);
-    if r_parts.is_empty() || v_parts.is_empty() {
-        return true;
-    }
-    if r.starts_with('~') && r_parts.len() >= 2 && v_parts.len() >= 2 {
-        return v_parts[0] == r_parts[0] && v_parts[1] == r_parts[1];
-    }
-    // Caret / default Cargo semver: major must match (or if major == 0, minor must match)
-    if r_parts[0] == 0 {
-        if r_parts.len() >= 2 && v_parts.len() >= 2 {
-            v_parts[0] == 0 && v_parts[1] == r_parts[1]
-        } else {
-            v_parts[0] == 0
-        }
-    } else {
-        v_parts[0] == r_parts[0]
-    }
+    let Ok(vr) = semver::VersionReq::parse(r) else {
+        return false;
+    };
+    vr.matches(&v)
 }
 
 fn resolve_local_cargo_lib_name(base_dir: &Path, rel_path: &str) -> Option<String> {
-    let sub_toml = base_dir.join(rel_path).join("Cargo.toml");
+    let sub_dir = base_dir.join(rel_path);
+    let sub_toml = sub_dir.join("Cargo.toml");
     let content = fs::read_to_string(&sub_toml).ok()?;
-    parse_cargo_toml(&content, rel_path, "", None).ok()?.lib_name
+    parse_cargo_toml(&content, &sub_dir, rel_path, "", None)
+        .ok()?
+        .lib_name
 }
 
 fn process_rust_unit(
@@ -582,7 +582,13 @@ fn process_rust_unit(
     let mut parse_failed = false;
 
     let mut manifest = if has_toml {
-        match parse_cargo_toml(&String::from_utf8_lossy(&toml_bytes), &toml_rel, &toml_sha, None) {
+        match parse_cargo_toml(
+            &String::from_utf8_lossy(&toml_bytes),
+            unit_dir_abs,
+            &toml_rel,
+            &toml_sha,
+            None,
+        ) {
             Ok(m) => m,
             Err(e) => {
                 parse_failed = true;
@@ -596,8 +602,8 @@ fn process_rust_unit(
     };
 
     // Merge workspace members' dependencies (inheriting [workspace.dependencies] for workspace = true)
-    let mut workspace_member_names: HashSet<String> = HashSet::new();
-    let mut member_dep_base_dirs: HashMap<String, PathBuf> = HashMap::new();
+    let mut workspace_member_ids: HashSet<CargoPkgId> = HashSet::new();
+    let mut workspace_member_names_no_ver: HashSet<String> = HashSet::new();
     for m_rel in &manifest.workspace_members.clone() {
         let m_dir = unit_dir_abs.join(m_rel);
         let m_toml = m_dir.join("Cargo.toml");
@@ -605,22 +611,46 @@ fn process_rust_unit(
         if let Ok(m_bytes) = fs::read(&m_toml) {
             let m_sha = sha256_bytes(&m_bytes);
             let m_text = String::from_utf8_lossy(&m_bytes);
-            if let Ok(m_data) =
-                parse_cargo_toml(&m_text, &m_toml_rel, &m_sha, Some(&manifest.workspace_deps))
-            {
+            if let Ok(m_data) = parse_cargo_toml(
+                &m_text,
+                &m_dir,
+                &m_toml_rel,
+                &m_sha,
+                Some(&manifest.workspace_deps),
+            ) {
                 if let Some(pn) = &m_data.package_name {
-                    workspace_member_names.insert(pn.clone());
+                    if let Some(pv) = &m_data.package_version {
+                        workspace_member_ids.insert(CargoPkgId {
+                            name: pn.clone(),
+                            version: pv.clone(),
+                            source: None,
+                        });
+                    } else {
+                        workspace_member_names_no_ver.insert(pn.clone());
+                    }
                 }
                 for (dep_name, spec) in m_data.deps {
-                    member_dep_base_dirs.insert(dep_name.clone(), m_dir.clone());
                     manifest.deps.entry(dep_name).or_insert(spec);
                 }
             }
         }
     }
     if let Some(pn) = &manifest.package_name {
-        workspace_member_names.insert(pn.clone());
+        if let Some(pv) = &manifest.package_version {
+            workspace_member_ids.insert(CargoPkgId {
+                name: pn.clone(),
+                version: pv.clone(),
+                source: None,
+            });
+        } else {
+            workspace_member_names_no_ver.insert(pn.clone());
+        }
     }
+    let is_workspace_member_id = |id: &CargoPkgId| -> bool {
+        id.source.is_none()
+            && (workspace_member_ids.contains(id)
+                || workspace_member_names_no_ver.contains(&id.name))
+    };
 
     let mut lockfiles_detected = Vec::new();
     if has_lock {
@@ -671,8 +701,7 @@ fn process_rust_unit(
         for (pkg, spec) in manifest.deps {
             let mut import_names = spec.import_names;
             if let Some(lp) = &spec.local_path {
-                let base = member_dep_base_dirs.get(&pkg).map(|p| p.as_path()).unwrap_or(unit_dir_abs);
-                if let Some(lib_name) = resolve_local_cargo_lib_name(base, lp) {
+                if let Some(lib_name) = resolve_local_cargo_lib_name(&spec.base_dir, lp) {
                     import_names.insert(lib_name);
                 }
             }
@@ -698,6 +727,7 @@ fn process_rust_unit(
                 name: pkg,
                 declared_requirement: spec.declared_req,
                 checksum_observed: None,
+                checksum_details: vec![],
                 resolved_version: None,
                 source: None,
                 install_path: None,
@@ -733,7 +763,7 @@ fn process_rust_unit(
     let mut has_root_lock_entry = false;
 
     for p in &lock_pkgs {
-        let is_ws_member = workspace_member_names.contains(&p.id.name);
+        let is_ws_member = is_workspace_member_id(&p.id);
         if is_ws_member {
             has_root_lock_entry = true;
         }
@@ -765,7 +795,7 @@ fn process_rust_unit(
     // Determine exact set of direct CargoPkgIds (disambiguating multiple versions/sources of the same crate)
     let mut direct_ids: HashSet<CargoPkgId> = HashSet::new();
     for id in &all_ids {
-        if workspace_member_names.contains(&id.name) {
+        if is_workspace_member_id(id) {
             continue;
         }
         if let Some(spec) = manifest.deps.get(&id.name) {
@@ -805,7 +835,7 @@ fn process_rust_unit(
     }
 
     for p in lock_pkgs {
-        if workspace_member_names.contains(&p.id.name) {
+        if is_workspace_member_id(&p.id) {
             continue;
         }
         let edges: Vec<String> = parent_edges_by_id
@@ -817,11 +847,7 @@ fn process_rust_unit(
             let spec = manifest.deps.get(&p.id.name).cloned().unwrap_or_default();
             let mut import_names = spec.import_names;
             if let Some(lp) = &spec.local_path {
-                let base = member_dep_base_dirs
-                    .get(&p.id.name)
-                    .map(|d| d.as_path())
-                    .unwrap_or(unit_dir_abs);
-                if let Some(lib_name) = resolve_local_cargo_lib_name(base, lp) {
+                if let Some(lib_name) = resolve_local_cargo_lib_name(&spec.base_dir, lp) {
                     import_names.insert(lib_name);
                 }
             }
@@ -837,6 +863,7 @@ fn process_rust_unit(
                 name: p.id.name,
                 declared_requirement: spec.declared_req,
                 checksum_observed: p.checksum,
+                checksum_details: vec![],
                 resolved_version: Some(p.id.version),
                 source: p.id.source,
                 install_path: None,
@@ -868,6 +895,7 @@ fn process_rust_unit(
                 name: p.id.name,
                 declared_requirement: None,
                 checksum_observed: p.checksum,
+                checksum_details: vec![],
                 resolved_version: Some(p.id.version),
                 source: p.id.source,
                 install_path: None,
@@ -1140,6 +1168,7 @@ fn process_npm_unit(
             name: node.name,
             declared_requirement: declared_req,
             checksum_observed: node.integrity,
+            checksum_details: vec![],
             resolved_version: if allow_resolved { Some(node.version) } else { None },
             source: None,
             install_path: Some(node.install_path),
@@ -1169,6 +1198,7 @@ fn process_npm_unit(
             name,
             declared_requirement: Some(req),
             checksum_observed: None,
+            checksum_details: vec![],
             resolved_version: None,
             source: None,
             install_path: None,
@@ -1211,16 +1241,27 @@ fn process_go_unit(
     let mod_sha = sha256_bytes(&mod_bytes);
     let mod_text = String::from_utf8_lossy(&mod_bytes);
 
-    let mut sum_checksums: HashMap<(String, String), String> = HashMap::new();
+    let mut sum_checksums: HashMap<(String, String), Vec<ChecksumDetail>> = HashMap::new();
     if has_sum {
         if let Ok(sum_text) = fs::read_to_string(&sum_path) {
             for line in sum_text.lines() {
                 let parts: Vec<&str> = line.split_whitespace().collect();
                 if parts.len() >= 3 {
                     let mod_name = parts[0].to_string();
-                    let ver = parts[1].trim_end_matches("/go.mod").to_string();
+                    let raw_ver = parts[1];
+                    let (ver, artifact) = if let Some(stripped) = raw_ver.strip_suffix("/go.mod") {
+                        (stripped.to_string(), "go.mod".to_string())
+                    } else {
+                        (raw_ver.to_string(), "module".to_string())
+                    };
                     let h = parts[2].to_string();
-                    sum_checksums.entry((mod_name, ver)).or_insert(h);
+                    let entry = sum_checksums.entry((mod_name, ver)).or_default();
+                    if !entry.iter().any(|d| d.artifact == artifact && d.checksum == h) {
+                        entry.push(ChecksumDetail {
+                            artifact,
+                            checksum: h,
+                        });
+                    }
                 }
             }
         }
@@ -1334,7 +1375,15 @@ fn process_go_unit(
     });
 
     for (name, ver, is_indirect, line_no) in requires {
-        let checksum = sum_checksums.get(&(name.clone(), ver.clone())).cloned();
+        let details = sum_checksums
+            .get(&(name.clone(), ver.clone()))
+            .cloned()
+            .unwrap_or_default();
+        let checksum = details
+            .iter()
+            .find(|d| d.artifact == "module")
+            .or_else(|| details.first())
+            .map(|d| d.checksum.clone());
         let mut directives = Vec::new();
         for (rmod, rver, lbl) in &replaces {
             if rmod == &name && rver.as_deref().is_none_or(|rv| rv == ver) {
@@ -1359,6 +1408,7 @@ fn process_go_unit(
             name,
             declared_requirement: Some(ver),
             checksum_observed: checksum,
+            checksum_details: details,
             resolved_version: None,
             source: None,
             install_path: None,

@@ -6826,6 +6826,242 @@ replace (
     );
 }
 
+#[test]
+fn stage4a_red_h1_workspace_member_vs_external_crate_same_name() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("crates/foo/src")).unwrap();
+    fs::create_dir_all(repo.join("crates/app/src")).unwrap();
+
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/foo\", \"crates/app\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("crates/foo/Cargo.toml"),
+        "[package]\nname = \"foo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("crates/foo/src/lib.rs"), "pub fn local() {}\n").unwrap();
+    fs::write(
+        repo.join("crates/app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nhelper = \"1.0\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("crates/app/src/lib.rs"), "pub fn run() {}\n").unwrap();
+
+    fs::write(
+        repo.join("Cargo.lock"),
+        r#"version = 3
+
+[[package]]
+name = "foo"
+version = "0.1.0"
+
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = ["helper"]
+
+[[package]]
+name = "helper"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+dependencies = ["foo 2.0.0 (registry+https://github.com/rust-lang/crates.io-index)"]
+
+[[package]]
+name = "foo"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#,
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let out = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+
+    let deps = out.data["dependencies"].as_array().unwrap();
+    let ext_foo = deps
+        .iter()
+        .find(|d| d["name"] == "foo" && d["resolved_version"] == "2.0.0")
+        .expect("external foo 2.0.0 must not be hidden by local workspace member foo 0.1.0");
+    assert_eq!(ext_foo["dependency_kind"], "transitive");
+}
+
+#[test]
+fn stage4a_red_h2_cargo_semver_req_boundaries() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+
+    // Virtual-style Cargo.toml (no [package] entry in Cargo.lock) so semver req matching is exercised
+    fs::write(
+        repo.join("Cargo.toml"),
+        r#"[package]
+name = "semver-host"
+version = "0.1.0"
+
+[dependencies]
+zero_patch = "^0.0.3"
+tilde_crate = "~1.2.3"
+range_crate = ">=1.2, <2.0"
+"#,
+    )
+    .unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn x() {}\n").unwrap();
+
+    fs::write(
+        repo.join("Cargo.lock"),
+        r#"version = 3
+
+[[package]]
+name = "zero_patch"
+version = "0.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "zero_patch"
+version = "0.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "tilde_crate"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "tilde_crate"
+version = "1.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "range_crate"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "range_crate"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#,
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let out = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+
+    let deps = out.data["dependencies"].as_array().unwrap();
+    let zp_bad = deps
+        .iter()
+        .find(|d| d["name"] == "zero_patch" && d["resolved_version"] == "0.0.4")
+        .unwrap();
+    assert_ne!(zp_bad["dependency_kind"], "direct", "0.0.4 must NOT match ^0.0.3");
+
+    let tilde_bad = deps
+        .iter()
+        .find(|d| d["name"] == "tilde_crate" && d["resolved_version"] == "1.2.0")
+        .unwrap();
+    assert_ne!(tilde_bad["dependency_kind"], "direct", "1.2.0 must NOT match ~1.2.3");
+
+    let range_bad = deps
+        .iter()
+        .find(|d| d["name"] == "range_crate" && d["resolved_version"] == "1.0.5")
+        .unwrap();
+    assert_ne!(range_bad["dependency_kind"], "direct", "1.0.5 must NOT match >=1.2, <2.0");
+}
+
+#[test]
+fn stage4a_red_h3_go_sum_preserves_both_module_and_gomod_checksums() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::write(
+        repo.join("go.mod"),
+        "module example.com/ck\ngo 1.22\nrequire github.com/pkg/errors v0.9.1\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("go.sum"),
+        "github.com/pkg/errors v0.9.1/go.mod h1:MOD_HASH=\ngithub.com/pkg/errors v0.9.1 h1:ZIP_HASH=\n",
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let out = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+
+    let deps = out.data["dependencies"].as_array().unwrap();
+    let pkg = deps.iter().find(|d| d["name"] == "github.com/pkg/errors").unwrap();
+    let details = pkg["checksum_details"]
+        .as_array()
+        .expect("checksum_details array must preserve both go.sum artifact types");
+    assert_eq!(details.len(), 2, "must preserve both module and go.mod checksums: {:?}", details);
+    assert!(details.iter().any(|c| c["artifact"] == "module" && c["checksum"] == "h1:ZIP_HASH="));
+    assert!(details.iter().any(|c| c["artifact"] == "go.mod" && c["checksum"] == "h1:MOD_HASH="));
+}
+
+#[test]
+fn stage4a_red_h4_workspace_repeated_dep_keeps_consistent_base_dir() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("crates/m1/local_lib_one/src")).unwrap();
+    fs::create_dir_all(repo.join("crates/m2/local_lib_two/src")).unwrap();
+
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/m1\", \"crates/m2\"]\n",
+    )
+    .unwrap();
+    // m1 declares shared_local pointing to ./local_lib_one with [lib] name = "lib_one_mod"
+    fs::write(
+        repo.join("crates/m1/Cargo.toml"),
+        "[package]\nname = \"m1\"\nversion = \"0.1.0\"\n[dependencies]\nshared_local = { path = \"local_lib_one\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("crates/m1/local_lib_one/Cargo.toml"),
+        "[package]\nname = \"shared_local\"\nversion = \"0.1.0\"\n[lib]\nname = \"lib_one_mod\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("crates/m1/local_lib_one/src/lib.rs"), "pub fn one() {}\n").unwrap();
+
+    // m2 ALSO declares shared_local pointing to ./local_lib_two with [lib] name = "lib_two_mod"
+    fs::write(
+        repo.join("crates/m2/Cargo.toml"),
+        "[package]\nname = \"m2\"\nversion = \"0.1.0\"\n[dependencies]\nshared_local = { path = \"local_lib_two\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("crates/m2/local_lib_two/Cargo.toml"),
+        "[package]\nname = \"shared_local\"\nversion = \"0.1.0\"\n[lib]\nname = \"lib_two_mod\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("crates/m2/local_lib_two/src/lib.rs"), "pub fn two() {}\n").unwrap();
+
+    fs::create_dir_all(repo.join("crates/m1/src")).unwrap();
+    fs::write(repo.join("crates/m1/src/lib.rs"), "use lib_one_mod::one;\npub fn call() { one(); }\n").unwrap();
+    fs::create_dir_all(repo.join("crates/m2/src")).unwrap();
+    fs::write(repo.join("crates/m2/src/lib.rs"), "pub fn unused() {}\n").unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let out = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+
+    let deps = out.data["dependencies"].as_array().unwrap();
+    let m1_dep = deps
+        .iter()
+        .find(|d| d["name"] == "shared_local" && d["source_file"] == "crates/m1/Cargo.toml")
+        .expect("m1's shared_local must retain m1 provenance and resolve lib_one_mod");
+    assert_eq!(
+        m1_dep["usage_reachability_status"], "direct_import_observed",
+        "m1's local_lib_one [lib] name must not be overwritten by m2's base_dir: {:?}",
+        m1_dep
+    );
+}
+
+
 
 
 
