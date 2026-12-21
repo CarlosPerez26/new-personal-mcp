@@ -4595,6 +4595,513 @@ fn stage3a_architectural_inference_is_projected_but_does_not_cover_block() {
     assert_eq!(sync_dir.data["investigation_coverage"], "investigated");
 }
 
+#[test]
+fn stage3b_system_surface_classifies_roles_and_extracts_observations_with_persistence() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src/server")).unwrap();
+    fs::create_dir_all(repo.join("src/ui")).unwrap();
+
+    fs::write(
+        repo.join("package.json"),
+        "{\n  \"name\": \"visual-data-studio\",\n  \"version\": \"0.1.0\",\n  \"dependencies\": {\n    \"svelte\": \"^5.0.0\"\n  },\n  \"devDependencies\": {\n    \"vite\": \"^6.0.0\"\n  }\n}\n",
+    )
+    .unwrap();
+    fs::write(repo.join("tsconfig.json"), "{ \"compilerOptions\": {} }\n").unwrap();
+    fs::write(repo.join("vite.config.ts"), "export default {};\n").unwrap();
+    fs::write(repo.join("index.html"), "<!doctype html><html><body><div id=\"app\"></div></body></html>\n").unwrap();
+    fs::write(repo.join("studio.db"), b"SQLite format 3\0").unwrap();
+    fs::write(
+        repo.join("src/ui/main.ts"),
+        "import App from './App.svelte';\nconsole.log(App);\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/server/db.ts"),
+        "import { DatabaseSync } from 'node:sqlite';\nconst dbPath = process.env.VDS_DB_PATH || 'studio.db';\nexport const db = new DatabaseSync(dbPath);\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/server/index.ts"),
+        "import fs from 'node:fs';\nimport http from 'node:http';\nconst PORT = Number(process.env.PORT || 3000);\nconst server = http.createServer((req, res) => {\n  if (req.url === '/api/health') {\n    res.end('ok');\n  }\n});\nfs.readFileSync('package.json', 'utf8');\nserver.listen(PORT);\n",
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    let scan = dispatch_tool(
+        "panoramic_scan",
+        &json!({ "repo_path": repo_str, "max_files": 200, "include_tests": true }),
+    )
+    .unwrap();
+
+    let artifacts = scan.data["system_surface"]["artifacts"]
+        .as_array()
+        .expect("panoramic_scan must include system_surface.artifacts");
+
+    let role_of = |p: &str| -> String {
+        artifacts
+            .iter()
+            .find(|a| a["path"].as_str() == Some(p))
+            .and_then(|a| a["primary_role"].as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+
+    assert_eq!(role_of("package.json"), "manifest");
+    assert_eq!(role_of("tsconfig.json"), "config");
+    assert_eq!(role_of("vite.config.ts"), "config");
+    assert_eq!(role_of("index.html"), "entry_point");
+    assert_eq!(role_of("src/server/index.ts"), "entry_point");
+    assert_eq!(role_of("src/ui/main.ts"), "entry_point");
+    assert_eq!(role_of("studio.db"), "persistence_artifact");
+    assert_eq!(role_of("src/server/db.ts"), "source");
+
+    let obs = scan.data["system_surface"]["observations"]
+        .as_array()
+        .expect("panoramic_scan must include system_surface.observations");
+    let has_obs = |kind: &str, file: &str, needle: &str| -> bool {
+        obs.iter().any(|o| {
+            o["kind"].as_str() == Some(kind)
+                && o["file_path"].as_str() == Some(file)
+                && o["line"].as_u64().unwrap_or(0) > 0
+                && o.to_string().contains(needle)
+        })
+    };
+
+    assert!(has_obs("env_var", "src/server/index.ts", "PORT"));
+    assert!(has_obs("env_var", "src/server/db.ts", "VDS_DB_PATH"));
+    assert!(has_obs("http_endpoint", "src/server/index.ts", "/api/health"));
+    assert!(has_obs("persistence_target", "src/server/db.ts", "DatabaseSync"));
+    assert!(has_obs("io_boundary", "src/server/index.ts", "readFileSync"));
+    assert!(has_obs("runtime_dependency", "package.json", "svelte"));
+
+    // Delete SQLite DB and rebuild from events.jsonl to verify traceable persistence
+    let db_path = repo.join(".personal-mcp/knowledge.db");
+    fs::remove_file(&db_path).unwrap();
+    let resumed = dispatch_tool("context_resume", &json!({ "repo_path": repo_str })).unwrap();
+    assert_eq!(resumed.data["db_rebuilt_from_events"], true);
+
+    let profile = new_personal_mcp::profile::load_profile_for_repo(repo).unwrap();
+    let (store, _) = new_personal_mcp::storage::KnowledgeStore::open_and_sync(&profile).unwrap();
+    let art_count: i64 = store
+        .conn
+        .query_row("SELECT COUNT(*) FROM system_surface_artifacts", [], |r| r.get(0))
+        .unwrap();
+    let obs_count: i64 = store
+        .conn
+        .query_row("SELECT COUNT(*) FROM system_surface_observations", [], |r| r.get(0))
+        .unwrap();
+    assert!(art_count >= 8);
+    assert!(obs_count >= 6);
+}
+
+#[test]
+fn stage3b_test_gaps_distinguishes_all_five_states() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src/server")).unwrap();
+    fs::create_dir_all(repo.join("src/ui")).unwrap();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::create_dir_all(repo.join("artifacts")).unwrap();
+
+    fs::write(
+        repo.join("package.json"),
+        "{\n  \"name\": \"tg-test\",\n  \"version\": \"0.1.0\"\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/server/db.ts"),
+        "export function queryDb(sql: string): string {\n  return sql;\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/server/index.ts"),
+        "export function startServer(): number {\n  return 3000;\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/server/auth.ts"),
+        "export function checkAuth(tok: string): boolean {\n  return tok.length > 0;\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/server/calc.ts"),
+        "export function addOne(n: number): number {\n  return n + 1;\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/ui/App.svelte"),
+        "<script lang=\"ts\">\n  let x = 1;\n</script>\n<main>{x}</main>\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/schema_and_db.test.ts"),
+        "import { queryDb } from '../src/server/db';\nconsole.log(queryDb('SELECT 1'));\n",
+    )
+    .unwrap();
+    fs::write(repo.join("artifacts/calc_test.log"), "PASS addOne returns n+1\n").unwrap();
+
+    let run_git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .unwrap()
+    };
+    run_git(&["init"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Tester"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "init"]);
+    let head_out = run_git(&["rev-parse", "HEAD"]);
+    let head_sha = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    // 1. Initial scan: db.ts -> test_link_observed; index.ts, App.svelte, auth.ts -> no_test_evidence_observed
+    let scan1 = dispatch_tool("panoramic_scan", &json!({ "repo_path": repo_str })).unwrap();
+    let gaps1 = scan1.data["test_gaps"]
+        .as_array()
+        .expect("panoramic_scan must include test_gaps");
+    let gap_status = |gaps: &[serde_json::Value], f: &str| -> String {
+        gaps.iter()
+            .find(|g| g["file_path"].as_str() == Some(f))
+            .and_then(|g| g["status"].as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+
+    assert_eq!(gap_status(gaps1, "src/server/db.ts"), "test_link_observed");
+    assert_eq!(gap_status(gaps1, "src/server/index.ts"), "no_test_evidence_observed");
+    assert_eq!(gap_status(gaps1, "src/ui/App.svelte"), "no_test_evidence_observed");
+    assert_eq!(gap_status(gaps1, "src/server/auth.ts"), "no_test_evidence_observed");
+
+    // 2. Explicit untested_confirmed on auth.ts
+    dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "dimension": "untested_confirmed",
+            "statement": "Confirmado explícitamente que src/server/auth.ts no tiene cobertura de pruebas.",
+            "epistemic_kind": "direct_evidence",
+            "status": "analyzed",
+            "evidence": [{
+                "file_path": "src/server/auth.ts",
+                "line_start": 1,
+                "line_end": 3,
+                "symbol": "checkAuth",
+                "summary": "Confirmación explícita de ausencia de pruebas"
+            }]
+        }),
+    )
+    .unwrap();
+
+    // 3. agent_reported verified spec on db.ts
+    dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "logic_spec",
+            "symbol_identity": "src/server/db.ts::queryDb#function",
+            "title": "queryDb echoes sql",
+            "given_clause": "sql string",
+            "when_clause": "queryDb(sql) runs",
+            "then_clause": "returns sql",
+            "status": "verified",
+            "verification_basis": "test_observed: npm test",
+            "verification_scope": "partial_aspect",
+            "verified_aspects": ["then"],
+            "verification_evidence_refs": [{
+                "provenance_kind": "agent_reported",
+                "commit_sha": head_sha,
+                "command": "node --test tests/schema_and_db.test.ts",
+                "run_id": "run-1",
+                "executed_at": "2026-12-20T00:00:00Z",
+                "test_file": "tests/schema_and_db.test.ts",
+                "test_name": "queryDb echoes sql",
+                "observed_result": "passed",
+                "aspect": "then"
+            }],
+            "evidence": [{
+                "file_path": "src/server/db.ts",
+                "line_start": 1,
+                "line_end": 3,
+                "symbol_identity": "src/server/db.ts::queryDb#function",
+                "covers_aspect": "then",
+                "summary": "Line 2 returns sql"
+            }]
+        }),
+    )
+    .unwrap();
+
+    // 4. artifact_backed verified spec on calc.ts
+    let art_sha = new_personal_mcp::git_util::sha256_file(&repo.join("artifacts/calc_test.log")).unwrap();
+    dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "logic_spec",
+            "symbol_identity": "src/server/calc.ts::addOne#function",
+            "title": "addOne increments n",
+            "given_clause": "number n",
+            "when_clause": "addOne(n) runs",
+            "then_clause": "returns n + 1",
+            "status": "verified",
+            "verification_basis": "test_observed: calc_test.log",
+            "verification_scope": "partial_aspect",
+            "verified_aspects": ["then"],
+            "verification_evidence_refs": [{
+                "provenance_kind": "artifact_backed",
+                "commit_sha": head_sha,
+                "command": "node --test tests/calc.test.ts",
+                "test_file": "tests/schema_and_db.test.ts",
+                "test_name": "addOne increments n",
+                "observed_result": "passed",
+                "aspect": "then",
+                "artifact_path": "artifacts/calc_test.log",
+                "artifact_sha256": art_sha
+            }],
+            "evidence": [{
+                "file_path": "src/server/calc.ts",
+                "line_start": 1,
+                "line_end": 3,
+                "symbol_identity": "src/server/calc.ts::addOne#function",
+                "covers_aspect": "then",
+                "summary": "Line 2 returns n + 1"
+            }]
+        }),
+    )
+    .unwrap();
+
+    let scan2 = dispatch_tool("panoramic_scan", &json!({ "repo_path": repo_str })).unwrap();
+    let gaps2 = scan2.data["test_gaps"].as_array().unwrap();
+    assert_eq!(gap_status(gaps2, "src/server/auth.ts"), "untested_confirmed");
+    assert_eq!(gap_status(gaps2, "src/server/db.ts"), "test_execution_reported");
+    assert_eq!(gap_status(gaps2, "src/server/calc.ts"), "test_execution_artifact_backed");
+    assert_eq!(gap_status(gaps2, "src/server/index.ts"), "no_test_evidence_observed");
+}
+
+#[test]
+fn stage3b_resolve_discrepancy_and_spec_record_validation_and_backcompat() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::create_dir_all(repo.join("artifacts")).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"s3b_val\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn double(x: i32) -> i32 {\n    x * 2\n}\n",
+    )
+    .unwrap();
+    fs::write(repo.join("tests/basic.rs"), "fn t() {}\n").unwrap();
+    fs::write(repo.join("artifacts/report.txt"), "PASS\n").unwrap();
+
+    let run_git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .unwrap()
+    };
+    run_git(&["init"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Tester"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "init"]);
+    let head_out = run_git(&["rev-parse", "HEAD"]);
+    let head_sha = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    // 1. Discrepancy with invalid resolution_kind -> rejected; valid resolution_kind -> persisted
+    let _rc = dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "dimension": "capabilities",
+            "statement": "double multiplica por 2.",
+            "epistemic_kind": "direct_evidence",
+            "status": "analyzed",
+            "evidence": [{
+                "file_path": "src/lib.rs",
+                "line_start": 1,
+                "line_end": 3,
+                "symbol": "double",
+                "summary": "Línea 2 retorna x * 2"
+            }],
+            "discrepancy": {
+                "kind": "ambiguity",
+                "description": "Revisar overflow"
+            }
+        }),
+    )
+    .unwrap();
+    let dq = dispatch_tool(
+        "spec_query",
+        &json!({ "repo_path": repo_str, "entity_type": "discrepancy" }),
+    )
+    .unwrap();
+    let disc_id = dq.data["discrepancies"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let bad_rk = dispatch_tool(
+        "resolve_discrepancy",
+        &json!({
+            "repo_path": repo_str,
+            "discrepancy_id": disc_id,
+            "resolution_status": "resolved",
+            "resolution_kind": "invented_kind",
+            "rationale": "invalid"
+        }),
+    );
+    assert!(bad_rk.is_err(), "invalid resolution_kind must be rejected");
+
+    let ok_rk = dispatch_tool(
+        "resolve_discrepancy",
+        &json!({
+            "repo_path": repo_str,
+            "discrepancy_id": disc_id,
+            "resolution_status": "resolved",
+            "resolution_kind": "acknowledged_limitation",
+            "rationale": "Comportamiento i32 documentado."
+        }),
+    )
+    .unwrap();
+    assert_eq!(ok_rk.data["resolution_kind"], "acknowledged_limitation");
+
+    // 2. spec_record verification_evidence_refs validation
+    let bad_commit = dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "logic_spec",
+            "symbol_identity": "src/lib.rs::double#function",
+            "title": "double x2",
+            "given_clause": "x",
+            "when_clause": "double(x)",
+            "then_clause": "x * 2",
+            "status": "verified",
+            "verification_basis": "test_observed: cargo test",
+            "verification_scope": "partial_aspect",
+            "verified_aspects": ["then"],
+            "verification_evidence_refs": [{
+                "provenance_kind": "agent_reported",
+                "commit_sha": "0000000000000000000000000000000000000000",
+                "command": "cargo test",
+                "test_file": "tests/basic.rs",
+                "test_name": "t",
+                "observed_result": "passed",
+                "aspect": "then"
+            }],
+            "evidence": [{
+                "file_path": "src/lib.rs",
+                "line_start": 1,
+                "line_end": 3,
+                "symbol_identity": "src/lib.rs::double#function",
+                "covers_aspect": "then",
+                "summary": "Line 2 returns x * 2"
+            }]
+        }),
+    );
+    assert!(bad_commit.is_err(), "mismatched commit_sha must be rejected");
+
+    let bad_art = dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "logic_spec",
+            "symbol_identity": "src/lib.rs::double#function",
+            "title": "double x2",
+            "given_clause": "x",
+            "when_clause": "double(x)",
+            "then_clause": "x * 2",
+            "status": "verified",
+            "verification_basis": "test_observed: cargo test",
+            "verification_scope": "partial_aspect",
+            "verified_aspects": ["then"],
+            "verification_evidence_refs": [{
+                "provenance_kind": "artifact_backed",
+                "commit_sha": head_sha,
+                "command": "cargo test",
+                "test_file": "tests/basic.rs",
+                "test_name": "t",
+                "observed_result": "passed",
+                "aspect": "then",
+                "artifact_path": "artifacts/report.txt",
+                "artifact_sha256": "deadbeef"
+            }],
+            "evidence": [{
+                "file_path": "src/lib.rs",
+                "line_start": 1,
+                "line_end": 3,
+                "symbol_identity": "src/lib.rs::double#function",
+                "covers_aspect": "then",
+                "summary": "Line 2 returns x * 2"
+            }]
+        }),
+    );
+    assert!(bad_art.is_err(), "mismatched artifact_sha256 must be rejected");
+
+    let good_sha = new_personal_mcp::git_util::sha256_file(&repo.join("artifacts/report.txt")).unwrap();
+    dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "logic_spec",
+            "symbol_identity": "src/lib.rs::double#function",
+            "title": "double x2",
+            "given_clause": "x",
+            "when_clause": "double(x)",
+            "then_clause": "x * 2",
+            "status": "verified",
+            "verification_basis": "test_observed: cargo test",
+            "verification_scope": "partial_aspect",
+            "verified_aspects": ["then"],
+            "verification_evidence_refs": [{
+                "provenance_kind": "artifact_backed",
+                "commit_sha": head_sha,
+                "command": "cargo test",
+                "test_file": "tests/basic.rs",
+                "test_name": "t",
+                "observed_result": "passed",
+                "aspect": "then",
+                "artifact_path": "artifacts/report.txt",
+                "artifact_sha256": good_sha
+            }],
+            "evidence": [{
+                "file_path": "src/lib.rs",
+                "line_start": 1,
+                "line_end": 3,
+                "symbol_identity": "src/lib.rs::double#function",
+                "covers_aspect": "then",
+                "summary": "Line 2 returns x * 2"
+            }]
+        }),
+    )
+    .unwrap();
+
+    // Rebuild DB from events.jsonl and verify both resolution_kind and verification_evidence_refs survive
+    fs::remove_file(repo.join(".personal-mcp/knowledge.db")).unwrap();
+    let q = dispatch_tool("spec_query", &json!({ "repo_path": repo_str })).unwrap();
+    assert_eq!(q.data["discrepancies"][0]["resolution_kind"], "acknowledged_limitation");
+    assert_eq!(
+        q.data["logic_specs"][0]["verification_evidence_refs"][0]["provenance_kind"],
+        "artifact_backed"
+    );
+}
+
+
 
 
 

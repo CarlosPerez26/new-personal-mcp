@@ -242,6 +242,24 @@ impl KnowledgeStore {
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS system_surface_artifacts (
+                path TEXT PRIMARY KEY,
+                primary_role TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                bytes INTEGER NOT NULL,
+                git_ref TEXT NOT NULL,
+                scanned_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS system_surface_observations (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                line INTEGER NOT NULL,
+                symbol_or_value TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                git_ref TEXT NOT NULL,
+                scanned_at TEXT NOT NULL
+            );
             ",
             )
             .map_err(|e| format!("Failed to init schema: {}", e))?;
@@ -249,6 +267,10 @@ impl KnowledgeStore {
         let _ = self.conn.execute("ALTER TABLE discrepancies ADD COLUMN resolution_rationale TEXT", []);
         let _ = self.conn.execute("ALTER TABLE discrepancies ADD COLUMN resolving_evidence_id TEXT", []);
         let _ = self.conn.execute("ALTER TABLE discrepancies ADD COLUMN resolved_at TEXT", []);
+        let _ = self.conn.execute("ALTER TABLE discrepancies ADD COLUMN resolution_kind TEXT", []);
+        let _ = self.conn.execute("ALTER TABLE state_machines ADD COLUMN verification_evidence_refs_json TEXT", []);
+        let _ = self.conn.execute("ALTER TABLE failure_modes ADD COLUMN verification_evidence_refs_json TEXT", []);
+        let _ = self.conn.execute("ALTER TABLE logic_specs ADD COLUMN verification_evidence_refs_json TEXT", []);
         Ok(())
     }
 
@@ -324,6 +346,8 @@ impl KnowledgeStore {
                     DELETE FROM twin_projections;
                     DELETE FROM history_events;
                     DELETE FROM sync_meta;
+                    DELETE FROM system_surface_artifacts;
+                    DELETE FROM system_surface_observations;
                     ",
                 )
                 .map_err(|e| format!("Failed to clear tables for rebuild: {}", e))?;
@@ -598,6 +622,7 @@ impl KnowledgeStore {
                     .as_str()
                     .or(resolution_note);
                 let resolving_evidence_id = ev.payload["resolving_evidence_id"].as_str();
+                let resolution_kind = ev.payload["resolution_kind"].as_str();
                 let resolved_at = ev.payload["resolved_at"].as_str().or_else(|| {
                     if matches!(status, "resolved" | "dismissed") {
                         Some(ev.ts.as_str())
@@ -618,7 +643,8 @@ impl KnowledgeStore {
                                  resolution_rationale = COALESCE(?4, resolution_rationale),
                                  resolving_evidence_id = COALESCE(?5, resolving_evidence_id),
                                  resolved_at = COALESCE(?6, resolved_at),
-                                 updated_at = ?7
+                                 resolution_kind = COALESCE(?7, resolution_kind),
+                                 updated_at = ?8
                              WHERE id = ?1",
                             params![
                                 ev.entity_id,
@@ -627,6 +653,7 @@ impl KnowledgeStore {
                                 resolution_rationale,
                                 resolving_evidence_id,
                                 resolved_at,
+                                resolution_kind,
                                 ev.ts
                             ],
                         )
@@ -638,8 +665,8 @@ impl KnowledgeStore {
                     let description = ev.payload["description"].as_str().unwrap_or("");
                     self.conn
                         .execute(
-                            "INSERT INTO discrepancies (id, kind, claim_a_id, claim_b_id, description, status, resolution_note, resolution_rationale, resolving_evidence_id, resolved_at, updated_at)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                            "INSERT INTO discrepancies (id, kind, claim_a_id, claim_b_id, description, status, resolution_note, resolution_rationale, resolving_evidence_id, resolved_at, resolution_kind, updated_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                              ON CONFLICT(id) DO UPDATE SET
                                kind=excluded.kind,
                                claim_a_id=CASE WHEN excluded.claim_a_id = '' THEN discrepancies.claim_a_id ELSE excluded.claim_a_id END,
@@ -650,6 +677,7 @@ impl KnowledgeStore {
                                resolution_rationale=COALESCE(excluded.resolution_rationale, discrepancies.resolution_rationale),
                                resolving_evidence_id=COALESCE(excluded.resolving_evidence_id, discrepancies.resolving_evidence_id),
                                resolved_at=COALESCE(excluded.resolved_at, discrepancies.resolved_at),
+                               resolution_kind=COALESCE(excluded.resolution_kind, discrepancies.resolution_kind),
                                updated_at=excluded.updated_at",
                             params![
                                 ev.entity_id,
@@ -662,6 +690,7 @@ impl KnowledgeStore {
                                 resolution_rationale,
                                 resolving_evidence_id,
                                 resolved_at,
+                                resolution_kind,
                                 ev.ts
                             ],
                         )
@@ -712,11 +741,12 @@ impl KnowledgeStore {
                     let verification_basis = ev.payload["verification_basis"].as_str();
                     let verification_scope = ev.payload["verification_scope"].as_str();
                     let verified_aspects_json = ev.payload.get("verified_aspects").filter(|v| !v.is_null()).map(|v| v.to_string());
+                    let verification_evidence_refs_json = ev.payload.get("verification_evidence_refs").filter(|v| !v.is_null()).map(|v| v.to_string());
                     let invalidation_reason = ev.payload["invalidation_reason"].as_str();
                     self.conn
                         .execute(
-                            "INSERT INTO state_machines (id, name, symbol_identity, related_identities_json, states_json, transitions_json, invariants_json, status, verification_basis, verification_scope, verified_aspects_json, invalidation_reason, git_ref, updated_at)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                            "INSERT INTO state_machines (id, name, symbol_identity, related_identities_json, states_json, transitions_json, invariants_json, status, verification_basis, verification_scope, verified_aspects_json, verification_evidence_refs_json, invalidation_reason, git_ref, updated_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                              ON CONFLICT(id) DO UPDATE SET
                                name=excluded.name,
                                symbol_identity=excluded.symbol_identity,
@@ -728,6 +758,7 @@ impl KnowledgeStore {
                                verification_basis=excluded.verification_basis,
                                verification_scope=excluded.verification_scope,
                                verified_aspects_json=excluded.verified_aspects_json,
+                               verification_evidence_refs_json=excluded.verification_evidence_refs_json,
                                invalidation_reason=COALESCE(excluded.invalidation_reason, state_machines.invalidation_reason),
                                git_ref=excluded.git_ref,
                                updated_at=excluded.updated_at",
@@ -743,6 +774,7 @@ impl KnowledgeStore {
                                 verification_basis,
                                 verification_scope,
                                 verified_aspects_json,
+                                verification_evidence_refs_json,
                                 invalidation_reason,
                                 ev.git_ref,
                                 ev.ts
@@ -776,11 +808,12 @@ impl KnowledgeStore {
                     let verification_basis = ev.payload["verification_basis"].as_str();
                     let verification_scope = ev.payload["verification_scope"].as_str();
                     let verified_aspects_json = ev.payload.get("verified_aspects").filter(|v| !v.is_null()).map(|v| v.to_string());
+                    let verification_evidence_refs_json = ev.payload.get("verification_evidence_refs").filter(|v| !v.is_null()).map(|v| v.to_string());
                     let invalidation_reason = ev.payload["invalidation_reason"].as_str();
                     self.conn
                         .execute(
-                            "INSERT INTO failure_modes (id, symbol_identity, related_identities_json, trigger, failure_behavior, recovery_status, recovery_strategy, severity, status, verification_basis, verification_scope, verified_aspects_json, invalidation_reason, git_ref, updated_at)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                            "INSERT INTO failure_modes (id, symbol_identity, related_identities_json, trigger, failure_behavior, recovery_status, recovery_strategy, severity, status, verification_basis, verification_scope, verified_aspects_json, verification_evidence_refs_json, invalidation_reason, git_ref, updated_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                              ON CONFLICT(id) DO UPDATE SET
                                symbol_identity=excluded.symbol_identity,
                                related_identities_json=excluded.related_identities_json,
@@ -793,6 +826,7 @@ impl KnowledgeStore {
                                verification_basis=excluded.verification_basis,
                                verification_scope=excluded.verification_scope,
                                verified_aspects_json=excluded.verified_aspects_json,
+                               verification_evidence_refs_json=excluded.verification_evidence_refs_json,
                                invalidation_reason=COALESCE(excluded.invalidation_reason, failure_modes.invalidation_reason),
                                git_ref=excluded.git_ref,
                                updated_at=excluded.updated_at",
@@ -809,6 +843,7 @@ impl KnowledgeStore {
                                 verification_basis,
                                 verification_scope,
                                 verified_aspects_json,
+                                verification_evidence_refs_json,
                                 invalidation_reason,
                                 ev.git_ref,
                                 ev.ts
@@ -841,11 +876,12 @@ impl KnowledgeStore {
                     let verification_basis = ev.payload["verification_basis"].as_str();
                     let verification_scope = ev.payload["verification_scope"].as_str();
                     let verified_aspects_json = ev.payload.get("verified_aspects").filter(|v| !v.is_null()).map(|v| v.to_string());
+                    let verification_evidence_refs_json = ev.payload.get("verification_evidence_refs").filter(|v| !v.is_null()).map(|v| v.to_string());
                     let invalidation_reason = ev.payload["invalidation_reason"].as_str();
                     self.conn
                         .execute(
-                            "INSERT INTO logic_specs (id, symbol_identity, related_identities_json, title, given_clause, when_clause, then_clause, status, verification_basis, verification_scope, verified_aspects_json, invalidation_reason, git_ref, updated_at)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                            "INSERT INTO logic_specs (id, symbol_identity, related_identities_json, title, given_clause, when_clause, then_clause, status, verification_basis, verification_scope, verified_aspects_json, verification_evidence_refs_json, invalidation_reason, git_ref, updated_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                              ON CONFLICT(id) DO UPDATE SET
                                symbol_identity=excluded.symbol_identity,
                                related_identities_json=excluded.related_identities_json,
@@ -857,6 +893,7 @@ impl KnowledgeStore {
                                verification_basis=excluded.verification_basis,
                                verification_scope=excluded.verification_scope,
                                verified_aspects_json=excluded.verified_aspects_json,
+                               verification_evidence_refs_json=excluded.verification_evidence_refs_json,
                                invalidation_reason=COALESCE(excluded.invalidation_reason, logic_specs.invalidation_reason),
                                git_ref=excluded.git_ref,
                                updated_at=excluded.updated_at",
@@ -872,6 +909,7 @@ impl KnowledgeStore {
                                 verification_basis,
                                 verification_scope,
                                 verified_aspects_json,
+                                verification_evidence_refs_json,
                                 invalidation_reason,
                                 ev.git_ref,
                                 ev.ts
@@ -879,6 +917,46 @@ impl KnowledgeStore {
                         )
                         .map_err(|e| format!("Failed to apply logic_spec event: {}", e))?;
                     self.sync_spec_evidence(&ev.entity_id, &ev.action, &ev.payload)?;
+                }
+            }
+            "system_surface" => {
+                self.conn
+                    .execute("DELETE FROM system_surface_artifacts", [])
+                    .map_err(|e| format!("Failed to clear system_surface_artifacts: {}", e))?;
+                self.conn
+                    .execute("DELETE FROM system_surface_observations", [])
+                    .map_err(|e| format!("Failed to clear system_surface_observations: {}", e))?;
+                if let Some(arts) = ev.payload["artifacts"].as_array() {
+                    for a in arts {
+                        let path = a["path"].as_str().unwrap_or("");
+                        let primary_role = a["primary_role"].as_str().unwrap_or("source");
+                        let sha256 = a["sha256"].as_str().unwrap_or("");
+                        let bytes = a["bytes"].as_i64().unwrap_or(0);
+                        self.conn
+                            .execute(
+                                "INSERT OR REPLACE INTO system_surface_artifacts (path, primary_role, sha256, bytes, git_ref, scanned_at)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                                params![path, primary_role, sha256, bytes, ev.git_ref, ev.ts],
+                            )
+                            .map_err(|e| format!("Failed to apply system_surface artifact: {}", e))?;
+                    }
+                }
+                if let Some(obs) = ev.payload["observations"].as_array() {
+                    for (idx, o) in obs.iter().enumerate() {
+                        let kind = o["kind"].as_str().unwrap_or("");
+                        let file_path = o["file_path"].as_str().unwrap_or("");
+                        let line = o["line"].as_i64().unwrap_or(0);
+                        let sym_val = o["symbol_or_value"].as_str().unwrap_or("");
+                        let detail = o["detail"].as_str().unwrap_or("");
+                        let oid = format!("{}#{}#{}#{}#{}", file_path, line, kind, sym_val, idx);
+                        self.conn
+                            .execute(
+                                "INSERT OR REPLACE INTO system_surface_observations (id, kind, file_path, line, symbol_or_value, detail, git_ref, scanned_at)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                                params![oid, kind, file_path, line, sym_val, detail, ev.git_ref, ev.ts],
+                            )
+                            .map_err(|e| format!("Failed to apply system_surface observation: {}", e))?;
+                    }
                 }
             }
             _ => {}
@@ -1653,7 +1731,7 @@ impl KnowledgeStore {
             let mut stmt = self
                 .conn
                 .prepare(
-                    "SELECT id, kind, claim_a_id, claim_b_id, description, status, resolution_note, resolution_rationale, resolving_evidence_id, resolved_at
+                    "SELECT id, kind, claim_a_id, claim_b_id, description, status, resolution_note, resolution_rationale, resolving_evidence_id, resolved_at, resolution_kind
                      FROM discrepancies ORDER BY id ASC",
                 )
                 .map_err(|e| format!("discrepancies twin query error: {}", e))?;
@@ -1670,6 +1748,7 @@ impl KnowledgeStore {
                         r.get::<_, Option<String>>(7)?,
                         r.get::<_, Option<String>>(8)?,
                         r.get::<_, Option<String>>(9)?,
+                        r.get::<_, Option<String>>(10)?,
                     ))
                 })
                 .map_err(|e| format!("discrepancies twin map error: {}", e))?;
@@ -1733,6 +1812,7 @@ impl KnowledgeStore {
                         "resolving_evidence_id": row.8,
                         "resolving_evidence": resolving_ev,
                         "resolved_at": row.9,
+                        "resolution_kind": row.10,
                     }));
                 }
             }

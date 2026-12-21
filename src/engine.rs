@@ -341,6 +341,9 @@ fn handle_panoramic_scan(args: &Value) -> Result<ToolEnvelope, String> {
     let git_ref = current_git_ref(Path::new(&profile.repo_path));
 
     let report = run_panoramic_scan(&profile, max_files, include_tests)?;
+    let repo_root = Path::new(&profile.repo_path);
+    let system_surface = crate::scanner::extract_system_surface(repo_root, &report);
+    let test_gaps = crate::scanner::compute_test_gaps(repo_root, &report, &store);
 
     let session_id = format!("panoramic-{}", Uuid::new_v4());
     let first_target = report
@@ -380,12 +383,33 @@ fn handle_panoramic_scan(args: &Value) -> Result<ToolEnvelope, String> {
         &git_ref,
     )?;
 
+    store.record_event(
+        &session_id,
+        "system_surface",
+        "latest",
+        "scanned",
+        serde_json::to_value(&system_surface).unwrap_or(json!({})),
+        &git_ref,
+    )?;
+
+    let mut data_val = serde_json::to_value(&report).unwrap_or(json!({}));
+    if let Some(obj) = data_val.as_object_mut() {
+        obj.insert(
+            "system_surface".into(),
+            serde_json::to_value(&system_surface).unwrap_or(json!({})),
+        );
+        obj.insert(
+            "test_gaps".into(),
+            serde_json::to_value(&test_gaps).unwrap_or(json!([])),
+        );
+    }
+
     Ok(ToolEnvelope {
         ok: true,
         tool: "panoramic_scan".into(),
         project_id: profile.project_id,
         git_ref,
-        data: serde_json::to_value(&report).unwrap_or(json!({})),
+        data: data_val,
         next_steps,
         warnings: if report.unresolved.is_empty() {
             vec![]

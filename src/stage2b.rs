@@ -1,12 +1,13 @@
 use crate::blocks::extract_file_blocks;
 use crate::git_util::{
-    current_git_ref, resolve_safe_read_path, sha256_bytes, sha256_file, sha256_line_range,
+    current_git_ref, current_head_sha, resolve_safe_read_path, sha256_bytes, sha256_file,
+    sha256_line_range,
 };
 use crate::models::{NextStep, ToolEnvelope};
 use crate::profile::load_profile_for_repo;
 use crate::storage::KnowledgeStore;
 use rusqlite::params;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::Path;
@@ -24,6 +25,25 @@ struct SpecEvidenceInput {
     covers_aspect: Option<String>,
     summary: String,
     analyzer: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct VerificationEvidenceRef {
+    provenance_kind: String,
+    commit_sha: String,
+    command: String,
+    #[serde(default)]
+    run_id: Option<String>,
+    #[serde(default)]
+    executed_at: Option<String>,
+    test_file: String,
+    test_name: String,
+    observed_result: String,
+    aspect: String,
+    #[serde(default)]
+    artifact_path: Option<String>,
+    #[serde(default)]
+    artifact_sha256: Option<String>,
 }
 
 fn require_non_empty_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -48,6 +68,7 @@ pub fn stage2b_tool_definitions() -> Vec<Value> {
                     "repo_path": { "type": "string" },
                     "discrepancy_id": { "type": "string" },
                     "resolution_status": { "type": "string", "enum": ["resolved", "dismissed"] },
+                    "resolution_kind": { "type": "string", "enum": ["code_fixed", "acknowledged_limitation", "false_positive", "design_clarified"] },
                     "rationale": { "type": "string" },
                     "session_id": { "type": "string" },
                     "evidence": {
@@ -82,6 +103,7 @@ pub fn stage2b_tool_definitions() -> Vec<Value> {
                     "verification_basis": { "type": "string" },
                     "verification_scope": { "type": "string", "enum": ["full_entity", "partial_aspect"] },
                     "verified_aspects": { "type": "array", "items": { "type": "string" } },
+                    "verification_evidence_refs": { "type": "array", "items": { "type": "object" } },
                     "invalidation_reason": { "type": "string" },
                     "session_id": { "type": "string" },
                     "evidence": { "type": "array", "items": { "type": "object" } }
@@ -118,6 +140,24 @@ pub fn handle_resolve_discrepancy(args: &Value) -> Result<ToolEnvelope, String> 
             resolution_status
         ));
     }
+    let resolution_kind: Option<String> = match args.get("resolution_kind") {
+        Some(v) if !v.is_null() => {
+            let rk = v.as_str().ok_or_else(|| {
+                "Invalid resolution_kind: expected string".to_string()
+            })?;
+            if !matches!(
+                rk,
+                "code_fixed" | "acknowledged_limitation" | "false_positive" | "design_clarified"
+            ) {
+                return Err(format!(
+                    "Invalid resolution_kind '{}': expected 'code_fixed', 'acknowledged_limitation', 'false_positive' or 'design_clarified'",
+                    rk
+                ));
+            }
+            Some(rk.to_string())
+        }
+        _ => None,
+    };
     let rationale = require_non_empty_str(args, "rationale")?;
     let session_id = args
         .get("session_id")
@@ -194,6 +234,7 @@ pub fn handle_resolve_discrepancy(args: &Value) -> Result<ToolEnvelope, String> 
         resolution_status,
         json!({
             "status": resolution_status,
+            "resolution_kind": resolution_kind,
             "resolution_rationale": rationale,
             "resolving_evidence_id": resolving_evidence_id,
             "resolved_at": resolved_at
@@ -209,6 +250,7 @@ pub fn handle_resolve_discrepancy(args: &Value) -> Result<ToolEnvelope, String> 
         data: json!({
             "discrepancy_id": discrepancy_id,
             "status": resolution_status,
+            "resolution_kind": resolution_kind,
             "action": ev.action,
             "resolution_rationale": rationale,
             "resolving_evidence_id": resolving_evidence_id,
@@ -476,6 +518,87 @@ pub fn handle_spec_record(args: &Value) -> Result<ToolEnvelope, String> {
         invalidation_reason = Some(reason.to_string());
     }
 
+    let verification_evidence_refs: Option<Vec<VerificationEvidenceRef>> =
+        match args.get("verification_evidence_refs") {
+            Some(v) if !v.is_null() => {
+                let refs: Vec<VerificationEvidenceRef> = serde_json::from_value(v.clone())
+                    .map_err(|e| format!("Invalid verification_evidence_refs: {}", e))?;
+                let head_sha = current_head_sha(repo_root);
+                for r in &refs {
+                    if !matches!(r.provenance_kind.as_str(), "agent_reported" | "artifact_backed") {
+                        return Err(format!(
+                            "Invalid provenance_kind '{}': expected 'agent_reported' or 'artifact_backed'",
+                            r.provenance_kind
+                        ));
+                    }
+                    if r.commit_sha.trim().is_empty()
+                        || r.command.trim().is_empty()
+                        || r.test_file.trim().is_empty()
+                        || r.test_name.trim().is_empty()
+                        || r.observed_result.trim().is_empty()
+                        || r.aspect.trim().is_empty()
+                    {
+                        return Err(
+                            "verification_evidence_refs entries must have non-empty commit_sha, command, test_file, test_name, observed_result and aspect"
+                                .into(),
+                        );
+                    }
+                    if let Some(ref hs) = head_sha {
+                        let matches_head = r.commit_sha == *hs
+                            || (r.commit_sha.len() >= 7 && hs.starts_with(&r.commit_sha));
+                        if !matches_head {
+                            return Err(format!(
+                                "verification_evidence_refs commit_sha '{}' does not match current HEAD '{}'",
+                                r.commit_sha, hs
+                            ));
+                        }
+                    } else if r.commit_sha != "no-git" {
+                        return Err(format!(
+                            "verification_evidence_refs commit_sha '{}' cannot be verified without git HEAD",
+                            r.commit_sha
+                        ));
+                    }
+                    resolve_safe_read_path(repo_root, &r.test_file)?;
+                    if status == "verified" && r.observed_result != "passed" {
+                        return Err(format!(
+                            "Cannot mark verified: verification_evidence_refs observed_result is '{}' (expected 'passed')",
+                            r.observed_result
+                        ));
+                    }
+                    if r.provenance_kind == "artifact_backed" {
+                        let art_path = r
+                            .artifact_path
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                "artifact_path is required when provenance_kind is 'artifact_backed'"
+                                    .to_string()
+                            })?;
+                        let expected_sha = r
+                            .artifact_sha256
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                "artifact_sha256 is required when provenance_kind is 'artifact_backed'"
+                                    .to_string()
+                            })?;
+                        let full_art = resolve_safe_read_path(repo_root, art_path)?;
+                        let actual_sha = sha256_file(&full_art)?;
+                        if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+                            return Err(format!(
+                                "artifact_sha256 mismatch for '{}': expected '{}', got '{}'",
+                                art_path, expected_sha, actual_sha
+                            ));
+                        }
+                    }
+                }
+                Some(refs)
+            }
+            _ => None,
+        };
+
     // Pre-resolve and validate evidences in memory before emitting events
     struct PreparedEvidence {
         file_path: String,
@@ -722,6 +845,10 @@ pub fn handle_spec_record(args: &Value) -> Result<ToolEnvelope, String> {
         obj.insert("verification_basis".into(), json!(verification_basis));
         obj.insert("verification_scope".into(), json!(verification_scope));
         obj.insert("verified_aspects".into(), json!(verified_aspects));
+        obj.insert(
+            "verification_evidence_refs".into(),
+            json!(verification_evidence_refs),
+        );
         obj.insert("invalidation_reason".into(), json!(invalidation_reason));
         obj.insert("evidence_links".into(), json!(evidence_links));
     }
@@ -858,7 +985,7 @@ pub fn handle_spec_query(args: &Value) -> Result<ToolEnvelope, String> {
         let mut stmt = store
             .conn
             .prepare(
-                "SELECT id, kind, claim_a_id, claim_b_id, description, status, resolution_note, resolution_rationale, resolving_evidence_id, resolved_at, updated_at
+                "SELECT id, kind, claim_a_id, claim_b_id, description, status, resolution_note, resolution_rationale, resolving_evidence_id, resolved_at, updated_at, resolution_kind
                  FROM discrepancies ORDER BY updated_at DESC, id ASC",
             )
             .map_err(|e| format!("discrepancies query error: {}", e))?;
@@ -876,6 +1003,7 @@ pub fn handle_spec_query(args: &Value) -> Result<ToolEnvelope, String> {
                     r.get::<_, Option<String>>(8)?,
                     r.get::<_, Option<String>>(9)?,
                     r.get::<_, String>(10)?,
+                    r.get::<_, Option<String>>(11)?,
                 ))
             })
             .map_err(|e| format!("discrepancies map error: {}", e))?;
@@ -934,7 +1062,8 @@ pub fn handle_spec_query(args: &Value) -> Result<ToolEnvelope, String> {
                 "resolution_rationale": row.7,
                 "resolving_evidence_id": row.8,
                 "resolved_at": row.9,
-                "updated_at": row.10
+                "updated_at": row.10,
+                "resolution_kind": row.11
             }));
         }
     }
@@ -944,7 +1073,7 @@ pub fn handle_spec_query(args: &Value) -> Result<ToolEnvelope, String> {
         let mut stmt = store
             .conn
             .prepare(
-                "SELECT id, name, symbol_identity, related_identities_json, states_json, transitions_json, invariants_json, status, verification_basis, verification_scope, verified_aspects_json, invalidation_reason, git_ref, updated_at
+                "SELECT id, name, symbol_identity, related_identities_json, states_json, transitions_json, invariants_json, status, verification_basis, verification_scope, verified_aspects_json, invalidation_reason, git_ref, updated_at, verification_evidence_refs_json
                  FROM state_machines ORDER BY updated_at DESC, id ASC",
             )
             .map_err(|e| format!("state_machines query error: {}", e))?;
@@ -965,6 +1094,7 @@ pub fn handle_spec_query(args: &Value) -> Result<ToolEnvelope, String> {
                     r.get::<_, Option<String>>(11)?,
                     r.get::<_, String>(12)?,
                     r.get::<_, String>(13)?,
+                    r.get::<_, Option<String>>(14)?,
                 ))
             })
             .map_err(|e| format!("state_machines map error: {}", e))?;
@@ -994,6 +1124,7 @@ pub fn handle_spec_query(args: &Value) -> Result<ToolEnvelope, String> {
                 "verification_basis": row.8,
                 "verification_scope": row.9,
                 "verified_aspects": row.10.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
+                "verification_evidence_refs": row.14.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
                 "invalidation_reason": row.11,
                 "git_ref": row.12,
                 "updated_at": row.13,
@@ -1007,7 +1138,7 @@ pub fn handle_spec_query(args: &Value) -> Result<ToolEnvelope, String> {
         let mut stmt = store
             .conn
             .prepare(
-                "SELECT id, symbol_identity, related_identities_json, trigger, failure_behavior, recovery_status, recovery_strategy, severity, status, verification_basis, verification_scope, verified_aspects_json, invalidation_reason, git_ref, updated_at
+                "SELECT id, symbol_identity, related_identities_json, trigger, failure_behavior, recovery_status, recovery_strategy, severity, status, verification_basis, verification_scope, verified_aspects_json, invalidation_reason, git_ref, updated_at, verification_evidence_refs_json
                  FROM failure_modes ORDER BY updated_at DESC, id ASC",
             )
             .map_err(|e| format!("failure_modes query error: {}", e))?;
@@ -1029,6 +1160,7 @@ pub fn handle_spec_query(args: &Value) -> Result<ToolEnvelope, String> {
                     r.get::<_, Option<String>>(12)?,
                     r.get::<_, String>(13)?,
                     r.get::<_, String>(14)?,
+                    r.get::<_, Option<String>>(15)?,
                 ))
             })
             .map_err(|e| format!("failure_modes map error: {}", e))?;
@@ -1059,6 +1191,7 @@ pub fn handle_spec_query(args: &Value) -> Result<ToolEnvelope, String> {
                 "verification_basis": row.9,
                 "verification_scope": row.10,
                 "verified_aspects": row.11.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
+                "verification_evidence_refs": row.15.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
                 "invalidation_reason": row.12,
                 "git_ref": row.13,
                 "updated_at": row.14,
@@ -1072,7 +1205,7 @@ pub fn handle_spec_query(args: &Value) -> Result<ToolEnvelope, String> {
         let mut stmt = store
             .conn
             .prepare(
-                "SELECT id, symbol_identity, related_identities_json, title, given_clause, when_clause, then_clause, status, verification_basis, verification_scope, verified_aspects_json, invalidation_reason, git_ref, updated_at
+                "SELECT id, symbol_identity, related_identities_json, title, given_clause, when_clause, then_clause, status, verification_basis, verification_scope, verified_aspects_json, invalidation_reason, git_ref, updated_at, verification_evidence_refs_json
                  FROM logic_specs ORDER BY updated_at DESC, id ASC",
             )
             .map_err(|e| format!("logic_specs query error: {}", e))?;
@@ -1093,6 +1226,7 @@ pub fn handle_spec_query(args: &Value) -> Result<ToolEnvelope, String> {
                     r.get::<_, Option<String>>(11)?,
                     r.get::<_, String>(12)?,
                     r.get::<_, String>(13)?,
+                    r.get::<_, Option<String>>(14)?,
                 ))
             })
             .map_err(|e| format!("logic_specs map error: {}", e))?;
@@ -1122,6 +1256,7 @@ pub fn handle_spec_query(args: &Value) -> Result<ToolEnvelope, String> {
                 "verification_basis": row.8,
                 "verification_scope": row.9,
                 "verified_aspects": row.10.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
+                "verification_evidence_refs": row.14.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
                 "invalidation_reason": row.11,
                 "git_ref": row.12,
                 "updated_at": row.13,
