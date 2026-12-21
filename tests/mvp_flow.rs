@@ -7198,6 +7198,134 @@ fn stage4a_red_h1b_workspace_package_version_inheritance_vs_external_crate() {
     );
 }
 
+#[test]
+fn stage4a_red_h5_workspace_members_glob_expansion() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("crates/api/src")).unwrap();
+    fs::create_dir_all(repo.join("crates/core/src")).unwrap();
+
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/*\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("crates/api/Cargo.toml"),
+        "[package]\nname = \"api\"\nversion = \"0.1.0\"\n[dependencies]\nserde = \"1.0\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("crates/api/src/lib.rs"), "use serde::Serialize;\npub fn api_fn() {}\n").unwrap();
+
+    fs::write(
+        repo.join("crates/core/Cargo.toml"),
+        "[package]\nname = \"core_ws\"\nversion = \"0.1.0\"\n[dependencies]\nanyhow = \"1.0\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("crates/core/src/lib.rs"), "pub fn core_fn() {}\n").unwrap();
+
+    fs::write(
+        repo.join("Cargo.lock"),
+        "version = 3\n\n[[package]]\nname = \"api\"\nversion = \"0.1.0\"\ndependencies = [\n \"serde\",\n]\n\n[[package]]\nname = \"core_ws\"\nversion = \"0.1.0\"\ndependencies = [\n \"anyhow\",\n]\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.200\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"anyhow\"\nversion = \"1.0.80\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let out = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+
+    let deps = out.data["dependencies"].as_array().unwrap();
+    // Workspace members api and core_ws must be excluded from lockfile dependencies
+    assert!(
+        !deps.iter().any(|d| d["name"] == "api" || d["name"] == "core_ws"),
+        "glob-discovered workspace members must be excluded as workspace members: {:?}",
+        deps
+    );
+    // Direct dependencies of glob-discovered members must appear in the pinned_in_lockfile unit with member provenance
+    let serde_pinned = deps
+        .iter()
+        .find(|d| {
+            d["name"] == "serde"
+                && d["lockfile_inventory_status"] == "pinned_in_lockfile"
+                && d["dependency_kind"] == "direct"
+                && d["declared_in"] == "crates/api/Cargo.toml"
+        })
+        .expect("serde from glob member crates/api must be direct and pinned_in_lockfile");
+    assert_eq!(serde_pinned["usage_reachability_status"], "direct_import_observed");
+
+    let anyhow_pinned = deps
+        .iter()
+        .find(|d| {
+            d["name"] == "anyhow"
+                && d["lockfile_inventory_status"] == "pinned_in_lockfile"
+                && d["dependency_kind"] == "direct"
+                && d["declared_in"] == "crates/core/Cargo.toml"
+        })
+        .expect("anyhow from glob member crates/core must be direct and pinned_in_lockfile");
+    assert_eq!(anyhow_pinned["usage_reachability_status"], "no_static_import_observed");
+}
+
+#[test]
+fn stage4a_red_h6_workspace_member_invalid_toml_degrades_unit_and_warns() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("crates/good/src")).unwrap();
+    fs::create_dir_all(repo.join("crates/bad/src")).unwrap();
+
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/good\", \"crates/bad\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("crates/good/Cargo.toml"),
+        "[package]\nname = \"good\"\nversion = \"0.1.0\"\n[dependencies]\ndep_ok = \"1.0\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("crates/good/src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+    // Invalid TOML in workspace member crates/bad/Cargo.toml
+    fs::write(
+        repo.join("crates/bad/Cargo.toml"),
+        "[package\nname = \"bad\"\nbroken = \n",
+    )
+    .unwrap();
+    fs::write(repo.join("crates/bad/src/lib.rs"), "pub fn bad() {}\n").unwrap();
+
+    fs::write(
+        repo.join("Cargo.lock"),
+        "version = 3\n\n[[package]]\nname = \"good\"\nversion = \"0.1.0\"\ndependencies = [\n \"dep_ok\",\n]\n\n[[package]]\nname = \"dep_ok\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let out = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+
+    let units = out.data["manifest_units"].as_array().unwrap();
+    let root_unit = units
+        .iter()
+        .find(|u| u["manifest_file"] == "Cargo.toml")
+        .expect("root workspace unit must exist");
+    assert_eq!(
+        root_unit["lockfile_inventory_status"], "partial_manifest_only",
+        "root workspace unit must degrade to partial_manifest_only when a member Cargo.toml fails to parse: {:?}",
+        root_unit
+    );
+    let notes = root_unit["notes"].as_array().unwrap();
+    assert!(
+        notes.iter().any(|n| n.as_str().is_some_and(|s| s.contains("crates/bad/Cargo.toml"))),
+        "root unit notes must record the failing member manifest: {:?}",
+        notes
+    );
+    assert!(
+        out.warnings.iter().any(|w| w.contains("crates/bad/Cargo.toml")),
+        "ToolEnvelope.warnings must include the failing member manifest: {:?}",
+        out.warnings
+    );
+}
+
+
 
 
 

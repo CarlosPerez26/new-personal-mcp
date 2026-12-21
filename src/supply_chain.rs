@@ -253,9 +253,11 @@ struct CargoManifestData {
     package_version: Option<String>,
     lib_name: Option<String>,
     workspace_members: Vec<String>,
+    workspace_excludes: Vec<String>,
     workspace_package_version: Option<String>,
     workspace_deps: HashMap<String, (Option<String>, Option<String>, Option<String>)>,
     deps: BTreeMap<String, Vec<CargoDepSpec>>,
+    has_target_deps: bool,
 }
 
 fn parse_cargo_dep_table(
@@ -352,6 +354,13 @@ fn parse_cargo_toml(
                 }
             }
         }
+        if let Some(excludes) = ws.get("exclude").and_then(|v| v.as_array()) {
+            for e in excludes {
+                if let Some(es) = e.as_str() {
+                    data.workspace_excludes.push(es.to_string());
+                }
+            }
+        }
         if let Some(ws_pkg) = ws.get("package").and_then(|v| v.as_table()) {
             data.workspace_package_version = ws_pkg
                 .get("version")
@@ -391,6 +400,12 @@ fn parse_cargo_toml(
     }
     if let Some(lib) = root.get("lib").and_then(|v| v.as_table()) {
         data.lib_name = lib.get("name").and_then(|v| v.as_str()).map(|s| s.to_string());
+    }
+
+    if let Some(target_tbl) = root.get("target").and_then(|v| v.as_table()) {
+        if !target_tbl.is_empty() {
+            data.has_target_deps = true;
+        }
     }
 
     let ws_ref = inherited_ws_deps.unwrap_or(&data.workspace_deps);
@@ -570,6 +585,118 @@ fn resolve_local_cargo_lib_name(base_dir: &Path, rel_path: &str) -> Option<Strin
         .lib_name
 }
 
+fn cargo_glob_segment_match(pat: &str, seg: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let s: Vec<char> = seg.chars().collect();
+    let mut dp = vec![vec![false; s.len() + 1]; p.len() + 1];
+    dp[0][0] = true;
+    for i in 1..=p.len() {
+        if p[i - 1] == '*' {
+            dp[i][0] = dp[i - 1][0];
+        }
+    }
+    for i in 1..=p.len() {
+        for j in 1..=s.len() {
+            if p[i - 1] == '*' {
+                dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
+            } else if p[i - 1] == '?' || p[i - 1] == s[j - 1] {
+                dp[i][j] = dp[i - 1][j - 1];
+            }
+        }
+    }
+    dp[p.len()][s.len()]
+}
+
+fn cargo_glob_matches(pattern: &str, rel_path: &str) -> bool {
+    let pat_clean = pattern.trim_start_matches("./").trim_end_matches('/');
+    let rel_clean = rel_path.trim_start_matches("./").trim_end_matches('/');
+    let p_segs: Vec<&str> = pat_clean.split('/').filter(|s| !s.is_empty()).collect();
+    let r_segs: Vec<&str> = rel_clean.split('/').filter(|s| !s.is_empty()).collect();
+
+    fn match_segs(p: &[&str], r: &[&str]) -> bool {
+        if p.is_empty() {
+            return r.is_empty();
+        }
+        if p[0] == "**" {
+            return match_segs(&p[1..], r) || (!r.is_empty() && match_segs(p, &r[1..]));
+        }
+        if r.is_empty() {
+            return false;
+        }
+        cargo_glob_segment_match(p[0], r[0]) && match_segs(&p[1..], &r[1..])
+    }
+
+    match_segs(&p_segs, &r_segs)
+}
+
+fn expand_cargo_workspace_members(
+    unit_dir_abs: &Path,
+    members: &[String],
+    excludes: &[String],
+    notes: &mut Vec<String>,
+    warnings_out: &mut Vec<String>,
+) -> Vec<PathBuf> {
+    let is_excluded = |rel: &str| -> bool {
+        excludes.iter().any(|ex| {
+            let ex_clean = ex.trim_start_matches("./").trim_end_matches('/');
+            rel == ex_clean
+                || rel.starts_with(&format!("{}/", ex_clean))
+                || cargo_glob_matches(ex_clean, rel)
+        })
+    };
+
+    let mut out: BTreeSet<PathBuf> = BTreeSet::new();
+    let has_glob = members
+        .iter()
+        .any(|m| m.contains('*') || m.contains('?') || m.contains('['));
+
+    let mut discovered_dirs: Vec<(String, PathBuf)> = Vec::new();
+    if has_glob {
+        let walker = WalkDir::new(unit_dir_abs).follow_links(false).into_iter();
+        for entry_res in walker.filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            !(e.file_type().is_dir() && (name == "target" || name == ".git" || name == "node_modules"))
+        }) {
+            match entry_res {
+                Ok(entry) if entry.file_type().is_file() && entry.file_name() == "Cargo.toml" => {
+                    if let Some(parent) = entry.path().parent() {
+                        if parent != unit_dir_abs {
+                            let rel = parent
+                                .strip_prefix(unit_dir_abs)
+                                .unwrap_or(parent)
+                                .to_string_lossy()
+                                .replace('\\', "/");
+                            discovered_dirs.push((rel, parent.to_path_buf()));
+                        }
+                    }
+                }
+                Err(e) => {
+                    let msg = format!("Error recorriendo workspace.members glob: {}", e);
+                    notes.push(msg.clone());
+                    warnings_out.push(msg);
+                }
+                _ => {}
+            }
+        }
+        discovered_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+
+    for pat in members {
+        let pat_clean = pat.trim_start_matches("./").trim_end_matches('/');
+        if pat.contains('*') || pat.contains('?') || pat.contains('[') {
+            for (rel, abs) in &discovered_dirs {
+                if cargo_glob_matches(pat_clean, rel) && !is_excluded(rel) {
+                    out.insert(abs.clone());
+                }
+            }
+        } else if !is_excluded(pat_clean) {
+            out.insert(unit_dir_abs.join(pat));
+        }
+    }
+
+    out.into_iter().collect()
+}
+
 fn process_rust_unit(
     repo_root: &Path,
     unit_dir_abs: &Path,
@@ -616,33 +743,72 @@ fn process_rust_unit(
         CargoManifestData::default()
     };
 
-    // Merge workspace members' dependencies (inheriting [workspace.dependencies] and [workspace.package].version)
+    if manifest.has_target_deps {
+        let msg = format!(
+            "{}: contiene [target.<cfg>.dependencies] no evaluadas en 4A v1; cobertura por plataforma parcial",
+            toml_rel
+        );
+        notes.push(msg.clone());
+        warnings_out.push(msg);
+    }
+
+    // Merge workspace members' dependencies (expanding globs and inheriting [workspace.dependencies] / [workspace.package].version)
     let mut workspace_member_ids: HashSet<CargoPkgId> = HashSet::new();
-    for m_rel in &manifest.workspace_members.clone() {
-        let m_dir = unit_dir_abs.join(m_rel);
+    let expanded_members = expand_cargo_workspace_members(
+        unit_dir_abs,
+        &manifest.workspace_members,
+        &manifest.workspace_excludes,
+        &mut notes,
+        warnings_out,
+    );
+    for m_dir in expanded_members {
         let m_toml = m_dir.join("Cargo.toml");
         let m_toml_rel = normalize_rel(repo_root, &m_toml);
-        if let Ok(m_bytes) = fs::read(&m_toml) {
-            let m_sha = sha256_bytes(&m_bytes);
-            let m_text = String::from_utf8_lossy(&m_bytes);
-            if let Ok(m_data) = parse_cargo_toml(
-                &m_text,
-                &m_dir,
-                &m_toml_rel,
-                &m_sha,
-                Some(&manifest.workspace_deps),
-                manifest.workspace_package_version.as_deref(),
-            ) {
-                if let (Some(pn), Some(pv)) = (&m_data.package_name, &m_data.package_version) {
-                    workspace_member_ids.insert(CargoPkgId {
-                        name: pn.clone(),
-                        version: pv.clone(),
-                        source: None,
-                    });
+        match fs::read(&m_toml) {
+            Ok(m_bytes) => {
+                let m_sha = sha256_bytes(&m_bytes);
+                let m_text = String::from_utf8_lossy(&m_bytes);
+                match parse_cargo_toml(
+                    &m_text,
+                    &m_dir,
+                    &m_toml_rel,
+                    &m_sha,
+                    Some(&manifest.workspace_deps),
+                    manifest.workspace_package_version.as_deref(),
+                ) {
+                    Ok(m_data) => {
+                        if m_data.has_target_deps {
+                            let msg = format!(
+                                "{}: contiene [target.<cfg>.dependencies] no evaluadas en 4A v1; cobertura por plataforma parcial",
+                                m_toml_rel
+                            );
+                            notes.push(msg.clone());
+                            warnings_out.push(msg);
+                        }
+                        if let (Some(pn), Some(pv)) = (&m_data.package_name, &m_data.package_version) {
+                            workspace_member_ids.insert(CargoPkgId {
+                                name: pn.clone(),
+                                version: pv.clone(),
+                                source: None,
+                            });
+                        }
+                        for (dep_name, specs) in m_data.deps {
+                            manifest.deps.entry(dep_name).or_default().extend(specs);
+                        }
+                    }
+                    Err(e) => {
+                        parse_failed = true;
+                        let msg = format!("{}: {}", m_toml_rel, e);
+                        notes.push(msg.clone());
+                        warnings_out.push(msg);
+                    }
                 }
-                for (dep_name, specs) in m_data.deps {
-                    manifest.deps.entry(dep_name).or_default().extend(specs);
-                }
+            }
+            Err(e) => {
+                parse_failed = true;
+                let msg = format!("No se pudo leer {}: {}", m_toml_rel, e);
+                notes.push(msg.clone());
+                warnings_out.push(msg);
             }
         }
     }
