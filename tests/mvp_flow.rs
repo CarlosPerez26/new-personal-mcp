@@ -6625,6 +6625,208 @@ replace github.com/orig/mod => github.com/fork/mod v1.2.3
     );
 }
 
+#[test]
+fn stage4a_h1_cargo_direct_vs_transitive_same_crate_different_version() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        r#"[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+example = "1.0"
+other = "1.0"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("Cargo.lock"),
+        r#"version = 3
+
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = [
+ "example 1.0.0",
+ "other",
+]
+
+[[package]]
+name = "other"
+version = "1.0.0"
+dependencies = [
+ "example 2.0.0",
+]
+
+[[package]]
+name = "example"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "example"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#,
+    )
+    .unwrap();
+    fs::write(repo.join("src/main.rs"), "use example::v1;\nfn main() {}\n").unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let out = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+
+    let deps = out.data["dependencies"].as_array().unwrap();
+    let ex1 = deps
+        .iter()
+        .find(|d| d["name"] == "example" && d["resolved_version"] == "1.0.0")
+        .expect("example 1.0.0 present");
+    let ex2 = deps
+        .iter()
+        .find(|d| d["name"] == "example" && d["resolved_version"] == "2.0.0")
+        .expect("example 2.0.0 present");
+
+    assert_eq!(ex1["dependency_kind"], "direct");
+    assert_eq!(
+        ex2["dependency_kind"], "transitive",
+        "example 2.0.0 is only required transitively by 'other', not directly by Cargo.toml: {:?}",
+        ex2
+    );
+    assert_eq!(ex2["usage_reachability_status"], "transitive_or_indirect");
+}
+
+#[test]
+fn stage4a_h2_cargo_workspace_member_manifest_provenance() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("crates/member_a/src")).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        r#"[workspace]
+members = ["crates/member_a"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("crates/member_a/Cargo.toml"),
+        r#"[package]
+name = "member_a"
+version = "0.1.0"
+
+[dependencies]
+serde = "1.0"
+"#,
+    )
+    .unwrap();
+    fs::write(repo.join("crates/member_a/src/lib.rs"), "pub fn f() {}\n").unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let out = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+
+    let deps = out.data["dependencies"].as_array().unwrap();
+    let serde_dep = deps.iter().find(|d| d["name"] == "serde").expect("serde present");
+    assert_eq!(
+        serde_dep["source_file"], "crates/member_a/Cargo.toml",
+        "member dependency without lockfile must report member's Cargo.toml, not root Cargo.toml: {:?}",
+        serde_dep
+    );
+}
+
+#[test]
+fn stage4a_h3_ast_extraction_error_yields_unknown_not_no_static_import() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("package.json"),
+        r#"{"name":"ast-err","dependencies":{"unused_or_hidden":"^1.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"node_modules/unused_or_hidden":{"version":"1.0.0"}}}"#,
+    )
+    .unwrap();
+    // Unreadable TS source file so AST extraction fails
+    fs::write(repo.join("src/broken.ts"), "import { x } from 'unused_or_hidden';\n").unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(repo.join("src/broken.ts"), fs::Permissions::from_mode(0o000));
+    }
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let out = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(repo.join("src/broken.ts"), fs::Permissions::from_mode(0o644));
+    }
+
+    let deps = out.data["dependencies"].as_array().unwrap();
+    let dep = deps.iter().find(|d| d["name"] == "unused_or_hidden").unwrap();
+    assert_eq!(
+        dep["usage_reachability_status"], "unknown",
+        "AST extraction failure must yield 'unknown', never 'no_static_import_observed': {:?}",
+        dep
+    );
+}
+
+#[test]
+fn stage4a_h4_go_multiple_replaces_for_same_module_versions() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::write(
+        repo.join("go.mod"),
+        r#"module example.com/multirep
+
+go 1.22
+
+require (
+	github.com/foo/bar v1.0.0
+	github.com/foo/bar v2.0.0
+)
+
+replace (
+	github.com/foo/bar v1.0.0 => github.com/fork/bar v1.0.1
+	github.com/foo/bar v2.0.0 => github.com/fork/bar v2.0.2
+)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("go.sum"),
+        "github.com/fork/bar v1.0.1 h1:AAA=\ngithub.com/fork/bar v2.0.2 h1:BBB=\n",
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let out = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+
+    let unit = &out.data["manifest_units"].as_array().unwrap()[0];
+    let notes_joined = unit["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        notes_joined.contains("v1.0.1") && notes_joined.contains("v2.0.2"),
+        "both replace directives for different versions of the same module must be preserved: {}",
+        notes_joined
+    );
+}
+
+
 
 
 
