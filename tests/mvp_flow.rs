@@ -5664,6 +5664,347 @@ fn stage3c_utf8_truncation_local_builtin_shadowing_and_homonymous_scopes() {
     );
 }
 
+#[test]
+fn exp_a_ts_resolver_adversarial_equivalence_regression() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    fs::write(
+        repo.join("src/core.ts"),
+        r#"export function nominalFn(): number {
+  return 1;
+}
+
+export class CoreClass {
+  run(): number {
+    return 2;
+  }
+}
+
+export default function defFn(): number {
+  return 3;
+}
+
+export class MyService {
+  execute(): number {
+    return 4;
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("src/local_mod.ts"),
+        r#"function localFn(): number {
+  return 5;
+}
+export { localFn };
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("src/dup_a.ts"),
+        r#"export function dupName(): number {
+  return 10;
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("src/dup_b.ts"),
+        r#"export function dupName(): number {
+  return 20;
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("src/cyc_a.ts"),
+        r#"export * from './cyc_b';
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("src/cyc_b.ts"),
+        r#"export * from './cyc_a';
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("src/barrel.ts"),
+        r#"export { nominalFn, CoreClass as AliasedCls, default as defAlias } from './core';
+export * from './core';
+export * from './dup_a';
+export * from './dup_b';
+export * from './cyc_a';
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("src/consumer.ts"),
+        r#"import defFn, { nominalFn, AliasedCls, defAlias, dupName, cycMissing } from './barrel';
+import * as ns from './core';
+import { localFn } from './local_mod';
+import { MyService } from './core';
+import { missingFn } from './does_not_exist';
+
+export function runConsumer(): number {
+  const cls = new AliasedCls();
+  const svc = new MyService();
+  return (
+    nominalFn() +
+    cls.run() +
+    defFn() +
+    defAlias() +
+    ns.nominalFn() +
+    localFn() +
+    svc.execute() +
+    dupName() +
+    cycMissing() +
+    missingFn()
+  );
+}
+"#,
+    )
+    .unwrap();
+
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    let out = dispatch_tool(
+        "expand_context",
+        &json!({
+            "repo_path": repo_str,
+            "target": "src/consumer.ts::runConsumer#function",
+            "direction": "outgoing",
+            "depth": 2
+        }),
+    )
+    .unwrap();
+
+    let relations = out.data["relations"].as_array().unwrap();
+    let unresolved = out.data["unresolved_refs"].as_array().unwrap();
+
+    let resolved_targets: std::collections::BTreeSet<&str> = relations
+        .iter()
+        .filter(|r| r["resolution_status"].as_str() == Some("resolved_static"))
+        .filter_map(|r| r["to_ref"].as_str())
+        .collect();
+
+    assert!(
+        resolved_targets.contains("src/core.ts::nominalFn#function"),
+        "nominal re-export must resolve: {:?}",
+        resolved_targets
+    );
+    assert!(
+        resolved_targets.contains("src/core.ts::CoreClass#class"),
+        "aliased class re-export must resolve: {:?}",
+        resolved_targets
+    );
+    assert!(
+        resolved_targets.contains("src/core.ts::defFn#function"),
+        "default re-export alias must resolve: {:?}",
+        resolved_targets
+    );
+    assert!(
+        resolved_targets.contains("src/local_mod.ts::localFn#function"),
+        "local export list must resolve: {:?}",
+        resolved_targets
+    );
+
+    let unresolved_refs: std::collections::BTreeSet<&str> = unresolved
+        .iter()
+        .filter_map(|u| u.as_str())
+        .collect();
+
+    assert!(
+        unresolved_refs.contains("defFn"),
+        "export * must not re-export default (default import from barrel stays unresolved): {:?}",
+        unresolved_refs
+    );
+    assert!(
+        unresolved_refs.contains("dupName"),
+        "ambiguous homonym across dup_a and dup_b must remain unresolved: {:?}",
+        unresolved_refs
+    );
+    assert!(
+        unresolved_refs.contains("cycMissing"),
+        "cyclic re-export missing symbol must remain unresolved: {:?}",
+        unresolved_refs
+    );
+    assert!(
+        unresolved_refs.contains("missingFn"),
+        "missing module import must remain unresolved: {:?}",
+        unresolved_refs
+    );
+}
+
+#[test]
+fn exp_a_ts_multiple_extensions_and_convergent_reexports() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    // Shared leaf module with two distinct exported symbols
+    fs::write(
+        repo.join("src/shared.ts"),
+        r#"export function alpha(): number {
+  return 100;
+}
+
+export function beta(): number {
+  return 200;
+}
+"#,
+    )
+    .unwrap();
+
+    // Two files sharing the same stem (`./mod`) with different extensions (.ts and .js),
+    // both converging on `./shared` and re-exporting different symbols under `sharedSym`
+    // as well as wildcard re-exporting `./shared`.
+    fs::write(
+        repo.join("src/mod.ts"),
+        r#"export { alpha as sharedSym, alpha as onlyTs } from './shared';
+export * from './shared';
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("src/mod.js"),
+        r#"export { beta as sharedSym, beta as onlyJs } from './shared';
+export * from './shared';
+"#,
+    )
+    .unwrap();
+
+    // Barrel re-exporting `./mod` (which matches both `src/mod.ts` and `src/mod.js`)
+    fs::write(
+        repo.join("src/barrel.ts"),
+        r#"export * from './mod';
+"#,
+    )
+    .unwrap();
+
+    // Consumer requesting distinct symbols through the convergent barrel and direct `./mod`
+    fs::write(
+        repo.join("src/consumer_barrel.ts"),
+        r#"import { onlyTs, onlyJs, alpha, beta, sharedSym } from './barrel';
+
+export function useBarrel(): number {
+  return onlyTs() + onlyJs() + alpha() + beta() + sharedSym();
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("src/consumer_direct.ts"),
+        r#"import { onlyTs, onlyJs, alpha, beta } from './mod';
+
+export function useDirect(): number {
+  return onlyTs() + onlyJs() + alpha() + beta();
+}
+"#,
+    )
+    .unwrap();
+
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    let out_barrel = dispatch_tool(
+        "expand_context",
+        &json!({
+            "repo_path": repo_str,
+            "target": "src/consumer_barrel.ts::useBarrel#function",
+            "direction": "outgoing",
+            "depth": 2
+        }),
+    )
+    .unwrap();
+
+    let barrel_targets: std::collections::BTreeSet<&str> = out_barrel.data["relations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["resolution_status"].as_str() == Some("resolved_static"))
+        .filter_map(|r| r["to_ref"].as_str())
+        .collect();
+    let barrel_unresolved: std::collections::BTreeSet<&str> = out_barrel.data["unresolved_refs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|u| u.as_str())
+        .collect();
+
+    assert!(
+        barrel_targets.contains("src/shared.ts::alpha#function"),
+        "alpha/onlyTs/sharedSym must resolve to shared.ts::alpha: {:?}",
+        barrel_targets
+    );
+    assert!(
+        barrel_targets.contains("src/shared.ts::beta#function"),
+        "onlyJs must resolve to shared.ts::beta: {:?}",
+        barrel_targets
+    );
+    assert_eq!(
+        barrel_unresolved,
+        std::collections::BTreeSet::from(["alpha", "beta"]),
+        "barrel unresolved_refs must match expected set"
+    );
+
+    let out_direct = dispatch_tool(
+        "expand_context",
+        &json!({
+            "repo_path": repo_str,
+            "target": "src/consumer_direct.ts::useDirect#function",
+            "direction": "outgoing",
+            "depth": 2
+        }),
+    )
+    .unwrap();
+
+    let direct_targets: std::collections::BTreeSet<&str> = out_direct.data["relations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["resolution_status"].as_str() == Some("resolved_static"))
+        .filter_map(|r| r["to_ref"].as_str())
+        .collect();
+    let direct_unresolved: std::collections::BTreeSet<&str> = out_direct.data["unresolved_refs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|u| u.as_str())
+        .collect();
+
+    assert!(
+        direct_targets.contains("src/shared.ts::alpha#function"),
+        "direct onlyTs must resolve to shared.ts::alpha: {:?}",
+        direct_targets
+    );
+    assert!(
+        direct_targets.contains("src/shared.ts::beta#function"),
+        "direct onlyJs must resolve to shared.ts::beta: {:?}",
+        direct_targets
+    );
+    assert_eq!(
+        direct_unresolved,
+        std::collections::BTreeSet::from(["alpha", "beta"]),
+        "alpha and beta exported by both mod.ts and mod.js must remain ambiguous/unresolved on direct ./mod import: {:?}",
+        direct_unresolved
+    );
+}
+
+
 
 
 
