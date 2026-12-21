@@ -4741,6 +4741,11 @@ fn stage3b_test_gaps_distinguishes_all_five_states() {
         "import { queryDb } from '../src/server/db';\nconsole.log(queryDb('SELECT 1'));\n",
     )
     .unwrap();
+    fs::write(
+        repo.join("tests/calc.test.ts"),
+        "import { addOne } from '../src/server/calc';\nconsole.log(addOne(1));\n",
+    )
+    .unwrap();
     fs::write(repo.join("artifacts/calc_test.log"), "PASS addOne returns n+1\n").unwrap();
 
     let run_git = |args: &[&str]| {
@@ -4857,7 +4862,7 @@ fn stage3b_test_gaps_distinguishes_all_five_states() {
                 "provenance_kind": "artifact_backed",
                 "commit_sha": head_sha,
                 "command": "node --test tests/calc.test.ts",
-                "test_file": "tests/schema_and_db.test.ts",
+                "test_file": "tests/calc.test.ts",
                 "test_name": "addOne increments n",
                 "observed_result": "passed",
                 "aspect": "then",
@@ -5100,6 +5105,252 @@ fn stage3b_resolve_discrepancy_and_spec_record_validation_and_backcompat() {
         "artifact_backed"
     );
 }
+
+#[test]
+fn stage3b_test_gaps_rejects_unlinked_test_file_attribution() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::create_dir_all(repo.join("artifacts")).unwrap();
+
+    fs::write(
+        repo.join("package.json"),
+        "{\n  \"name\": \"tg-unlinked\",\n  \"version\": \"0.1.0\"\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/target.ts"),
+        "export function targetFn(x: number): number {\n  return x * 10;\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/linked.ts"),
+        "export function linkedFn(x: number): number {\n  return x + 5;\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/unrelated.test.ts"),
+        "export function dummyTest() { return true; }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/linked.test.ts"),
+        "import { linkedFn } from '../src/linked';\nconsole.log(linkedFn(2));\n",
+    )
+    .unwrap();
+    fs::write(repo.join("artifacts/run.log"), "PASS\n").unwrap();
+
+    let run_git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .unwrap()
+    };
+    run_git(&["init"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Tester"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "init"]);
+    let head_out = run_git(&["rev-parse", "HEAD"]);
+    let head_sha = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    let art_sha = new_personal_mcp::git_util::sha256_file(&repo.join("artifacts/run.log")).unwrap();
+
+    // 1. Adversarial: spec on src/target.ts declares tests/unrelated.test.ts (no structural link to src/target.ts)
+    dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "logic_spec",
+            "symbol_identity": "src/target.ts::targetFn#function",
+            "title": "targetFn x10",
+            "given_clause": "x",
+            "when_clause": "targetFn(x)",
+            "then_clause": "x * 10",
+            "status": "verified",
+            "verification_basis": "test_observed: unrelated.test.ts",
+            "verification_scope": "partial_aspect",
+            "verified_aspects": ["then"],
+            "verification_evidence_refs": [{
+                "provenance_kind": "artifact_backed",
+                "commit_sha": head_sha,
+                "command": "node --test tests/unrelated.test.ts",
+                "test_file": "tests/unrelated.test.ts",
+                "test_name": "unrelated test",
+                "observed_result": "passed",
+                "aspect": "then",
+                "artifact_path": "artifacts/run.log",
+                "artifact_sha256": art_sha
+            }],
+            "evidence": [{
+                "file_path": "src/target.ts",
+                "line_start": 1,
+                "line_end": 3,
+                "symbol_identity": "src/target.ts::targetFn#function",
+                "covers_aspect": "then",
+                "summary": "Line 2 returns x * 10"
+            }]
+        }),
+    )
+    .unwrap();
+
+    // 2. Linked: spec on src/linked.ts declares tests/linked.test.ts (which DOES import src/linked.ts)
+    dispatch_tool(
+        "spec_record",
+        &json!({
+            "repo_path": repo_str,
+            "spec_type": "logic_spec",
+            "symbol_identity": "src/linked.ts::linkedFn#function",
+            "title": "linkedFn +5",
+            "given_clause": "x",
+            "when_clause": "linkedFn(x)",
+            "then_clause": "x + 5",
+            "status": "verified",
+            "verification_basis": "test_observed: linked.test.ts",
+            "verification_scope": "partial_aspect",
+            "verified_aspects": ["then"],
+            "verification_evidence_refs": [{
+                "provenance_kind": "agent_reported",
+                "commit_sha": head_sha,
+                "command": "node --test tests/linked.test.ts",
+                "test_file": "tests/linked.test.ts",
+                "test_name": "linkedFn test",
+                "observed_result": "passed",
+                "aspect": "then"
+            }],
+            "evidence": [{
+                "file_path": "src/linked.ts",
+                "line_start": 1,
+                "line_end": 3,
+                "symbol_identity": "src/linked.ts::linkedFn#function",
+                "covers_aspect": "then",
+                "summary": "Line 2 returns x + 5"
+            }]
+        }),
+    )
+    .unwrap();
+
+    let scan = dispatch_tool("panoramic_scan", &json!({ "repo_path": repo_str })).unwrap();
+    let gaps = scan.data["test_gaps"].as_array().unwrap();
+
+    let target_gap = gaps
+        .iter()
+        .find(|g| g["file_path"].as_str() == Some("src/target.ts"))
+        .unwrap();
+    assert_eq!(
+        target_gap["status"], "no_test_evidence_observed",
+        "unlinked test_file must not be attributed as test_execution_artifact_backed or test_execution_reported"
+    );
+    assert!(target_gap["artifact_backed_executions"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let unlinked = target_gap["unlinked_declared_executions"]
+        .as_array()
+        .expect("must expose unlinked_declared_executions separately");
+    assert_eq!(unlinked.len(), 1);
+    assert_eq!(unlinked[0]["structural_relation_observed"], false);
+
+    let linked_gap = gaps
+        .iter()
+        .find(|g| g["file_path"].as_str() == Some("src/linked.ts"))
+        .unwrap();
+    assert_eq!(linked_gap["status"], "test_execution_reported");
+    let rep_exec = &linked_gap["reported_executions"][0];
+    assert_eq!(rep_exec["execution_declared"], true);
+    assert_eq!(rep_exec["structural_relation_observed"], true);
+    assert_eq!(rep_exec["semantic_correspondence_verified"], false);
+}
+
+#[test]
+fn stage3b_system_surface_reports_truncation_when_max_files_reached() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("package.json"),
+        "{\n  \"name\": \"trunc-test\",\n  \"version\": \"0.1.0\"\n}\n",
+    )
+    .unwrap();
+    for i in 1..=6 {
+        fs::write(
+            repo.join(format!("src/mod{}.ts", i)),
+            format!("export const v{} = {};\n", i, i),
+        )
+        .unwrap();
+    }
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    let scan = dispatch_tool(
+        "panoramic_scan",
+        &json!({ "repo_path": repo_str, "max_files": 3, "include_tests": true }),
+    )
+    .unwrap();
+
+    assert_eq!(scan.data["system_surface"]["complete"], false);
+    assert_eq!(scan.data["system_surface"]["truncated"], true);
+    assert!(scan.data["system_surface"]["omitted_files"].as_u64().unwrap_or(0) >= 4);
+    let trunc_warn = scan.data["system_surface"]["truncation_warning"]
+        .as_str()
+        .expect("truncation_warning must be present when max_files is reached");
+    assert!(trunc_warn.contains("incompleto"));
+    assert!(
+        scan.warnings.iter().any(|w| w.contains("incompleto") || w.contains("max_files")),
+        "ToolEnvelope.warnings must communicate system_surface truncation"
+    );
+}
+
+#[test]
+fn stage3b_import_extraction_limits_side_effect_multiline_and_alias() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+
+    fs::write(
+        repo.join("package.json"),
+        "{\n  \"name\": \"imp-limits\",\n  \"version\": \"0.1.0\"\n}\n",
+    )
+    .unwrap();
+    fs::write(repo.join("src/side_effect.ts"), "export const s = 1;\n").unwrap();
+    fs::write(repo.join("src/sym_alias.ts"), "export function orig() { return 1; }\n").unwrap();
+    fs::write(repo.join("src/multiline.ts"), "export function multiFn() { return 2; }\n").unwrap();
+    fs::write(repo.join("src/path_alias.ts"), "export function aliasTarget() { return 3; }\n").unwrap();
+
+    fs::write(
+        repo.join("tests/imports.test.ts"),
+        "import '../src/side_effect';\nimport { orig as aliasedOrig } from '../src/sym_alias';\nimport {\n  multiFn\n} from '../src/multiline';\nimport { aliasTarget } from '@/path_alias';\n",
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    let scan = dispatch_tool("panoramic_scan", &json!({ "repo_path": repo_str })).unwrap();
+    let gaps = scan.data["test_gaps"].as_array().unwrap();
+    let gap_status = |f: &str| -> String {
+        gaps.iter()
+            .find(|g| g["file_path"].as_str() == Some(f))
+            .and_then(|g| g["status"].as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+
+    // Supported in 3B: side-effect import and symbol-aliased single-line relative import
+    assert_eq!(gap_status("src/side_effect.ts"), "test_link_observed");
+    assert_eq!(gap_status("src/sym_alias.ts"), "test_link_observed");
+    // Documented limits in 3B (no general module/AST import resolver yet):
+    assert_eq!(gap_status("src/multiline.ts"), "no_test_evidence_observed");
+    assert_eq!(gap_status("src/path_alias.ts"), "no_test_evidence_observed");
+}
+
 
 
 

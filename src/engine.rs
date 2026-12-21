@@ -404,6 +404,17 @@ fn handle_panoramic_scan(args: &Value) -> Result<ToolEnvelope, String> {
         );
     }
 
+    let mut warnings = Vec::new();
+    if !report.unresolved.is_empty() {
+        warnings.push(format!(
+            "{} elementos no resueltos en el escaneo.",
+            report.unresolved.len()
+        ));
+    }
+    if let Some(tw) = &system_surface.truncation_warning {
+        warnings.push(tw.clone());
+    }
+
     Ok(ToolEnvelope {
         ok: true,
         tool: "panoramic_scan".into(),
@@ -411,11 +422,7 @@ fn handle_panoramic_scan(args: &Value) -> Result<ToolEnvelope, String> {
         git_ref,
         data: data_val,
         next_steps,
-        warnings: if report.unresolved.is_empty() {
-            vec![]
-        } else {
-            vec![format!("{} elementos no resueltos en el escaneo.", report.unresolved.len())]
-        },
+        warnings,
     })
 }
 

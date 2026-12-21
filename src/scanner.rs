@@ -23,6 +23,10 @@ pub struct PanoramicReport {
     pub omitted_entries: usize,
     pub unresolved: Vec<String>,
     pub files: Vec<ScannedFile>,
+    #[serde(skip_serializing)]
+    pub omitted_by_limit: usize,
+    #[serde(skip_serializing)]
+    pub max_files_limit: usize,
 }
 
 fn should_skip_dir(name: &str, excludes: &[String]) -> bool {
@@ -120,6 +124,7 @@ pub fn run_panoramic_scan(
     let mut entry_points = Vec::new();
     let mut test_files = Vec::new();
     let mut omitted_entries = 0usize;
+    let mut omitted_by_limit = 0usize;
     let mut unresolved = Vec::new();
 
     let walker = WalkDir::new(repo_root)
@@ -180,6 +185,7 @@ pub fn run_panoramic_scan(
 
         if files.len() >= max_files {
             omitted_entries += 1;
+            omitted_by_limit += 1;
             continue;
         }
 
@@ -210,6 +216,8 @@ pub fn run_panoramic_scan(
         omitted_entries,
         unresolved,
         files,
+        omitted_by_limit,
+        max_files_limit: max_files,
     })
 }
 
@@ -321,6 +329,10 @@ pub struct SystemSurfaceObservation {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SystemSurfaceReport {
+    pub complete: bool,
+    pub truncated: bool,
+    pub omitted_files: usize,
+    pub truncation_warning: Option<String>,
     pub artifacts: Vec<SystemSurfaceArtifact>,
     pub observations: Vec<SystemSurfaceObservation>,
 }
@@ -585,7 +597,21 @@ pub fn extract_system_surface(repo_root: &Path, report: &PanoramicReport) -> Sys
         }
     }
 
+    let truncated = report.omitted_by_limit > 0;
+    let truncation_warning = if truncated {
+        Some(format!(
+            "Inventario de superficie incompleto: se alcanzó max_files ({}) y se omitieron {} archivo(s). No debe interpretarse como enumeración exhaustiva.",
+            report.max_files_limit, report.omitted_by_limit
+        ))
+    } else {
+        None
+    };
+
     SystemSurfaceReport {
+        complete: !truncated,
+        truncated,
+        omitted_files: report.omitted_by_limit,
+        truncation_warning,
         artifacts,
         observations,
     }
@@ -598,6 +624,7 @@ pub struct TestGapEntry {
     pub static_links: Vec<String>,
     pub reported_executions: Vec<serde_json::Value>,
     pub artifact_backed_executions: Vec<serde_json::Value>,
+    pub unlinked_declared_executions: Vec<serde_json::Value>,
     pub proof_disclaimer: String,
 }
 
@@ -638,6 +665,17 @@ fn resolve_relative_ts_import(from_file: &str, spec: &str, known_files: &std::co
     None
 }
 
+/// Extrae especificadores de importación/require en una sola línea (Bloque 3B).
+///
+/// Alcance soportado:
+/// - `import ... from '...'` en una sola línea (incluyendo alias de símbolo: `import { a as b } from './mod'`).
+/// - Imports laterales (`import './setup';`).
+/// - Llamadas `require('...')` en una sola línea.
+///
+/// Límites conocidos (fuera de alcance en 3B; no implementa resolución general de módulos):
+/// - Imports multilínea (`import {\n  a\n} from './mod'`).
+/// - Alias de ruta no relativos (`@/...`, `#...`, `tsconfig.json` `paths`).
+/// - `import(...)` dinámicos y reexportaciones `export ... from '...'`.
 fn extract_import_specifiers(content: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in content.lines() {
@@ -704,6 +742,7 @@ pub fn compute_test_gaps(
     let head_sha = crate::git_util::current_head_sha(repo_root);
     let mut reported_map: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
     let mut artifact_map: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
+    let mut unlinked_declared_map: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
 
     for table in ["logic_specs", "failure_modes", "state_machines"] {
         let sql = format!(
@@ -746,29 +785,65 @@ pub fn compute_test_gaps(
                         if !observed_ok || !commit_ok {
                             continue;
                         }
-                        match r["provenance_kind"].as_str() {
-                            Some("artifact_backed") => {
-                                let art_ok = match (r["artifact_path"].as_str(), r["artifact_sha256"].as_str()) {
-                                    (Some(ap), Some(exp)) => {
-                                        crate::git_util::resolve_safe_read_path(repo_root, ap)
-                                            .and_then(|p| crate::git_util::sha256_file(&p))
-                                            .map(|actual| actual.eq_ignore_ascii_case(exp))
-                                            .unwrap_or(false)
-                                    }
-                                    _ => false,
-                                };
-                                if art_ok {
-                                    for tf in &target_files {
-                                        artifact_map.entry(tf.clone()).or_default().push(r.clone());
-                                    }
+                        let declared_test_file = r["test_file"].as_str().unwrap_or("");
+                        let prov_kind = r["provenance_kind"].as_str().unwrap_or("");
+                        let art_ok = if prov_kind == "artifact_backed" {
+                            match (r["artifact_path"].as_str(), r["artifact_sha256"].as_str()) {
+                                (Some(ap), Some(exp)) => {
+                                    crate::git_util::resolve_safe_read_path(repo_root, ap)
+                                        .and_then(|p| crate::git_util::sha256_file(&p))
+                                        .map(|actual| actual.eq_ignore_ascii_case(exp))
+                                        .unwrap_or(false)
                                 }
+                                _ => false,
                             }
-                            Some("agent_reported") => {
-                                for tf in &target_files {
-                                    reported_map.entry(tf.clone()).or_default().push(r.clone());
+                        } else {
+                            false
+                        };
+
+                        for tf in &target_files {
+                            let structural_linked = static_links_map
+                                .get(tf)
+                                .map(|links| links.iter().any(|l| l == declared_test_file))
+                                .unwrap_or(false);
+
+                            if !structural_linked {
+                                let mut unlinked_entry = r.clone();
+                                if let Some(obj) = unlinked_entry.as_object_mut() {
+                                    obj.insert("execution_declared".into(), serde_json::json!(true));
+                                    obj.insert("structural_relation_observed".into(), serde_json::json!(false));
+                                    obj.insert("semantic_correspondence_verified".into(), serde_json::json!(false));
+                                    obj.insert(
+                                        "attribution_note".into(),
+                                        serde_json::json!("test_file no presenta relación estructural observada con este archivo objetivo; no se atribuye cobertura ni ejecución."),
+                                    );
                                 }
+                                unlinked_declared_map.entry(tf.clone()).or_default().push(unlinked_entry);
+                                continue;
                             }
-                            _ => {}
+
+                            match prov_kind {
+                                "artifact_backed" if art_ok => {
+                                    let mut entry = r.clone();
+                                    if let Some(obj) = entry.as_object_mut() {
+                                        obj.insert("execution_declared".into(), serde_json::json!(true));
+                                        obj.insert("structural_relation_observed".into(), serde_json::json!(true));
+                                        obj.insert("artifact_integrity_verified".into(), serde_json::json!(true));
+                                        obj.insert("semantic_correspondence_verified".into(), serde_json::json!(false));
+                                    }
+                                    artifact_map.entry(tf.clone()).or_default().push(entry);
+                                }
+                                "agent_reported" => {
+                                    let mut entry = r.clone();
+                                    if let Some(obj) = entry.as_object_mut() {
+                                        obj.insert("execution_declared".into(), serde_json::json!(true));
+                                        obj.insert("structural_relation_observed".into(), serde_json::json!(true));
+                                        obj.insert("semantic_correspondence_verified".into(), serde_json::json!(false));
+                                    }
+                                    reported_map.entry(tf.clone()).or_default().push(entry);
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 }
@@ -809,16 +884,17 @@ pub fn compute_test_gaps(
         let static_links = static_links_map.remove(&f.path).unwrap_or_default();
         let reported_executions = reported_map.remove(&f.path).unwrap_or_default();
         let artifact_backed_executions = artifact_map.remove(&f.path).unwrap_or_default();
+        let unlinked_declared_executions = unlinked_declared_map.remove(&f.path).unwrap_or_default();
 
         let (status, disclaimer) = if !artifact_backed_executions.is_empty() {
             (
                 "test_execution_artifact_backed",
-                "Evidencia de ejecución respaldada por artefacto SHA-256 verificado en disco en el commit HEAD vigente; la integridad del artefacto no demuestra por sí sola correspondencia semántica con el aspecto.",
+                "Ejecución declarada con relación estructural observada y artefacto SHA-256 verificado en disco en el commit HEAD vigente; no demuestra cobertura funcional ni correspondencia semántica con el aspecto verificado.",
             )
         } else if !reported_executions.is_empty() {
             (
                 "test_execution_reported",
-                "Ejecución declarada por el agente en el commit HEAD vigente (procedencia declarativa, no observada directamente por el motor).",
+                "Ejecución declarada por el agente con relación estructural observada en el commit HEAD vigente; no es una ejecución observada por el motor ni demuestra cobertura funcional o correspondencia semántica.",
             )
         } else if !static_links.is_empty() {
             (
@@ -833,7 +909,7 @@ pub fn compute_test_gaps(
         } else {
             (
                 "no_test_evidence_observed",
-                "No se detectó enlace estático ni evidencia de ejecución registrada; esto no demuestra ausencia de pruebas (p. ej. E2E externos).",
+                "No se detectó enlace estático ni evidencia de ejecución estructuralmente vinculada; esto no demuestra ausencia de pruebas (p. ej. E2E externos).",
             )
         };
 
@@ -843,6 +919,7 @@ pub fn compute_test_gaps(
             static_links,
             reported_executions,
             artifact_backed_executions,
+            unlinked_declared_executions,
             proof_disclaimer: disclaimer.to_string(),
         });
     }
