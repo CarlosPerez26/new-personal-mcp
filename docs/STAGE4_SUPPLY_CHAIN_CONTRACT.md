@@ -24,10 +24,10 @@ Un análisis de dependencias combina hechos estáticos del repositorio con intel
 #### Precedencia y agregación de `lockfile_inventory_status` (unidad vs. repositorio)
 Todo reporte de 4A conserva el estado individual por unidad de manifiesto/ecosistema (`manifest_units`) y deriva el estado agregado del repositorio (`lockfile_inventory_status`) mediante **precedencia determinista**:
 1. **Por unidad de manifiesto:**
-   * `ambiguous_multiple_lockfiles`: coexisten múltiples lockfiles incompatibles para un mismo manifiesto (p. ej. `package.json` + `package-lock.json` + `yarn.lock`). **El motor no asume cuál gobierna la instalación**, conserva el inventario/metadato de cada lockfile detectado (parseando los soportados y señalando los no soportados) y **prohíbe** declarar `pinned_in_lockfile`.
+   * `ambiguous_multiple_lockfiles`: coexisten múltiples lockfiles incompatibles para una misma unidad de manifiesto (para `package.json`: combinaciones como `package-lock.json` + `yarn.lock`, `package-lock.json` + `pnpm-lock.yaml`, `yarn.lock` + `pnpm-lock.yaml` o los tres; para `pyproject.toml`: `poetry.lock` + `uv.lock`). Esta detección es una **señal de ambigüedad** por archivos competidores o residuales, **no** prueba de que todos estén activos en la instalación. **El motor no asume cuál gobierna**, conserva el inventario/metadato de cada lockfile detectado y **prohíbe** declarar `pinned_in_lockfile`.
    * `pinned_in_lockfile`: un único lockfile completo soportado en 4A v1 (`Cargo.lock`, o `package-lock.json` sin otro lockfile competidor) presente y parseado sin errores.
-   * `unsupported_lockfile_format`: manifiesto presente (p. ej. `package.json` con `yarn.lock`/`pnpm-lock.yaml`, o `pyproject.toml` con `poetry.lock`/`uv.lock`) cuyo único lockfile reconocido queda fuera de 4A v1. **El motor debe seguir extrayendo las dependencias directas del manifiesto con `locked_version: null`**, sin ocultarlas.
-   * `partial_manifest_only`: artefactos que no garantizan por sí solos un grafo transitivo completo resuelto sin ejecutar herramientas externas (p. ej. **`go.mod` + `go.sum`**, `go.work`, o `requirements.txt`). Conserva `declared_requirement` y `checksum_observed` sin declarar `pinned_in_lockfile`.
+   * `unsupported_lockfile_format`: manifiesto presente (p. ej. `package.json` con `yarn.lock`/`pnpm-lock.yaml`, o `pyproject.toml` con `poetry.lock`/`uv.lock`) cuyo único lockfile reconocido queda fuera de 4A v1. **El motor debe seguir extrayendo las dependencias directas del manifiesto con `resolved_version: null`**, sin ocultarlas.
+   * `partial_manifest_only`: artefactos que no garantizan por sí solos un grafo transitivo completo resuelto sin ejecutar herramientas externas (p. ej. **`go.mod` + `go.sum`**, `go.work`, o `requirements.txt`). Conserva `declared_requirement` y `checksum_observed` con `resolved_version: null` sin declarar `pinned_in_lockfile`.
    * `manifest_only_unpinned`: manifiesto presente (`Cargo.toml`, `package.json`, `go.mod`) sin ningún lockfile ni `go.sum` asociado.
    * `no_manifests_detected`: ausencia total de manifiestos o lockfiles reconocidos.
 2. **Agregación a nivel de repositorio:**
@@ -95,7 +95,7 @@ El objetivo de 4A es extraer un **inventario reproducible y 100% offline** desde
 | :--- | :--- | :--- | :--- | :--- |
 | **Primera implementación (4A v1)** | `crates.io` | `Cargo.lock` | `Cargo.toml` | Recorrer el grafo desde las raíces de `Cargo.toml` (`[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`) para derivar `dependency_kind`; si una transitiva es ambigua o inalcanzable desde las raíces, conservar `unknown`. |
 | **Primera implementación (4A v1)** | `npm` | `package-lock.json` | `package.json` | Usar `packages` / `dependencies` fijadas en `package-lock.json`; distinguir `dependencies` vs `devDependencies` desde `package.json`. |
-| **Primera implementación (4A v1)** | `Go` | `go.sum` (solo checksums) | `go.mod` | **No equivalente a un lockfile completo:** sin ejecutar `go`, el motor distingue `declared_requirement` (`require` directo/`// indirect` en `go.mod`), `checksum_observed` (`go.sum`) y `resolved_version` (`null` salvo evidencia suficiente sin ambigüedad MVS). Aplica `exclude` (nunca marcados como resueltos), `replace` local (`local_replace_path`) y `replace` de módulo (`replace_target`). Ante múltiples versiones en `go.sum` o `go.work`, mantiene `partial_manifest_only` / `unknown` y conserva la información disponible sin ejecutar `go`. |
+| **Primera implementación (4A v1)** | `Go` | `go.sum` (solo checksums) | `go.mod` | **Regla estricta de Go v1:** sin ejecutar `go`, el motor **no** intenta reconstruir resolución MVS ni afirmar versiones resueltas: `declared_requirement` = requisito en `go.mod` (`require` directo/`// indirect`), `checksum_observed` = checksums en `go.sum`, **`resolved_version` = siempre `null` en Go v1** y `lockfile_inventory_status = "partial_manifest_only"`. Conserva explícitamente las directivas `exclude` (sin eliminar silenciosamente la entrada ni afirmar resolución) y `replace` (`local_replace_path` o `replace_target`). Si existe `go.work`, registra el workspace y su limitación sin ejecutar `go`. |
 | **Extensiones posteriores** | `npm` | `pnpm-lock.yaml`, `yarn.lock` | `package.json` | Fuera de 4A v1; si aparecen sin `package-lock.json`, reportar `unsupported_lockfile_format` y **conservar las dependencias directas declaradas en `package.json`** (`resolved_version: null`). Si coexisten con `package-lock.json`, aplicar `ambiguous_multiple_lockfiles` y conservar el inventario de cada archivo sin asumir cuál gobierna. |
 | **Extensiones posteriores** | `PyPI` | `poetry.lock`, `uv.lock` | `pyproject.toml` | Fuera de 4A v1; hasta implementarse, reportar `unsupported_lockfile_format` y conservar las dependencias directas de `pyproject.toml` cuando sean legibles (`resolved_version: null`). |
 | **Parcial / No completo** | `PyPI` | `requirements.txt` | `pyproject.toml` (opcional) | **Nunca asumir que `requirements.txt` representa un lockfile completo** ni un grafo transitivo completo; si se lee en el futuro, etiquetarlo como `partial_manifest_only`. |
@@ -122,7 +122,7 @@ La vinculación entre un paquete del inventario y los `imports` del AST debe res
 
 ### 2.3 Estructura por dependencia extraída
 Cada entrada del inventario de 4A debe incluir:
-* `ecosystem`, `name`, `declared_requirement` (`null` si es transitiva), `checksum_observed` (opcional; checksum/hash verificado en `go.sum` o lockfile si aplica), `resolved_version` (o `locked_version`; `null` si falta lockfile, hay ambigüedad entre múltiples lockfiles o no puede demostrarse resolución MVS en Go).
+* `ecosystem`, `name`, `declared_requirement` (`null` si es transitiva), `checksum_observed` (opcional; checksum/hash verificado en `go.sum` o lockfile si aplica), **`resolved_version`** (nombre canónico único en 4A y 4B; `null` si falta lockfile, hay ambigüedad entre múltiples lockfiles o en Go v1).
 * `dependency_kind`: `direct` | `transitive` | `dev` | `build` | `unknown`.
 * `source_file`, `line_start`, `line_end`, `file_sha256`.
 * `lockfile_inventory_status`: estado de fijación de la unidad/archivo origen.
@@ -130,7 +130,7 @@ Cada entrada del inventario de 4A debe incluir:
 * `dependency_edges`: lista de relaciones padre → hijo en el grafo de dependencias (p. ej. `rusqlite -> libsqlite3-sys`).
 
 ### 2.4 Garantías de 4A
-* **100% offline y determinista:** orden estable por `(ecosystem, name, locked_version, source_file)`.
+* **100% offline y determinista:** orden estable por `(ecosystem, name, resolved_version, source_file)`.
 * **Sin mutar `events.jsonl`:** opera como capacidad de lectura determinista y puede reutilizar la caché AST en memoria.
 
 ---
@@ -172,7 +172,7 @@ Cada hallazgo reportado en 4B debe incluir, cuando estén disponibles:
 * `dataset_id_or_version` (ej. versión/fecha del catálogo KEV, fecha del snapshot EPSS o hash del `advisory_bundle_path`).
 * `source_updated_at` (fecha de última modificación reportada por la fuente), `checked_at`, `query_result`.
 * `advisory_urls`, `limitations`.
-* `package` (`ecosystem`, `name`, `locked_version`, `dependency_kind`, `source_file:L...`).
+* `package` (`ecosystem`, `name`, `resolved_version`, `dependency_kind`, `source_file:L...`).
 * `vulnerability_status`, `fix_status`, `query_status`.
 * `affected_range`, `patched_versions` (`null` si no hay versión parcheada verificada, sin inventarla).
 * `cvss_vector` / `cvss_score`, `epss_score` / `epss_percentile`, `cisa_kev`.
@@ -188,14 +188,16 @@ Cada hallazgo reportado en 4B debe incluir, cuando estén disponibles:
 ## 4. Criterios de aceptación
 
 ### Bloque 4A (Inventario offline — fixtures obligatorios)
-1. **Rust con `Cargo.lock` + `Cargo.toml`:** extrae `resolved_version` fijada (`pinned_in_lockfile`), deriva `dependency_kind` desde las raíces de `Cargo.toml` (`direct`, `dev`, `build`, `transitive`, o `unknown` si es ambigua), resuelve aliases `package = "..."` y mapea directas a `usage_sites` sin asumir `-` → `_` universalmente.
-2. **npm con `package-lock.json` + `package.json`:** extrae `resolved_version` fijada (`pinned_in_lockfile`), distingue `dependencies` vs `devDependencies`, y normaliza subrutas y paquetes scoped (`@scope/pkg/subpath` → `@scope/pkg`).
-3. **npm con `yarn.lock` sin `package-lock.json`:** reporta `unsupported_lockfile_format` en la unidad, conserva las dependencias directas de `package.json` con `resolved_version: null` y no oculta la existencia de dependencias.
-4. **npm con `package-lock.json` y `yarn.lock` simultáneamente:** detecta `ambiguous_multiple_lockfiles`, conserva la referencia/inventario de ambos artefactos, **no** asume cuál gobierna la instalación y **prohíbe** declarar `pinned_in_lockfile`.
-5. **Go con `go.mod` y `go.sum`:** distingue `declared_requirement` (`go.mod`) de `checksum_observed` (`go.sum`), no declara `pinned_in_lockfile` (usa `partial_manifest_only`), no presenta entradas huérfanas de `go.sum` como resueltas y resuelve imports mediante el prefijo de módulo de `go.mod`.
-6. **Go con `replace` / `exclude`:** excluye pares listados en `exclude` de las dependencias resueltas y conserva `local_replace_path` o `replace_target` sin inventar versiones externas.
-7. **Go con `go.work`:** detecta el workspace, reporta `partial_manifest_only` con limitación explícita de MVS no verificado y no ejecuta `go`.
-8. **Cero red y cero regresión:** `0` peticiones externas y todas las pruebas de Etapas 1–3 siguen pasando.
+1. **Rust con `Cargo.lock` + `Cargo.toml`:** extrae `resolved_version` fijada (`pinned_in_lockfile`), deriva `dependency_kind` desde las raíces de `Cargo.toml` (`direct`, `dev`, `build`, `transitive`, o `unknown` si es ambigua) y mapea directas a `usage_sites` sin asumir `-` → `_` universalmente.
+2. **Rust con alias `package = "..."` y `[lib] name` diferente:** resuelve correctamente el crate importado mediante el alias declarado y el nombre de `[lib]`, sin depender de la transformación nominal `-` → `_`.
+3. **npm con `package-lock.json` + `package.json`:** extrae `resolved_version` fijada (`pinned_in_lockfile`), distingue `dependencies` vs `devDependencies`, y normaliza subrutas y paquetes scoped (`@scope/pkg/subpath` → `@scope/pkg`).
+4. **npm con `yarn.lock` sin `package-lock.json`:** reporta `unsupported_lockfile_format` en la unidad, conserva las dependencias directas de `package.json` con `resolved_version: null` y no oculta la existencia de dependencias.
+5. **npm con `package-lock.json` + `yarn.lock`, y con `package-lock.json` + `pnpm-lock.yaml` simultáneamente:** en ambos casos detecta `ambiguous_multiple_lockfiles` como señal de ambigüedad, conserva el inventario/metadato de cada archivo detectado, **no** asume cuál gobierna la instalación y **prohíbe** declarar `pinned_in_lockfile`.
+6. **Go con `go.mod` y `go.sum`:** registra `declared_requirement` (`go.mod`), `checksum_observed` (`go.sum`), **`resolved_version: null`** y `lockfile_inventory_status: "partial_manifest_only"`, sin presentar entradas huérfanas de `go.sum` como resueltas y resolviendo imports mediante el prefijo de módulo de `go.mod`.
+7. **Go con múltiples directivas `replace` y `exclude`:** conserva todas las directivas `exclude` y `replace` (`local_replace_path` / `replace_target`) sin afirmar resolución MVS ni inventar versiones externas.
+8. **Go workspace (`go.work`) con varios módulos:** detecta todos los módulos del workspace, reporta `partial_manifest_only` con limitación explícita de MVS no verificado y no ejecuta `go`.
+9. **Repositorio multi-manifiesto mixto (agregación):** repositorio con una unidad fijada (`Cargo.lock` → `pinned_in_lockfile`) y otra ambigua (`package.json` + `package-lock.json` + `yarn.lock` → `ambiguous_multiple_lockfiles`) conserva ambos estados por unidad y agrega a nivel de repositorio como `partial_manifest_only`.
+10. **Cero red y cero regresión:** `0` peticiones externas y todas las pruebas de Etapas 1–3 siguen pasando.
 
 ### Bloque 4B (Inteligencia de advisories opt-in — fixtures obligatorios)
 1. **Opt-in estricto y cliente mínimo:** `profile_init` / `expand_context` realizan `0` peticiones externas; la auditoría de `Cargo.lock` tras integrar el cliente HTTP confirma ausencia de `tokio` y `openssl-sys`, usando únicamente `rustls` con timeouts y límite de tamaño.
