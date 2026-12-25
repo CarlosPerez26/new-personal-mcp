@@ -1,4 +1,4 @@
-use crate::blocks::extract_file_blocks;
+use crate::blocks::extract_file_blocks_cached;
 use crate::git_util::{
     current_git_ref, current_head_sha, resolve_safe_read_path, sha256_bytes, sha256_file,
     sha256_line_range,
@@ -278,7 +278,7 @@ fn find_ast_block(
     if resolve_safe_read_path(repo_root, rel_path).is_err() {
         return Ok(None);
     }
-    let rep = extract_file_blocks(repo_root, rel_path)?;
+    let rep = extract_file_blocks_cached(repo_root, rel_path)?;
     Ok(rep
         .blocks
         .into_iter()
@@ -629,7 +629,7 @@ pub fn handle_spec_record(args: &Value) -> Result<ToolEnvelope, String> {
         let mut resolved_sym_id = ev.symbol_identity.clone();
         if resolved_sym_id.is_none() {
             if let Some(sym) = &ev.symbol {
-                if let Ok(rep) = extract_file_blocks(repo_root, &ev.file_path) {
+                if let Ok(rep) = extract_file_blocks_cached(repo_root, &ev.file_path) {
                     let matches: Vec<_> = rep
                         .blocks
                         .into_iter()

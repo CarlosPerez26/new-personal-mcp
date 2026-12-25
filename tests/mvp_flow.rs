@@ -9113,6 +9113,89 @@ fn c1_step1_tool_envelope_equivalence_and_cache_invalidation() {
     assert_eq!(serde_dep["usage_reachability_status"], "no_static_import_observed");
 }
 
+#[test]
+fn c1_step2a_stage2b_spec_record_equivalence_and_cache_reuse() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn compute(x: i32) -> i32 {\n    x + 1\n}\n").unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    let rec1 = dispatch_tool("spec_record", &json!({
+        "repo_path": repo_str,
+        "spec_type": "logic_spec",
+        "spec_id": "spec-c1-eq",
+        "symbol_identity": "src/lib.rs::compute#function",
+        "status": "verified",
+        "verification_basis": "test_observed: unit",
+        "verification_scope": "full_entity",
+        "title": "compute increments x",
+        "given_clause": "an i32 x",
+        "when_clause": "compute(x) is called",
+        "then_clause": "returns x + 1",
+        "evidence": [{
+            "file_path": "src/lib.rs",
+            "line_start": 1,
+            "line_end": 3,
+            "symbol": "compute",
+            "summary": "Verified compute increments by 1"
+        }]
+    })).unwrap();
+    assert_eq!(rec1.data["status"], "verified");
+    assert_eq!(rec1.data["symbol_identity"], "src/lib.rs::compute#function");
+
+    // Second call hits warm AST cache and must produce identical ToolEnvelope fields (excluding random evidence UUIDs)
+    let rec2 = dispatch_tool("spec_record", &json!({
+        "repo_path": repo_str,
+        "spec_type": "logic_spec",
+        "spec_id": "spec-c1-eq",
+        "symbol_identity": "src/lib.rs::compute#function",
+        "status": "verified",
+        "verification_basis": "test_observed: unit",
+        "verification_scope": "full_entity",
+        "title": "compute increments x",
+        "given_clause": "an i32 x",
+        "when_clause": "compute(x) is called",
+        "then_clause": "returns x + 1",
+        "evidence": [{
+            "file_path": "src/lib.rs",
+            "line_start": 1,
+            "line_end": 3,
+            "symbol": "compute",
+            "summary": "Verified compute increments by 1"
+        }]
+    })).unwrap();
+    assert_eq!(rec2.data["status"], rec1.data["status"]);
+    assert_eq!(rec2.data["action"], rec1.data["action"]);
+    assert_eq!(rec2.data["symbol_identity"], rec1.data["symbol_identity"]);
+
+    // Rename function on disk; cache must invalidate immediately and reject old symbol_identity
+    fs::write(repo.join("src/lib.rs"), "pub fn compute_v2(x: i32) -> i32 {\n    x + 2\n}\n").unwrap();
+    let rec_stale = dispatch_tool("spec_record", &json!({
+        "repo_path": repo_str,
+        "spec_type": "logic_spec",
+        "spec_id": "spec-c1-eq",
+        "symbol_identity": "src/lib.rs::compute#function",
+        "status": "verified",
+        "verification_basis": "test_observed: unit",
+        "verification_scope": "full_entity",
+        "title": "compute increments x",
+        "given_clause": "an i32 x",
+        "when_clause": "compute(x) is called",
+        "then_clause": "returns x + 1",
+        "evidence": [{
+            "file_path": "src/lib.rs",
+            "line_start": 1,
+            "line_end": 3,
+            "symbol": "compute",
+            "summary": "Verified compute increments by 1"
+        }]
+    }));
+    assert!(rec_stale.is_err(), "cache must invalidate on disk change and reject missing symbol_identity");
+}
+
 
 
 

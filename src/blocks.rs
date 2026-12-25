@@ -989,15 +989,25 @@ mod ast_cache_tests {
         let dir = tempfile::TempDir::new().unwrap();
         fs::create_dir_all(dir.path().join("src")).unwrap();
         let f = dir.path().join("src/shared.ts");
-        fs::write(&f, b"export function alpha() { return 1; }\n").unwrap();
+        let initial = b"export function alpha() { return 1; }\n";
+        fs::write(&f, initial).unwrap();
+
+        let mut valid_versions: Vec<(String, String)> =
+            vec![(sha256_bytes(initial), "alpha".to_string())];
+        for iter in (0..25).step_by(5) {
+            let body = format!("export function v{}() {{ return {}; }}\n", iter, iter);
+            valid_versions.push((sha256_bytes(body.as_bytes()), format!("v{}", iter)));
+        }
 
         std::thread::scope(|s| {
             for t in 0..6 {
                 let root = dir.path();
+                let expected = &valid_versions;
                 s.spawn(move || {
                     for iter in 0..25 {
                         if t == 0 && iter % 5 == 0 {
-                            let body = format!("export function v{}() {{ return {}; }}\n", iter, iter);
+                            let body =
+                                format!("export function v{}() {{ return {}; }}\n", iter, iter);
                             let tmp_f = root.join("src/shared.ts.tmp");
                             if fs::write(&tmp_f, body.as_bytes()).is_ok() {
                                 let _ = fs::rename(&tmp_f, root.join("src/shared.ts"));
@@ -1005,7 +1015,13 @@ mod ast_cache_tests {
                         }
                         if let Ok(rep) = extract_file_blocks_cached(root, "src/shared.ts") {
                             assert_eq!(rep.blocks.len(), 1);
-                            assert!(!rep.file_sha256.is_empty());
+                            let sym = &rep.blocks[0].symbol;
+                            assert!(
+                                expected.iter().any(|(sha, s)| sha == &rep.file_sha256 && s == sym),
+                                "inconsistent concurrent report: sha={}, symbol={}",
+                                rep.file_sha256,
+                                sym
+                            );
                         }
                     }
                 });
