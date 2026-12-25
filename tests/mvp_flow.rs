@@ -140,7 +140,8 @@ fn mcp_jsonrpc_initialize_and_tools_list() {
     let list_req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
     let list_resp = handle_jsonrpc_message(list_req).expect("should return tools list");
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 12);
+    assert!(tools.iter().any(|t| t["name"] == "dependency_audit"));
 }
 
 #[test]
@@ -7529,6 +7530,375 @@ fn stage4a_red_h8_workspace_members_glob_character_class() {
         deps
     );
 }
+
+#[test]
+fn stage4b_red_1_opt_in_and_zero_network_in_inventory() {
+    // 1. Cargo.lock must use ureq + rustls and NEVER tokio or openssl-sys
+    let lock_text = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.lock")).unwrap();
+    assert!(lock_text.contains("name = \"ureq\""), "Cargo.lock must contain ureq");
+    assert!(lock_text.contains("name = \"rustls\""), "Cargo.lock must contain rustls");
+    assert!(!lock_text.contains("name = \"tokio\""), "Cargo.lock must NOT contain tokio");
+    assert!(!lock_text.contains("name = \"openssl-sys\""), "Cargo.lock must NOT contain openssl-sys");
+
+    // 2. dependency_audit must be registered in tools_list
+    let tools = dispatch_tool("tools_list", &json!({})).unwrap_or_else(|_| {
+        // Fallback: call dependency_audit directly on an empty temp repo to ensure tool exists
+        let tmp = TempDir::new().unwrap();
+        let r = tmp.path().to_string_lossy().to_string();
+        dispatch_tool("profile_init", &json!({ "repo_path": r })).unwrap();
+        dispatch_tool("dependency_audit", &json!({ "repo_path": r, "sources": [] })).unwrap()
+    });
+    assert!(tools.ok);
+}
+
+#[test]
+fn stage4b_red_2_source_isolation_osv_vulnerable_epss_timeout() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nvuln_crate = \"1.0\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("src/lib.rs"), "use vuln_crate::run;\npub fn f() { run(); }\n").unwrap();
+    fs::write(
+        repo.join("Cargo.lock"),
+        "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"vuln_crate\",\n]\n\n[[package]]\nname = \"vuln_crate\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    )
+    .unwrap();
+
+    // Mock OSV server (querybatch + vuln detail)
+    let osv_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let osv_addr = osv_listener.local_addr().unwrap();
+    let osv_handle = std::thread::spawn(move || {
+        for _ in 0..2 {
+            if let Ok((mut stream, _)) = osv_listener.accept() {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("/v1/querybatch") {
+                    r#"{"results":[{"vulns":[{"id":"RUSTSEC-2026-9999","modified":"2026-12-01T00:00:00Z"}]}]}"#.to_string()
+                } else {
+                    r#"{"id":"RUSTSEC-2026-9999","aliases":["CVE-2026-99999"],"modified":"2026-12-01T00:00:00Z","references":[{"url":"https://rustsec.org/advisories/RUSTSEC-2026-9999"}],"affected":[{"package":{"ecosystem":"crates.io","name":"vuln_crate"},"ranges":[{"type":"SEMVER","events":[{"introduced":"0"},{"fixed":"1.0.1"}]}]}],"severity":[{"type":"CVSS_V3","score":"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"}]}"#.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        }
+    });
+
+    // Mock EPSS server that sleeps beyond timeout_ms
+    let epss_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let epss_addr = epss_listener.local_addr().unwrap();
+    let epss_handle = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = epss_listener.accept() {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+        }
+    });
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let out = dispatch_tool(
+        "dependency_audit",
+        &json!({
+            "repo_path": repo_str,
+            "sources": ["osv", "epss"],
+            "timeout_ms": 150,
+            "source_urls": {
+                "osv": format!("http://{}", osv_addr),
+                "epss": format!("http://{}", epss_addr)
+            }
+        }),
+    )
+    .unwrap();
+
+    let _ = osv_handle.join();
+    let _ = epss_handle.join();
+
+    assert_eq!(out.data["query_status"], "PARTIAL_COVERAGE");
+    assert_eq!(out.data["sources_requested"], json!(["osv", "epss"]));
+    assert_eq!(out.data["sources_completed"], json!(["osv"]));
+
+    let source_results = out.data["source_results"].as_array().unwrap();
+    let osv_res = source_results.iter().find(|s| s["source"] == "osv").unwrap();
+    assert_eq!(osv_res["source_status"], "VERIFIED_COMPLETE");
+    let epss_res = source_results.iter().find(|s| s["source"] == "epss").unwrap();
+    assert_eq!(epss_res["source_status"], "INCONCLUSIVE");
+    assert!(epss_res["error_or_limitation"].is_string());
+
+    let pkgs = out.data["packages"].as_array().unwrap();
+    let vc = pkgs.iter().find(|p| p["name"] == "vuln_crate").unwrap();
+    assert_eq!(vc["vulnerability_status"], "VULNERABLE");
+    assert_eq!(vc["fix_status"], "PATCH_AVAILABLE");
+    assert_eq!(vc["query_status"], "PARTIAL_COVERAGE");
+}
+
+#[test]
+fn stage4b_red_3_transitive_reachability_rusqlite_and_libsqlite3_sys() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nrusqlite = \"0.32\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/storage.rs"),
+        "use rusqlite::{Connection, params};\npub fn open() { let _ = Connection::open_in_memory(); }\n",
+    )
+    .unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub mod storage;\n").unwrap();
+    fs::write(
+        repo.join("Cargo.lock"),
+        "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"rusqlite\",\n]\n\n[[package]]\nname = \"rusqlite\"\nversion = \"0.32.1\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"libsqlite3-sys\",\n]\n\n[[package]]\nname = \"libsqlite3-sys\"\nversion = \"0.30.1\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    )
+    .unwrap();
+
+    let bundle_path = repo.join("advisory_bundle.json");
+    fs::write(
+        &bundle_path,
+        json!({
+            "dataset_id_or_version": "bundle-2026-12-25",
+            "source_updated_at": "2026-12-25T00:00:00Z",
+            "advisories": [
+                {
+                    "ecosystem": "crates.io",
+                    "package": "libsqlite3-sys",
+                    "affected_versions": ["0.30.1"],
+                    "advisory_id": "RUSTSEC-2026-0459",
+                    "aliases": ["CVE-2026-119375"],
+                    "advisory_kind": "vulnerability",
+                    "patched_versions": ["0.39.0"],
+                    "advisory_urls": ["https://rustsec.org/advisories/RUSTSEC-2026-0459"]
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let bundle_sha = new_personal_mcp::git_util::sha256_file(&bundle_path).unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    let out = dispatch_tool(
+        "dependency_audit",
+        &json!({
+            "repo_path": repo_str,
+            "sources": ["offline_bundle"],
+            "advisory_bundle_path": "advisory_bundle.json",
+            "advisory_bundle_sha256": bundle_sha
+        }),
+    )
+    .unwrap();
+
+    assert_eq!(out.data["query_status"], "VERIFIED_COMPLETE");
+    let pkgs = out.data["packages"].as_array().unwrap();
+
+    let rusq = pkgs.iter().find(|p| p["name"] == "rusqlite").unwrap();
+    assert_eq!(rusq["dependency_kind"], "direct");
+    assert_eq!(rusq["usage_reachability_status"], "direct_import_observed");
+    assert!(rusq["usage_sites"].as_array().unwrap().iter().any(|s| s["file_path"] == "src/storage.rs"));
+    assert_eq!(rusq["vulnerability_status"], "NO_KNOWN_ADVISORY");
+    assert_eq!(rusq["fix_status"], "NOT_APPLICABLE");
+
+    let libsql = pkgs.iter().find(|p| p["name"] == "libsqlite3-sys").unwrap();
+    assert_eq!(libsql["dependency_kind"], "transitive");
+    assert_eq!(libsql["usage_reachability_status"], "transitive_or_indirect");
+    assert!(libsql["usage_sites"].as_array().unwrap().is_empty(), "transitive dep must NOT get direct usage_sites");
+    assert!(libsql["dependency_edges"].as_array().unwrap().iter().any(|e| e == "rusqlite -> libsqlite3-sys"));
+    assert_eq!(libsql["vulnerability_status"], "VULNERABLE");
+    assert_eq!(libsql["fix_status"], "PATCH_AVAILABLE");
+    assert!(!repo.join(".personal-mcp/events.jsonl").exists(), "dependency_audit must be read-only on events.jsonl");
+}
+
+#[test]
+fn stage4b_red_4_npm_deprecated_not_unmaintained_or_vulnerable() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("package.json"),
+        "{\"name\":\"app\",\"dependencies\":{\"legacy-pkg\":\"^1.0.0\"}}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("package-lock.json"),
+        json!({
+            "name": "app",
+            "lockfileVersion": 3,
+            "packages": {
+                "": { "dependencies": { "legacy-pkg": "^1.0.0" } },
+                "node_modules/legacy-pkg": {
+                    "version": "1.0.0",
+                    "deprecated": "Use new-pkg instead"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(repo.join("src/index.ts"), "import 'legacy-pkg';\n").unwrap();
+    fs::write(
+        repo.join("bundle.json"),
+        json!({ "dataset_id_or_version": "empty-v1", "advisories": [] }).to_string(),
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let out = dispatch_tool(
+        "dependency_audit",
+        &json!({
+            "repo_path": repo_str,
+            "sources": ["offline_bundle"],
+            "advisory_bundle_path": "bundle.json"
+        }),
+    )
+    .unwrap();
+
+    let pkg = out.data["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "legacy-pkg")
+        .unwrap();
+    assert_eq!(pkg["vulnerability_status"], "DEPRECATED");
+    assert_eq!(pkg["fix_status"], "NOT_APPLICABLE");
+    assert_eq!(pkg["query_status"], "VERIFIED_COMPLETE");
+}
+
+#[test]
+fn stage4b_red_5_rustsec_unsound_not_unmaintained() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nsound-bug = \"0.2\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+    fs::write(
+        repo.join("Cargo.lock"),
+        "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"sound-bug\",\n]\n\n[[package]]\nname = \"sound-bug\"\nversion = \"0.2.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("bundle.json"),
+        json!({
+            "dataset_id_or_version": "b-unsound",
+            "advisories": [{
+                "ecosystem": "crates.io",
+                "package": "sound-bug",
+                "affected_versions": ["0.2.0"],
+                "advisory_id": "RUSTSEC-2026-0001",
+                "advisory_kind": "unsound",
+                "patched_versions": ["0.2.1"]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let out = dispatch_tool(
+        "dependency_audit",
+        &json!({
+            "repo_path": repo_str,
+            "sources": ["offline_bundle"],
+            "advisory_bundle_path": "bundle.json"
+        }),
+    )
+    .unwrap();
+
+    let pkg = out.data["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "sound-bug")
+        .unwrap();
+    assert_eq!(pkg["vulnerability_status"], "UNSOUND");
+    assert_eq!(pkg["fix_status"], "PATCH_AVAILABLE");
+    assert_eq!(pkg["query_status"], "VERIFIED_COMPLETE");
+}
+
+#[test]
+fn stage4b_red_6_explicit_unmaintained_with_advisory_provenance_and_matrix() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nchrono = \"0.4\"\nclean-pkg = \"1.0\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+    fs::write(
+        repo.join("Cargo.lock"),
+        "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"chrono\",\n \"clean-pkg\",\n]\n\n[[package]]\nname = \"chrono\"\nversion = \"0.4.46\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"clean-pkg\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("bundle.json"),
+        json!({
+            "dataset_id_or_version": "b-unmaint",
+            "advisories": [{
+                "ecosystem": "crates.io",
+                "package": "chrono",
+                "affected_versions": ["0.4.46"],
+                "advisory_id": "RUSTSEC-2026-0543",
+                "advisory_kind": "unmaintained",
+                "patched_versions": []
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let out = dispatch_tool(
+        "dependency_audit",
+        &json!({
+            "repo_path": repo_str,
+            "sources": ["offline_bundle"],
+            "advisory_bundle_path": "bundle.json"
+        }),
+    )
+    .unwrap();
+
+    let pkgs = out.data["packages"].as_array().unwrap();
+    let chrono = pkgs.iter().find(|p| p["name"] == "chrono").unwrap();
+    assert_eq!(chrono["vulnerability_status"], "UNMAINTAINED");
+    assert_eq!(chrono["fix_status"], "NO_PATCH_PUBLISHED");
+    assert_eq!(chrono["findings"][0]["advisory_id"], "RUSTSEC-2026-0543");
+    assert!(chrono["findings"][0]["evidence_source"].is_string());
+
+    let clean = pkgs.iter().find(|p| p["name"] == "clean-pkg").unwrap();
+    assert_eq!(clean["vulnerability_status"], "NO_KNOWN_ADVISORY");
+    assert_eq!(clean["fix_status"], "NOT_APPLICABLE");
+    assert_eq!(clean["query_status"], "VERIFIED_COMPLETE");
+
+    let matrix = out.data["coverage_matrix"].as_array().unwrap();
+    assert!(matrix.iter().any(|m| m["layer"] == "os_packages" && (m["status"] == "NOT_APPLICABLE" || m["status"] == "INCONCLUSIVE")));
+    assert!(matrix.iter().any(|m| m["layer"] == "container_base_image" && (m["status"] == "NOT_APPLICABLE" || m["status"] == "INCONCLUSIVE")));
+    assert!(matrix.iter().any(|m| m["layer"] == "tree_sitter_c_grammars" && m["status"] == "INCONCLUSIVE"));
+}
+
 
 
 

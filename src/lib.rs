@@ -9,4 +9,5 @@ pub mod scanner;
 pub mod stage2b;
 pub mod storage;
 pub mod supply_chain;
+pub mod supply_chain_audit;
 pub mod twin;

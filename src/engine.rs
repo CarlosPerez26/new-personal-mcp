@@ -278,6 +278,26 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "dependency_audit",
+            "description": "Auditoría opt-in de vulnerabilidades (OSV.dev, CISA KEV, FIRST EPSS u offline_bundle) sobre el inventario de dependencias de 4A, con aislamiento por fuente y solo lectura sobre events.jsonl.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo_path": { "type": "string", "description": "Ruta al repositorio objetivo" },
+                    "sources": {
+                        "type": "array",
+                        "items": { "type": "string", "enum": ["osv", "cisa_kev", "epss", "offline_bundle"] },
+                        "description": "Fuentes explícitas a consultar"
+                    },
+                    "advisory_bundle_path": { "type": "string", "description": "Ruta relativa al bundle JSON offline de advisories" },
+                    "advisory_bundle_sha256": { "type": "string", "description": "SHA-256 esperado del bundle offline" },
+                    "timeout_ms": { "type": "integer", "default": 10000 },
+                    "max_response_bytes": { "type": "integer", "default": 16777216 }
+                },
+                "required": ["repo_path"]
+            }
+        },
+        {
             "name": "inspect_blocks",
             "description": "Extrae de forma determinista los bloques de código (funciones, métodos, clases, bloques Svelte) de un archivo o de todo el proyecto con líneas exactas y SHA-256.",
             "inputSchema": {
@@ -393,6 +413,7 @@ pub fn dispatch_tool(tool_name: &str, args: &Value) -> Result<ToolEnvelope, Stri
         "spec_record" => crate::stage2b::handle_spec_record(args),
         "spec_query" => crate::stage2b::handle_spec_query(args),
         "dependency_inventory" => crate::supply_chain::handle_dependency_inventory(args),
+        "dependency_audit" => crate::supply_chain_audit::handle_dependency_audit(args),
         _ => Err(format!("Unknown tool: {}", tool_name)),
     }
 }

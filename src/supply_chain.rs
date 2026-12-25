@@ -50,6 +50,8 @@ pub struct DependencyEntry {
     pub dependency_edges: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub directives: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deprecated: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1076,6 +1078,7 @@ fn process_rust_unit(
                     usage_sites: sites,
                     dependency_edges: vec![],
                     directives: vec![],
+                    deprecated: None,
                 });
             }
         }
@@ -1242,6 +1245,7 @@ fn process_rust_unit(
                     usage_sites: sites,
                     dependency_edges: edges.clone(),
                     directives: vec![],
+                    deprecated: None,
                 });
             }
         } else {
@@ -1271,6 +1275,7 @@ fn process_rust_unit(
                 usage_sites: vec![],
                 dependency_edges: edges,
                 directives: vec![],
+                deprecated: None,
             });
         }
     }
@@ -1281,8 +1286,17 @@ struct NpmLockNode {
     name: String,
     version: String,
     integrity: Option<String>,
+    deprecated: Option<String>,
     kind: String,
     line: usize,
+}
+
+fn parse_npm_deprecated(val: &Value) -> Option<String> {
+    match val.get("deprecated") {
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+        Some(Value::Bool(true)) => Some("deprecated".to_string()),
+        _ => None,
+    }
 }
 
 fn collect_npm_v1_deps(
@@ -1302,6 +1316,7 @@ fn collect_npm_v1_deps(
                 .get("integrity")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
+            let deprecated = parse_npm_deprecated(val);
             let kind = if val.get("optional").and_then(|v| v.as_bool()).unwrap_or(false) {
                 "optional"
             } else if val.get("peer").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -1316,6 +1331,7 @@ fn collect_npm_v1_deps(
                 name: name.clone(),
                 version: ver.to_string(),
                 integrity,
+                deprecated,
                 kind: kind.to_string(),
                 line: find_key_line(lock_text, name),
             });
@@ -1439,6 +1455,7 @@ fn process_npm_unit(
                                 .get("integrity")
                                 .and_then(|v| v.as_str())
                                 .map(|s| s.to_string());
+                            let deprecated = parse_npm_deprecated(entry);
                             let kind = if entry.get("optional").and_then(|v| v.as_bool()).unwrap_or(false) {
                                 "optional"
                             } else if entry.get("peer").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -1453,6 +1470,7 @@ fn process_npm_unit(
                                 name,
                                 version: ver.to_string(),
                                 integrity,
+                                deprecated,
                                 kind: kind.to_string(),
                                 line: find_key_line(&lock_text, k),
                             });
@@ -1544,6 +1562,7 @@ fn process_npm_unit(
             usage_sites: sites,
             dependency_edges: vec![],
             directives: vec![],
+            deprecated: node.deprecated,
         });
     }
 
@@ -1574,6 +1593,7 @@ fn process_npm_unit(
             usage_sites: sites,
             dependency_edges: vec![],
             directives: vec![],
+            deprecated: None,
         });
     }
 }
@@ -1784,6 +1804,7 @@ fn process_go_unit(
             usage_sites: sites,
             dependency_edges: vec![],
             directives,
+            deprecated: None,
         });
     }
 }
@@ -1811,7 +1832,24 @@ pub fn handle_dependency_inventory(args: &Value) -> Result<ToolEnvelope, String>
     let profile = load_profile_for_repo(Path::new(repo_path_str))?;
     let repo_root = Path::new(&profile.repo_path);
     let git_ref = current_git_ref(repo_root);
+    let (report, warnings) = compute_dependency_inventory(repo_root);
 
+    Ok(ToolEnvelope {
+        ok: true,
+        tool: "dependency_inventory".into(),
+        project_id: profile.project_id,
+        git_ref,
+        data: serde_json::to_value(&report).unwrap_or(json!({})),
+        next_steps: vec![NextStep {
+            tool: "expand_context".into(),
+            reason: "Inspecciona el contexto AST de los archivos que importan dependencias directas.".into(),
+            suggested_args: json!({ "repo_path": profile.repo_path }),
+        }],
+        warnings,
+    })
+}
+
+pub fn compute_dependency_inventory(repo_root: &Path) -> (DependencyInventoryReport, Vec<String>) {
     let imports = collect_source_imports(repo_root);
     let mut warnings: Vec<String> = imports.walk_warnings.iter().cloned().collect();
 
@@ -1951,17 +1989,5 @@ pub fn handle_dependency_inventory(args: &Value) -> Result<ToolEnvelope, String>
         dependencies,
     };
 
-    Ok(ToolEnvelope {
-        ok: true,
-        tool: "dependency_inventory".into(),
-        project_id: profile.project_id,
-        git_ref,
-        data: serde_json::to_value(&report).unwrap_or(json!({})),
-        next_steps: vec![NextStep {
-            tool: "expand_context".into(),
-            reason: "Inspecciona el contexto AST de los archivos que importan dependencias directas.".into(),
-            suggested_args: json!({ "repo_path": profile.repo_path }),
-        }],
-        warnings,
-    })
+    (report, warnings)
 }

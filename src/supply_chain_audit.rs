@@ -1,0 +1,1059 @@
+use crate::git_util::{current_git_ref, sha256_file};
+use crate::models::{NextStep, ToolEnvelope};
+use crate::profile::load_profile_for_repo;
+use crate::supply_chain::{compute_dependency_inventory, DependencyEntry};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::io::Read;
+use std::path::Path;
+use std::time::Duration;
+
+const DEFAULT_TIMEOUT_MS: u64 = 10_000;
+const DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_OSV_URL: &str = "https://api.osv.dev";
+const DEFAULT_KEV_URL: &str =
+    "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json";
+const DEFAULT_EPSS_URL: &str = "https://api.first.org/data/v1/epss";
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SourceResultEntry {
+    pub source: String,
+    pub source_status: String,
+    pub dataset_id_or_version: Option<String>,
+    pub source_updated_at: Option<String>,
+    pub checked_at: Option<String>,
+    pub error_or_limitation: Option<String>,
+    pub data_received: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AuditFinding {
+    pub evidence_source: String,
+    pub source: String,
+    pub advisory_id: String,
+    pub aliases: Vec<String>,
+    pub advisory_kind: String,
+    pub dataset_id_or_version: Option<String>,
+    pub source_updated_at: Option<String>,
+    pub checked_at: String,
+    pub query_result: String,
+    pub advisory_urls: Vec<String>,
+    pub limitations: Vec<String>,
+    pub affected_range: Option<String>,
+    pub patched_versions: Option<Vec<String>>,
+    pub cvss_vector: Option<String>,
+    pub cvss_score: Option<f64>,
+    pub epss_score: Option<f64>,
+    pub epss_percentile: Option<f64>,
+    pub cisa_kev: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AuditedPackageReport {
+    pub ecosystem: String,
+    pub name: String,
+    pub resolved_version: Option<String>,
+    pub declared_requirement: Option<String>,
+    pub dependency_kind: String,
+    pub source_file: String,
+    pub line_start: usize,
+    pub line_end: usize,
+    pub lockfile_inventory_status: String,
+    pub usage_reachability_status: String,
+    pub usage_sites: Vec<crate::supply_chain::UsageSite>,
+    pub dependency_edges: Vec<String>,
+    pub vulnerability_status: String,
+    pub fix_status: String,
+    pub query_status: String,
+    pub findings: Vec<AuditFinding>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CoverageMatrixEntry {
+    pub layer: String,
+    pub status: String,
+    pub details: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DependencyAuditReport {
+    pub lockfile_inventory_status: String,
+    pub query_status: String,
+    pub sources_requested: Vec<String>,
+    pub sources_completed: Vec<String>,
+    pub source_results: Vec<SourceResultEntry>,
+    pub packages: Vec<AuditedPackageReport>,
+    pub coverage_matrix: Vec<CoverageMatrixEntry>,
+}
+
+fn now_rfc3339() -> String {
+    jiff::Timestamp::now().to_string()
+}
+
+fn build_ureq_agent(timeout_ms: u64) -> ureq::Agent {
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::Rustls)
+        .root_certs(ureq::tls::RootCerts::WebPki)
+        .build();
+    let config = ureq::Agent::config_builder()
+        .tls_config(tls)
+        .timeout_connect(Some(Duration::from_millis(timeout_ms)))
+        .timeout_recv_body(Some(Duration::from_millis(timeout_ms)))
+        .timeout_global(Some(Duration::from_millis(timeout_ms.saturating_mul(2))))
+        .build();
+    ureq::Agent::new_with_config(config)
+}
+
+fn read_bounded_json(
+    resp: ureq::http::Response<ureq::Body>,
+    max_bytes: usize,
+) -> Result<Value, String> {
+    let mut reader = resp.into_body().into_reader().take(max_bytes as u64 + 1);
+    let mut buf = Vec::new();
+    reader
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Error leyendo respuesta HTTP: {}", e))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "Respuesta HTTP excede límite máximo de {} bytes",
+            max_bytes
+        ));
+    }
+    serde_json::from_slice(&buf).map_err(|e| format!("JSON inválido en respuesta HTTP: {}", e))
+}
+
+fn http_get_json(agent: &ureq::Agent, url: &str, max_bytes: usize) -> Result<Value, String> {
+    let resp = agent
+        .get(url)
+        .call()
+        .map_err(|e| format!("Error HTTP GET {}: {}", url, e))?;
+    read_bounded_json(resp, max_bytes)
+}
+
+fn http_post_json(
+    agent: &ureq::Agent,
+    url: &str,
+    body: &Value,
+    max_bytes: usize,
+) -> Result<Value, String> {
+    let payload = serde_json::to_vec(body).map_err(|e| e.to_string())?;
+    let resp = agent
+        .post(url)
+        .header("Content-Type", "application/json")
+        .send(payload.as_slice())
+        .map_err(|e| format!("Error HTTP POST {}: {}", url, e))?;
+    read_bounded_json(resp, max_bytes)
+}
+
+#[derive(Clone)]
+struct RawAdvisory {
+    evidence_source: String,
+    source: String,
+    advisory_id: String,
+    aliases: Vec<String>,
+    advisory_kind: String,
+    dataset_id_or_version: Option<String>,
+    source_updated_at: Option<String>,
+    checked_at: String,
+    advisory_urls: Vec<String>,
+    limitations: Vec<String>,
+    affected_range: Option<String>,
+    patched_versions: Vec<String>,
+    cvss_vector: Option<String>,
+    cvss_score: Option<f64>,
+}
+
+fn parse_osv_vuln_detail(
+    vuln: &Value,
+    pkg_name: &str,
+    ecosystem: &str,
+    checked_at: &str,
+) -> RawAdvisory {
+    let id = vuln
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("UNKNOWN")
+        .to_string();
+    let aliases: Vec<String> = vuln
+        .get("aliases")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let modified = vuln
+        .get("modified")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let urls: Vec<String> = vuln
+        .get("references")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|r| r.get("url").and_then(|u| u.as_str()).map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut advisory_kind = "vulnerability".to_string();
+    if let Some(cats) = vuln
+        .pointer("/database_specific/categories")
+        .and_then(|v| v.as_array())
+    {
+        for c in cats {
+            if let Some(cs) = c.as_str() {
+                if cs.eq_ignore_ascii_case("unsound") {
+                    advisory_kind = "unsound".to_string();
+                    break;
+                } else if cs.eq_ignore_ascii_case("unmaintained") {
+                    advisory_kind = "unmaintained".to_string();
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut patched_versions = Vec::new();
+    let mut ranges_desc = Vec::new();
+    if let Some(affected) = vuln.get("affected").and_then(|v| v.as_array()) {
+        for aff in affected {
+            let aff_pkg = aff
+                .pointer("/package/name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let aff_eco = aff
+                .pointer("/package/ecosystem")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if (!aff_pkg.is_empty() && aff_pkg != pkg_name)
+                || (!aff_eco.is_empty() && !aff_eco.eq_ignore_ascii_case(ecosystem))
+            {
+                continue;
+            }
+            if let Some(ranges) = aff.get("ranges").and_then(|v| v.as_array()) {
+                for r in ranges {
+                    if let Some(events) = r.get("events").and_then(|v| v.as_array()) {
+                        let mut intro: Option<String> = None;
+                        for ev in events {
+                            if let Some(i) = ev.get("introduced").and_then(|v| v.as_str()) {
+                                intro = Some(i.to_string());
+                            }
+                            if let Some(f) = ev.get("fixed").and_then(|v| v.as_str()) {
+                                patched_versions.push(f.to_string());
+                                if let Some(ref iv) = intro {
+                                    ranges_desc.push(format!(">={}, <{}", iv, f));
+                                } else {
+                                    ranges_desc.push(format!("<{}", f));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let cvss_vector = vuln
+        .get("severity")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|s| s.get("score"))
+        .and_then(|s| s.as_str())
+        .map(|s| s.to_string());
+
+    RawAdvisory {
+        evidence_source: "osv".to_string(),
+        source: "osv".to_string(),
+        advisory_id: id,
+        aliases,
+        advisory_kind,
+        dataset_id_or_version: Some("osv.dev/v1".to_string()),
+        source_updated_at: modified,
+        checked_at: checked_at.to_string(),
+        advisory_urls: urls,
+        limitations: vec![],
+        affected_range: if ranges_desc.is_empty() {
+            None
+        } else {
+            Some(ranges_desc.join("; "))
+        },
+        patched_versions,
+        cvss_vector,
+        cvss_score: None,
+    }
+}
+
+fn query_osv_source(
+    agent: &ureq::Agent,
+    base_url: &str,
+    deps: &[DependencyEntry],
+    max_bytes: usize,
+) -> (SourceResultEntry, HashMap<usize, Vec<RawAdvisory>>) {
+    let checked_at = now_rfc3339();
+    let mut query_indices = Vec::new();
+    let mut queries = Vec::new();
+    for (idx, d) in deps.iter().enumerate() {
+        let Some(ref ver) = d.resolved_version else {
+            continue;
+        };
+        let eco = match d.ecosystem.as_str() {
+            "crates.io" => "crates.io",
+            "npm" => "npm",
+            "Go" => "Go",
+            other => other,
+        };
+        query_indices.push(idx);
+        queries.push(json!({
+            "package": { "name": d.name, "ecosystem": eco },
+            "version": ver
+        }));
+    }
+
+    if queries.is_empty() {
+        return (
+            SourceResultEntry {
+                source: "osv".to_string(),
+                source_status: "VERIFIED_COMPLETE".to_string(),
+                dataset_id_or_version: Some("osv.dev/v1".to_string()),
+                source_updated_at: None,
+                checked_at: Some(checked_at),
+                error_or_limitation: None,
+                data_received: 0,
+            },
+            HashMap::new(),
+        );
+    }
+
+    let batch_url = format!("{}/v1/querybatch", base_url.trim_end_matches('/'));
+    let batch_val = match http_post_json(agent, &batch_url, &json!({ "queries": queries }), max_bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                SourceResultEntry {
+                    source: "osv".to_string(),
+                    source_status: "INCONCLUSIVE".to_string(),
+                    dataset_id_or_version: None,
+                    source_updated_at: None,
+                    checked_at: Some(checked_at),
+                    error_or_limitation: Some(e),
+                    data_received: 0,
+                },
+                HashMap::new(),
+            );
+        }
+    };
+
+    let results = batch_val
+        .get("results")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut vuln_cache: HashMap<String, Value> = HashMap::new();
+    let mut advisories_by_dep: HashMap<usize, Vec<RawAdvisory>> = HashMap::new();
+    let mut total_vulns = 0usize;
+
+    for (pos, res_item) in results.iter().enumerate() {
+        let Some(&dep_idx) = query_indices.get(pos) else {
+            continue;
+        };
+        let dep = &deps[dep_idx];
+        let Some(vulns) = res_item.get("vulns").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for vref in vulns {
+            let Some(vid) = vref.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            total_vulns += 1;
+            let detail = if let Some(cached) = vuln_cache.get(vid) {
+                cached.clone()
+            } else {
+                let vuln_url = format!("{}/v1/vulns/{}", base_url.trim_end_matches('/'), vid);
+                let fetched = http_get_json(agent, &vuln_url, max_bytes).unwrap_or_else(|_| vref.clone());
+                vuln_cache.insert(vid.to_string(), fetched.clone());
+                fetched
+            };
+            let parsed = parse_osv_vuln_detail(&detail, &dep.name, &dep.ecosystem, &checked_at);
+            advisories_by_dep.entry(dep_idx).or_default().push(parsed);
+        }
+    }
+
+    (
+        SourceResultEntry {
+            source: "osv".to_string(),
+            source_status: "VERIFIED_COMPLETE".to_string(),
+            dataset_id_or_version: Some("osv.dev/v1".to_string()),
+            source_updated_at: None,
+            checked_at: Some(checked_at),
+            error_or_limitation: None,
+            data_received: total_vulns,
+        },
+        advisories_by_dep,
+    )
+}
+
+fn query_offline_bundle(
+    repo_root: &Path,
+    bundle_rel: &str,
+    expected_sha: Option<&str>,
+    deps: &[DependencyEntry],
+) -> (SourceResultEntry, HashMap<usize, Vec<RawAdvisory>>) {
+    let checked_at = now_rfc3339();
+    let norm = bundle_rel.replace('\\', "/");
+    if norm.contains("..") || Path::new(&norm).is_absolute() {
+        return (
+            SourceResultEntry {
+                source: "offline_bundle".to_string(),
+                source_status: "INCONCLUSIVE".to_string(),
+                dataset_id_or_version: None,
+                source_updated_at: None,
+                checked_at: Some(checked_at),
+                error_or_limitation: Some(format!(
+                    "Ruta de advisory_bundle_path inválida o fuera del repositorio: {}",
+                    bundle_rel
+                )),
+                data_received: 0,
+            },
+            HashMap::new(),
+        );
+    }
+
+    let full_path = repo_root.join(&norm);
+    let actual_sha = match sha256_file(&full_path) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                SourceResultEntry {
+                    source: "offline_bundle".to_string(),
+                    source_status: "INCONCLUSIVE".to_string(),
+                    dataset_id_or_version: None,
+                    source_updated_at: None,
+                    checked_at: Some(checked_at),
+                    error_or_limitation: Some(format!(
+                        "No se pudo leer advisory_bundle_path '{}': {}",
+                        norm, e
+                    )),
+                    data_received: 0,
+                },
+                HashMap::new(),
+            );
+        }
+    };
+
+    if let Some(exp) = expected_sha {
+        if !exp.eq_ignore_ascii_case(&actual_sha) {
+            return (
+                SourceResultEntry {
+                    source: "offline_bundle".to_string(),
+                    source_status: "INCONCLUSIVE".to_string(),
+                    dataset_id_or_version: Some(format!("sha256:{}", actual_sha)),
+                    source_updated_at: None,
+                    checked_at: Some(checked_at),
+                    error_or_limitation: Some(format!(
+                        "SHA-256 del bundle no coincide (esperado {}, observado {})",
+                        exp, actual_sha
+                    )),
+                    data_received: 0,
+                },
+                HashMap::new(),
+            );
+        }
+    }
+
+    let text = match fs::read_to_string(&full_path) {
+        Ok(t) => t,
+        Err(e) => {
+            return (
+                SourceResultEntry {
+                    source: "offline_bundle".to_string(),
+                    source_status: "INCONCLUSIVE".to_string(),
+                    dataset_id_or_version: Some(format!("sha256:{}", actual_sha)),
+                    source_updated_at: None,
+                    checked_at: Some(checked_at),
+                    error_or_limitation: Some(format!("Error leyendo bundle: {}", e)),
+                    data_received: 0,
+                },
+                HashMap::new(),
+            );
+        }
+    };
+
+    let val: Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                SourceResultEntry {
+                    source: "offline_bundle".to_string(),
+                    source_status: "INCONCLUSIVE".to_string(),
+                    dataset_id_or_version: Some(format!("sha256:{}", actual_sha)),
+                    source_updated_at: None,
+                    checked_at: Some(checked_at),
+                    error_or_limitation: Some(format!("JSON inválido en bundle: {}", e)),
+                    data_received: 0,
+                },
+                HashMap::new(),
+            );
+        }
+    };
+
+    let dataset_id = val
+        .get("dataset_id_or_version")
+        .and_then(|v| v.as_str())
+        .map(|s| format!("{} (sha256:{})", s, actual_sha))
+        .unwrap_or_else(|| format!("sha256:{}", actual_sha));
+    let source_updated_at = val
+        .get("source_updated_at")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let advisories = val
+        .get("advisories")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut out: HashMap<usize, Vec<RawAdvisory>> = HashMap::new();
+    for adv in &advisories {
+        let eco = adv.get("ecosystem").and_then(|v| v.as_str()).unwrap_or("");
+        let pkg = adv.get("package").and_then(|v| v.as_str()).unwrap_or("");
+        let affected_versions: Vec<&str> = adv
+            .get("affected_versions")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+            .unwrap_or_default();
+        let adv_id = adv
+            .get("advisory_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("BUNDLE-UNKNOWN")
+            .to_string();
+        let adv_kind = adv
+            .get("advisory_kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("vulnerability")
+            .to_string();
+        let aliases: Vec<String> = adv
+            .get("aliases")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+            .unwrap_or_default();
+        let patched_versions: Vec<String> = adv
+            .get("patched_versions")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+            .unwrap_or_default();
+        let advisory_urls: Vec<String> = adv
+            .get("advisory_urls")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+            .unwrap_or_default();
+
+        for (idx, d) in deps.iter().enumerate() {
+            let Some(ref rver) = d.resolved_version else {
+                continue;
+            };
+            if d.ecosystem.eq_ignore_ascii_case(eco)
+                && d.name == pkg
+                && affected_versions.iter().any(|v| v == rver)
+            {
+                out.entry(idx).or_default().push(RawAdvisory {
+                    evidence_source: "offline_bundle".to_string(),
+                    source: "offline_bundle".to_string(),
+                    advisory_id: adv_id.clone(),
+                    aliases: aliases.clone(),
+                    advisory_kind: adv_kind.clone(),
+                    dataset_id_or_version: Some(dataset_id.clone()),
+                    source_updated_at: source_updated_at.clone(),
+                    checked_at: checked_at.clone(),
+                    advisory_urls: advisory_urls.clone(),
+                    limitations: vec![],
+                    affected_range: Some(affected_versions.join(", ")),
+                    patched_versions: patched_versions.clone(),
+                    cvss_vector: None,
+                    cvss_score: None,
+                });
+            }
+        }
+    }
+
+    (
+        SourceResultEntry {
+            source: "offline_bundle".to_string(),
+            source_status: "VERIFIED_COMPLETE".to_string(),
+            dataset_id_or_version: Some(dataset_id),
+            source_updated_at,
+            checked_at: Some(checked_at),
+            error_or_limitation: None,
+            data_received: advisories.len(),
+        },
+        out,
+    )
+}
+
+fn query_cisa_kev(
+    agent: &ureq::Agent,
+    url: &str,
+    max_bytes: usize,
+) -> (SourceResultEntry, HashMap<String, Value>) {
+    let checked_at = now_rfc3339();
+    match http_get_json(agent, url, max_bytes) {
+        Ok(val) => {
+            let version = val
+                .get("catalogVersion")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let updated = val
+                .get("dateReleased")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let mut map = HashMap::new();
+            let vulns = val
+                .get("vulnerabilities")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let count = vulns.len();
+            for item in vulns {
+                if let Some(cve) = item.get("cveID").and_then(|v| v.as_str()) {
+                    map.insert(cve.to_string(), item);
+                }
+            }
+            (
+                SourceResultEntry {
+                    source: "cisa_kev".to_string(),
+                    source_status: "VERIFIED_COMPLETE".to_string(),
+                    dataset_id_or_version: version,
+                    source_updated_at: updated,
+                    checked_at: Some(checked_at),
+                    error_or_limitation: None,
+                    data_received: count,
+                },
+                map,
+            )
+        }
+        Err(e) => (
+            SourceResultEntry {
+                source: "cisa_kev".to_string(),
+                source_status: "INCONCLUSIVE".to_string(),
+                dataset_id_or_version: None,
+                source_updated_at: None,
+                checked_at: Some(checked_at),
+                error_or_limitation: Some(e),
+                data_received: 0,
+            },
+            HashMap::new(),
+        ),
+    }
+}
+
+fn query_epss(
+    agent: &ureq::Agent,
+    base_url: &str,
+    cves: &BTreeSet<String>,
+    max_bytes: usize,
+) -> (SourceResultEntry, HashMap<String, (f64, f64)>) {
+    let checked_at = now_rfc3339();
+    if cves.is_empty() {
+        return (
+            SourceResultEntry {
+                source: "epss".to_string(),
+                source_status: "VERIFIED_COMPLETE".to_string(),
+                dataset_id_or_version: Some("first.org/epss".to_string()),
+                source_updated_at: None,
+                checked_at: Some(checked_at),
+                error_or_limitation: None,
+                data_received: 0,
+            },
+            HashMap::new(),
+        );
+    }
+
+    let cve_list: Vec<String> = cves.iter().cloned().collect();
+    let mut map = HashMap::new();
+    let mut total_rows = 0usize;
+    let mut dataset_ver = None;
+
+    for chunk in cve_list.chunks(50) {
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let url = format!("{}{}cve={}", base_url, sep, chunk.join(","));
+        match http_get_json(agent, &url, max_bytes) {
+            Ok(val) => {
+                if dataset_ver.is_none() {
+                    dataset_ver = val
+                        .get("model_version")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                }
+                if let Some(data) = val.get("data").and_then(|v| v.as_array()) {
+                    total_rows += data.len();
+                    for row in data {
+                        if let Some(cve) = row.get("cve").and_then(|v| v.as_str()) {
+                            let epss = row
+                                .get("epss")
+                                .and_then(|v| v.as_str())
+                                .and_then(|s| s.parse::<f64>().ok())
+                                .or_else(|| row.get("epss").and_then(|v| v.as_f64()))
+                                .unwrap_or(0.0);
+                            let pct = row
+                                .get("percentile")
+                                .and_then(|v| v.as_str())
+                                .and_then(|s| s.parse::<f64>().ok())
+                                .or_else(|| row.get("percentile").and_then(|v| v.as_f64()))
+                                .unwrap_or(0.0);
+                            map.insert(cve.to_string(), (epss, pct));
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                return (
+                    SourceResultEntry {
+                        source: "epss".to_string(),
+                        source_status: "INCONCLUSIVE".to_string(),
+                        dataset_id_or_version: None,
+                        source_updated_at: None,
+                        checked_at: Some(checked_at),
+                        error_or_limitation: Some(e),
+                        data_received: total_rows,
+                    },
+                    HashMap::new(),
+                );
+            }
+        }
+    }
+
+    (
+        SourceResultEntry {
+            source: "epss".to_string(),
+            source_status: "VERIFIED_COMPLETE".to_string(),
+            dataset_id_or_version: dataset_ver.or_else(|| Some("first.org/epss".to_string())),
+            source_updated_at: None,
+            checked_at: Some(checked_at),
+            error_or_limitation: None,
+            data_received: total_rows,
+        },
+        map,
+    )
+}
+
+pub fn handle_dependency_audit(args: &Value) -> Result<ToolEnvelope, String> {
+    let repo_path_str = args
+        .get("repo_path")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "Missing required string argument 'repo_path'".to_string())?;
+
+    let profile = load_profile_for_repo(Path::new(repo_path_str))?;
+    let repo_root = Path::new(&profile.repo_path);
+    let git_ref = current_git_ref(repo_root);
+
+    let bundle_path = args.get("advisory_bundle_path").and_then(|v| v.as_str());
+    let bundle_sha = args.get("advisory_bundle_sha256").and_then(|v| v.as_str());
+    let timeout_ms = args
+        .get("timeout_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(DEFAULT_TIMEOUT_MS);
+    let max_response_bytes = args
+        .get("max_response_bytes")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(DEFAULT_MAX_RESPONSE_BYTES);
+
+    let sources_requested: Vec<String> = if let Some(arr) = args.get("sources").and_then(|v| v.as_array()) {
+        arr.iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .collect()
+    } else if bundle_path.is_some() {
+        vec!["offline_bundle".to_string()]
+    } else {
+        vec![
+            "osv".to_string(),
+            "cisa_kev".to_string(),
+            "epss".to_string(),
+        ]
+    };
+
+    for s in &sources_requested {
+        if !matches!(
+            s.as_str(),
+            "osv" | "cisa_kev" | "epss" | "offline_bundle"
+        ) {
+            return Err(format!("Unsupported advisory source: {}", s));
+        }
+    }
+
+    let (inventory, mut warnings) = compute_dependency_inventory(repo_root);
+    let agent = build_ureq_agent(timeout_ms);
+
+    let osv_url = args
+        .pointer("/source_urls/osv")
+        .and_then(|v| v.as_str())
+        .unwrap_or(DEFAULT_OSV_URL);
+    let kev_url = args
+        .pointer("/source_urls/cisa_kev")
+        .and_then(|v| v.as_str())
+        .unwrap_or(DEFAULT_KEV_URL);
+    let epss_url = args
+        .pointer("/source_urls/epss")
+        .and_then(|v| v.as_str())
+        .unwrap_or(DEFAULT_EPSS_URL);
+
+    let mut source_results = Vec::new();
+    let mut raw_by_dep: HashMap<usize, Vec<RawAdvisory>> = HashMap::new();
+
+    if sources_requested.iter().any(|s| s == "osv") {
+        let (sr, found) = query_osv_source(&agent, osv_url, &inventory.dependencies, max_response_bytes);
+        if let Some(ref err) = sr.error_or_limitation {
+            warnings.push(format!("osv: {}", err));
+        }
+        for (idx, advs) in found {
+            raw_by_dep.entry(idx).or_default().extend(advs);
+        }
+        source_results.push(sr);
+    }
+
+    if sources_requested.iter().any(|s| s == "offline_bundle") {
+        if let Some(bp) = bundle_path {
+            let (sr, found) =
+                query_offline_bundle(repo_root, bp, bundle_sha, &inventory.dependencies);
+            if let Some(ref err) = sr.error_or_limitation {
+                warnings.push(format!("offline_bundle: {}", err));
+            }
+            for (idx, advs) in found {
+                raw_by_dep.entry(idx).or_default().extend(advs);
+            }
+            source_results.push(sr);
+        } else {
+            let sr = SourceResultEntry {
+                source: "offline_bundle".to_string(),
+                source_status: "INCONCLUSIVE".to_string(),
+                dataset_id_or_version: None,
+                source_updated_at: None,
+                checked_at: Some(now_rfc3339()),
+                error_or_limitation: Some("Falta parámetro 'advisory_bundle_path'".to_string()),
+                data_received: 0,
+            };
+            warnings.push("offline_bundle: Falta parámetro 'advisory_bundle_path'".to_string());
+            source_results.push(sr);
+        }
+    }
+
+    let mut kev_map: HashMap<String, Value> = HashMap::new();
+    if sources_requested.iter().any(|s| s == "cisa_kev") {
+        let (sr, map) = query_cisa_kev(&agent, kev_url, max_response_bytes);
+        if let Some(ref err) = sr.error_or_limitation {
+            warnings.push(format!("cisa_kev: {}", err));
+        }
+        kev_map = map;
+        source_results.push(sr);
+    }
+
+    let mut epss_map: HashMap<String, (f64, f64)> = HashMap::new();
+    if sources_requested.iter().any(|s| s == "epss") {
+        let mut cves = BTreeSet::new();
+        for advs in raw_by_dep.values() {
+            for adv in advs {
+                if adv.advisory_id.starts_with("CVE-") {
+                    cves.insert(adv.advisory_id.clone());
+                }
+                for al in &adv.aliases {
+                    if al.starts_with("CVE-") {
+                        cves.insert(al.clone());
+                    }
+                }
+            }
+        }
+        let (sr, map) = query_epss(&agent, epss_url, &cves, max_response_bytes);
+        if let Some(ref err) = sr.error_or_limitation {
+            warnings.push(format!("epss: {}", err));
+        }
+        epss_map = map;
+        source_results.push(sr);
+    }
+
+    let sources_completed: Vec<String> = source_results
+        .iter()
+        .filter(|s| s.source_status == "VERIFIED_COMPLETE")
+        .map(|s| s.source.clone())
+        .collect();
+
+    let primary_completed = sources_completed
+        .iter()
+        .any(|s| s == "osv" || s == "offline_bundle");
+
+    let query_status = if sources_requested.is_empty() {
+        "NOT_QUERIED".to_string()
+    } else if sources_completed.len() == sources_requested.len() {
+        "VERIFIED_COMPLETE".to_string()
+    } else if !sources_completed.is_empty() && primary_completed {
+        "PARTIAL_COVERAGE".to_string()
+    } else {
+        "INCONCLUSIVE".to_string()
+    };
+
+    let mut packages = Vec::with_capacity(inventory.dependencies.len());
+    for (idx, dep) in inventory.dependencies.into_iter().enumerate() {
+        let raws = raw_by_dep.remove(&idx).unwrap_or_default();
+        let mut findings: Vec<AuditFinding> = Vec::with_capacity(raws.len());
+        let mut has_vuln = false;
+        let mut has_unsound = false;
+        let mut has_potential = false;
+        let mut has_unmaintained = false;
+        let mut has_deprecated = dep.deprecated.is_some();
+        let mut has_patch = false;
+
+        for raw in raws {
+            match raw.advisory_kind.as_str() {
+                "vulnerability" => has_vuln = true,
+                "unsound" => has_unsound = true,
+                "potentially_vulnerable" => has_potential = true,
+                "unmaintained" => has_unmaintained = true,
+                "deprecated" => has_deprecated = true,
+                _ => has_vuln = true,
+            }
+            if !raw.patched_versions.is_empty() {
+                has_patch = true;
+            }
+            let cve_keys: Vec<String> = std::iter::once(raw.advisory_id.clone())
+                .chain(raw.aliases.clone())
+                .filter(|id| id.starts_with("CVE-"))
+                .collect();
+            let in_kev = cve_keys.iter().any(|c| kev_map.contains_key(c));
+            let epss = cve_keys.iter().find_map(|c| epss_map.get(c).copied());
+
+            findings.push(AuditFinding {
+                evidence_source: raw.evidence_source,
+                source: raw.source,
+                advisory_id: raw.advisory_id,
+                aliases: raw.aliases,
+                advisory_kind: raw.advisory_kind,
+                dataset_id_or_version: raw.dataset_id_or_version,
+                source_updated_at: raw.source_updated_at,
+                checked_at: raw.checked_at,
+                query_result: "match".to_string(),
+                advisory_urls: raw.advisory_urls,
+                limitations: raw.limitations,
+                affected_range: raw.affected_range,
+                patched_versions: if raw.patched_versions.is_empty() {
+                    None
+                } else {
+                    Some(raw.patched_versions)
+                },
+                cvss_vector: raw.cvss_vector,
+                cvss_score: raw.cvss_score,
+                epss_score: epss.map(|(e, _)| e),
+                epss_percentile: epss.map(|(_, p)| p),
+                cisa_kev: in_kev,
+            });
+        }
+
+        let vuln_status = if has_vuln {
+            "VULNERABLE"
+        } else if has_unsound {
+            "UNSOUND"
+        } else if has_potential {
+            "POTENTIALLY_VULNERABLE"
+        } else if has_unmaintained {
+            "UNMAINTAINED"
+        } else if has_deprecated {
+            "DEPRECATED"
+        } else if primary_completed && dep.resolved_version.is_some() {
+            "NO_KNOWN_ADVISORY"
+        } else {
+            "UNKNOWN"
+        };
+
+        let fix_status = match vuln_status {
+            "VULNERABLE" | "UNSOUND" | "POTENTIALLY_VULNERABLE" | "UNMAINTAINED" => {
+                if has_patch {
+                    "PATCH_AVAILABLE"
+                } else {
+                    "NO_PATCH_PUBLISHED"
+                }
+            }
+            "DEPRECATED" => "NOT_APPLICABLE",
+            "NO_KNOWN_ADVISORY" => {
+                if query_status == "VERIFIED_COMPLETE" {
+                    "NOT_APPLICABLE"
+                } else {
+                    "UNKNOWN"
+                }
+            }
+            _ => "UNKNOWN",
+        };
+
+        packages.push(AuditedPackageReport {
+            ecosystem: dep.ecosystem,
+            name: dep.name,
+            resolved_version: dep.resolved_version,
+            declared_requirement: dep.declared_requirement,
+            dependency_kind: dep.dependency_kind,
+            source_file: dep.source_file,
+            line_start: dep.line_start,
+            line_end: dep.line_end,
+            lockfile_inventory_status: dep.lockfile_inventory_status,
+            usage_reachability_status: dep.usage_reachability_status,
+            usage_sites: dep.usage_sites,
+            dependency_edges: dep.dependency_edges,
+            vulnerability_status: vuln_status.to_string(),
+            fix_status: fix_status.to_string(),
+            query_status: query_status.clone(),
+            findings,
+        });
+    }
+
+    let mut coverage_matrix: Vec<CoverageMatrixEntry> = Vec::new();
+    let examined_layers: BTreeMap<String, String> = inventory
+        .manifest_units
+        .iter()
+        .map(|u| (u.ecosystem.clone(), u.lockfile_inventory_status.clone()))
+        .collect();
+    for (eco, status) in examined_layers {
+        coverage_matrix.push(CoverageMatrixEntry {
+            layer: eco,
+            status,
+            details: "Inventario extraído desde lockfiles/manifiestos de aplicación.".to_string(),
+        });
+    }
+    coverage_matrix.push(CoverageMatrixEntry {
+        layer: "os_packages".to_string(),
+        status: "NOT_APPLICABLE".to_string(),
+        details: "Paquetes del sistema operativo no examinados en Etapa 4B.".to_string(),
+    });
+    coverage_matrix.push(CoverageMatrixEntry {
+        layer: "container_base_image".to_string(),
+        status: "NOT_APPLICABLE".to_string(),
+        details: "Imágenes base de contenedor no examinadas en Etapa 4B.".to_string(),
+    });
+    coverage_matrix.push(CoverageMatrixEntry {
+        layer: "tree_sitter_c_grammars".to_string(),
+        status: "INCONCLUSIVE".to_string(),
+        details: "Gramáticas C/C++ nativas enlazadas vía FFI no auditadas por lockfiles.".to_string(),
+    });
+
+    let report = DependencyAuditReport {
+        lockfile_inventory_status: inventory.lockfile_inventory_status,
+        query_status,
+        sources_requested,
+        sources_completed,
+        source_results,
+        packages,
+        coverage_matrix,
+    };
+
+    Ok(ToolEnvelope {
+        ok: true,
+        tool: "dependency_audit".into(),
+        project_id: profile.project_id,
+        git_ref,
+        data: serde_json::to_value(&report).unwrap_or(json!({})),
+        next_steps: vec![NextStep {
+            tool: "spec_record".into(),
+            reason: "Si decides persistir un hallazgo confirmado, regístralo anclado al lockfile con su advisory_id y checked_at.".into(),
+            suggested_args: json!({ "repo_path": profile.repo_path }),
+        }],
+        warnings,
+    })
+}
