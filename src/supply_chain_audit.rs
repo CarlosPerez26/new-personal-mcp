@@ -1,4 +1,4 @@
-use crate::git_util::{current_git_ref, sha256_file};
+use crate::git_util::{current_git_ref, sha256_bytes};
 use crate::models::{NextStep, ToolEnvelope};
 use crate::profile::load_profile_for_repo;
 use crate::supply_chain::{compute_dependency_inventory, DependencyEntry};
@@ -11,7 +11,9 @@ use std::path::Path;
 use std::time::Duration;
 
 const DEFAULT_TIMEOUT_MS: u64 = 10_000;
+const MAX_TIMEOUT_MS: u64 = 60_000;
 const DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RESPONSE_BYTES_CAP: usize = 64 * 1024 * 1024;
 const DEFAULT_OSV_URL: &str = "https://api.osv.dev";
 const DEFAULT_KEV_URL: &str =
     "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json";
@@ -111,7 +113,10 @@ fn read_bounded_json(
     resp: ureq::http::Response<ureq::Body>,
     max_bytes: usize,
 ) -> Result<Value, String> {
-    let mut reader = resp.into_body().into_reader().take(max_bytes as u64 + 1);
+    let mut reader = resp
+        .into_body()
+        .into_reader()
+        .take((max_bytes as u64).saturating_add(1));
     let mut buf = Vec::new();
     reader
         .read_to_end(&mut buf)
@@ -223,6 +228,7 @@ fn parse_osv_vuln_detail(
 
     let mut patched_versions = Vec::new();
     let mut ranges_desc = Vec::new();
+    let mut has_affected_range_info = false;
     if let Some(affected) = vuln.get("affected").and_then(|v| v.as_array()) {
         for aff in affected {
             let aff_pkg = aff
@@ -239,6 +245,9 @@ fn parse_osv_vuln_detail(
                 continue;
             }
             if let Some(ranges) = aff.get("ranges").and_then(|v| v.as_array()) {
+                if !ranges.is_empty() {
+                    has_affected_range_info = true;
+                }
                 for r in ranges {
                     if let Some(events) = r.get("events").and_then(|v| v.as_array()) {
                         let mut intro: Option<String> = None;
@@ -297,7 +306,7 @@ fn parse_osv_vuln_detail(
         patched_versions,
         cvss_vector,
         cvss_score: None,
-        patch_info_unknown: detail_failed,
+        patch_info_unknown: detail_failed || !has_affected_range_info,
     }
 }
 
@@ -375,7 +384,25 @@ fn query_osv_source(
         );
     };
 
-    let cardinality_mismatch = results.len() != query_indices.len();
+    if results.len() != query_indices.len() {
+        return (
+            SourceResultEntry {
+                source: "osv".to_string(),
+                source_status: "INCONCLUSIVE".to_string(),
+                dataset_id_or_version: Some("osv.dev/v1".to_string()),
+                source_updated_at: None,
+                checked_at: Some(checked_at),
+                error_or_limitation: Some(format!(
+                    "Cardinalidad OSV inconsistente: {} consultas enviadas, {} resultados recibidos; asociaciones posicionales descartadas",
+                    query_indices.len(),
+                    results.len()
+                )),
+                data_received: 0,
+            },
+            HashMap::new(),
+        );
+    }
+
     let mut vuln_cache: HashMap<String, Result<Value, String>> = HashMap::new();
     let mut advisories_by_dep: HashMap<usize, Vec<RawAdvisory>> = HashMap::new();
     let mut total_vulns = 0usize;
@@ -427,25 +454,16 @@ fn query_osv_source(
         }
     }
 
-    let mut errs = Vec::new();
-    if cardinality_mismatch {
-        errs.push(format!(
-            "Cardinalidad OSV inconsistente: {} consultas enviadas, {} resultados recibidos",
-            query_indices.len(),
-            results.len()
-        ));
-    }
-    if !detail_failures.is_empty() {
-        errs.push(format!(
-            "Fallos al obtener detalle de advisories: {}",
-            detail_failures.join("; ")
-        ));
-    }
-
-    let status = if errs.is_empty() {
-        "VERIFIED_COMPLETE".to_string()
+    let (status, err) = if detail_failures.is_empty() {
+        ("VERIFIED_COMPLETE".to_string(), None)
     } else {
-        "INCONCLUSIVE".to_string()
+        (
+            "INCONCLUSIVE".to_string(),
+            Some(format!(
+                "Fallos al obtener detalle de advisories: {}",
+                detail_failures.join("; ")
+            )),
+        )
     };
 
     (
@@ -455,11 +473,7 @@ fn query_osv_source(
             dataset_id_or_version: Some("osv.dev/v1".to_string()),
             source_updated_at: None,
             checked_at: Some(checked_at),
-            error_or_limitation: if errs.is_empty() {
-                None
-            } else {
-                Some(errs.join(" | "))
-            },
+            error_or_limitation: err,
             data_received: total_vulns,
         },
         advisories_by_dep,
@@ -565,28 +579,8 @@ fn query_offline_bundle(
         );
     }
 
-    if let Ok(meta) = fs::metadata(&canon_bundle) {
-        if meta.len() > max_bytes as u64 {
-            return (
-                SourceResultEntry {
-                    source: "offline_bundle".to_string(),
-                    source_status: "INCONCLUSIVE".to_string(),
-                    dataset_id_or_version: None,
-                    source_updated_at: None,
-                    checked_at: Some(checked_at),
-                    error_or_limitation: Some(format!(
-                        "Bundle offline excede límite máximo de {} bytes",
-                        max_bytes
-                    )),
-                    data_received: 0,
-                },
-                HashMap::new(),
-            );
-        }
-    }
-
-    let actual_sha = match sha256_file(&canon_bundle) {
-        Ok(s) => s,
+    let file = match fs::File::open(&canon_bundle) {
+        Ok(f) => f,
         Err(e) => {
             return (
                 SourceResultEntry {
@@ -596,7 +590,7 @@ fn query_offline_bundle(
                     source_updated_at: None,
                     checked_at: Some(checked_at),
                     error_or_limitation: Some(format!(
-                        "No se pudo calcular SHA-256 de '{}': {}",
+                        "No se pudo abrir '{}': {}",
                         norm, e
                     )),
                     data_received: 0,
@@ -606,6 +600,44 @@ fn query_offline_bundle(
         }
     };
 
+    let mut bytes = Vec::new();
+    if let Err(e) = file
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+    {
+        return (
+            SourceResultEntry {
+                source: "offline_bundle".to_string(),
+                source_status: "INCONCLUSIVE".to_string(),
+                dataset_id_or_version: None,
+                source_updated_at: None,
+                checked_at: Some(checked_at),
+                error_or_limitation: Some(format!("Error leyendo bundle: {}", e)),
+                data_received: 0,
+            },
+            HashMap::new(),
+        );
+    }
+
+    if bytes.len() > max_bytes {
+        return (
+            SourceResultEntry {
+                source: "offline_bundle".to_string(),
+                source_status: "INCONCLUSIVE".to_string(),
+                dataset_id_or_version: None,
+                source_updated_at: None,
+                checked_at: Some(checked_at),
+                error_or_limitation: Some(format!(
+                    "Bundle offline excede límite máximo de {} bytes",
+                    max_bytes
+                )),
+                data_received: 0,
+            },
+            HashMap::new(),
+        );
+    }
+
+    let actual_sha = sha256_bytes(&bytes);
     if !exp_sha.eq_ignore_ascii_case(&actual_sha) {
         return (
             SourceResultEntry {
@@ -624,25 +656,7 @@ fn query_offline_bundle(
         );
     }
 
-    let text = match fs::read_to_string(&canon_bundle) {
-        Ok(t) => t,
-        Err(e) => {
-            return (
-                SourceResultEntry {
-                    source: "offline_bundle".to_string(),
-                    source_status: "INCONCLUSIVE".to_string(),
-                    dataset_id_or_version: Some(format!("sha256:{}", actual_sha)),
-                    source_updated_at: None,
-                    checked_at: Some(checked_at),
-                    error_or_limitation: Some(format!("Error leyendo bundle: {}", e)),
-                    data_received: 0,
-                },
-                HashMap::new(),
-            );
-        }
-    };
-
-    let val: Value = match serde_json::from_str(&text) {
+    let val: Value = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
         Err(e) => {
             return (
@@ -688,31 +702,208 @@ fn query_offline_bundle(
         .map(|s| s.to_string());
 
     let mut out: HashMap<usize, Vec<RawAdvisory>> = HashMap::new();
-    for adv in advisories {
-        let eco = adv.get("ecosystem").and_then(|v| v.as_str()).unwrap_or("");
-        let pkg = adv.get("package").and_then(|v| v.as_str()).unwrap_or("");
-        let affected_versions: Vec<&str> = adv
-            .get("affected_versions")
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
-            .unwrap_or_default();
-        let adv_id = adv
+    for (adv_idx, adv) in advisories.iter().enumerate() {
+        let Some(eco) = adv
+            .get("ecosystem")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return (
+                SourceResultEntry {
+                    source: "offline_bundle".to_string(),
+                    source_status: "INCONCLUSIVE".to_string(),
+                    dataset_id_or_version: Some(dataset_id),
+                    source_updated_at,
+                    checked_at: Some(checked_at),
+                    error_or_limitation: Some(format!(
+                        "Bundle offline inválido en advisories[{}]: falta 'ecosystem' string no vacío",
+                        adv_idx
+                    )),
+                    data_received: 0,
+                },
+                HashMap::new(),
+            );
+        };
+        let Some(pkg) = adv
+            .get("package")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return (
+                SourceResultEntry {
+                    source: "offline_bundle".to_string(),
+                    source_status: "INCONCLUSIVE".to_string(),
+                    dataset_id_or_version: Some(dataset_id),
+                    source_updated_at,
+                    checked_at: Some(checked_at),
+                    error_or_limitation: Some(format!(
+                        "Bundle offline inválido en advisories[{}]: falta 'package' string no vacío",
+                        adv_idx
+                    )),
+                    data_received: 0,
+                },
+                HashMap::new(),
+            );
+        };
+        let Some(aff_arr) = adv.get("affected_versions").and_then(|v| v.as_array()) else {
+            return (
+                SourceResultEntry {
+                    source: "offline_bundle".to_string(),
+                    source_status: "INCONCLUSIVE".to_string(),
+                    dataset_id_or_version: Some(dataset_id),
+                    source_updated_at,
+                    checked_at: Some(checked_at),
+                    error_or_limitation: Some(format!(
+                        "Bundle offline inválido en advisories[{}]: falta arreglo 'affected_versions'",
+                        adv_idx
+                    )),
+                    data_received: 0,
+                },
+                HashMap::new(),
+            );
+        };
+        let mut affected_versions = Vec::with_capacity(aff_arr.len());
+        for av in aff_arr {
+            let Some(avs) = av.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return (
+                    SourceResultEntry {
+                        source: "offline_bundle".to_string(),
+                        source_status: "INCONCLUSIVE".to_string(),
+                        dataset_id_or_version: Some(dataset_id),
+                        source_updated_at,
+                        checked_at: Some(checked_at),
+                        error_or_limitation: Some(format!(
+                            "Bundle offline inválido en advisories[{}]: 'affected_versions' contiene elemento inválido",
+                            adv_idx
+                        )),
+                        data_received: 0,
+                    },
+                    HashMap::new(),
+                );
+            };
+            affected_versions.push(avs);
+        }
+        if affected_versions.is_empty() {
+            return (
+                SourceResultEntry {
+                    source: "offline_bundle".to_string(),
+                    source_status: "INCONCLUSIVE".to_string(),
+                    dataset_id_or_version: Some(dataset_id),
+                    source_updated_at,
+                    checked_at: Some(checked_at),
+                    error_or_limitation: Some(format!(
+                        "Bundle offline inválido en advisories[{}]: 'affected_versions' no puede estar vacío",
+                        adv_idx
+                    )),
+                    data_received: 0,
+                },
+                HashMap::new(),
+            );
+        }
+        let Some(adv_id) = adv
             .get("advisory_id")
             .and_then(|v| v.as_str())
-            .unwrap_or("BUNDLE-UNKNOWN")
-            .to_string();
-        let adv_kind = adv
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+        else {
+            return (
+                SourceResultEntry {
+                    source: "offline_bundle".to_string(),
+                    source_status: "INCONCLUSIVE".to_string(),
+                    dataset_id_or_version: Some(dataset_id),
+                    source_updated_at,
+                    checked_at: Some(checked_at),
+                    error_or_limitation: Some(format!(
+                        "Bundle offline inválido en advisories[{}]: falta 'advisory_id' string no vacío",
+                        adv_idx
+                    )),
+                    data_received: 0,
+                },
+                HashMap::new(),
+            );
+        };
+        let Some(adv_kind) = adv
             .get("advisory_kind")
             .and_then(|v| v.as_str())
-            .unwrap_or("vulnerability")
-            .to_string();
+            .filter(|k| {
+                matches!(
+                    *k,
+                    "vulnerability"
+                        | "unsound"
+                        | "potentially_vulnerable"
+                        | "unmaintained"
+                        | "deprecated"
+                )
+            })
+            .map(|s| s.to_string())
+        else {
+            return (
+                SourceResultEntry {
+                    source: "offline_bundle".to_string(),
+                    source_status: "INCONCLUSIVE".to_string(),
+                    dataset_id_or_version: Some(dataset_id),
+                    source_updated_at,
+                    checked_at: Some(checked_at),
+                    error_or_limitation: Some(format!(
+                        "Bundle offline inválido en advisories[{}]: 'advisory_kind' ausente o no permitido",
+                        adv_idx
+                    )),
+                    data_received: 0,
+                },
+                HashMap::new(),
+            );
+        };
+
+        let (patched_versions, patch_info_unknown) = match adv.get("patched_versions") {
+            None | Some(Value::Null) => (Vec::new(), true),
+            Some(Value::Array(arr)) => {
+                let mut pv = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                        return (
+                            SourceResultEntry {
+                                source: "offline_bundle".to_string(),
+                                source_status: "INCONCLUSIVE".to_string(),
+                                dataset_id_or_version: Some(dataset_id),
+                                source_updated_at,
+                                checked_at: Some(checked_at),
+                                error_or_limitation: Some(format!(
+                                    "Bundle offline inválido en advisories[{}]: 'patched_versions' contiene elemento inválido",
+                                    adv_idx
+                                )),
+                                data_received: 0,
+                            },
+                            HashMap::new(),
+                        );
+                    };
+                    pv.push(s.to_string());
+                }
+                (pv, false)
+            }
+            Some(_) => {
+                return (
+                    SourceResultEntry {
+                        source: "offline_bundle".to_string(),
+                        source_status: "INCONCLUSIVE".to_string(),
+                        dataset_id_or_version: Some(dataset_id),
+                        source_updated_at,
+                        checked_at: Some(checked_at),
+                        error_or_limitation: Some(format!(
+                            "Bundle offline inválido en advisories[{}]: 'patched_versions' debe ser arreglo",
+                            adv_idx
+                        )),
+                        data_received: 0,
+                    },
+                    HashMap::new(),
+                );
+            }
+        };
+
         let aliases: Vec<String> = adv
             .get("aliases")
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
-            .unwrap_or_default();
-        let patched_versions: Vec<String> = adv
-            .get("patched_versions")
             .and_then(|v| v.as_array())
             .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
             .unwrap_or_default();
@@ -728,7 +919,7 @@ fn query_offline_bundle(
             };
             if d.ecosystem.eq_ignore_ascii_case(eco)
                 && d.name == pkg
-                && affected_versions.iter().any(|v| v == rver)
+                && affected_versions.iter().any(|v| *v == rver.as_str())
             {
                 out.entry(idx).or_default().push(RawAdvisory {
                     evidence_source: "offline_bundle".to_string(),
@@ -745,7 +936,7 @@ fn query_offline_bundle(
                     patched_versions: patched_versions.clone(),
                     cvss_vector: None,
                     cvss_score: None,
-                    patch_info_unknown: false,
+                    patch_info_unknown,
                 });
             }
         }
@@ -857,10 +1048,16 @@ fn query_cisa_kev(
     }
 }
 
-fn parse_optional_f64(val: Option<&Value>) -> Option<f64> {
-    let v = val?;
-    v.as_f64()
+fn parse_unit_interval_f64(val: Option<&Value>) -> Result<f64, String> {
+    let v = val.ok_or_else(|| "campo numérico ausente".to_string())?;
+    let num = v
+        .as_f64()
         .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        .ok_or_else(|| format!("valor numérico inválido: {}", v))?;
+    if !num.is_finite() || !(0.0..=1.0).contains(&num) {
+        return Err(format!("valor EPSS fuera de rango [0.0, 1.0]: {}", num));
+    }
+    Ok(num)
 }
 
 type EpssScorePair = (Option<f64>, Option<f64>);
@@ -923,11 +1120,68 @@ fn query_epss(
                 }
                 total_rows += data.len();
                 for row in data {
-                    if let Some(cve) = row.get("cve").and_then(|v| v.as_str()) {
-                        let epss = parse_optional_f64(row.get("epss"));
-                        let pct = parse_optional_f64(row.get("percentile"));
-                        map.insert(cve.to_string(), (epss, pct));
-                    }
+                    let Some(cve) = row
+                        .get("cve")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        return (
+                            SourceResultEntry {
+                                source: "epss".to_string(),
+                                source_status: "INCONCLUSIVE".to_string(),
+                                dataset_id_or_version: dataset_ver,
+                                source_updated_at: None,
+                                checked_at: Some(checked_at),
+                                error_or_limitation: Some(
+                                    "Respuesta EPSS contiene fila sin 'cve' válido".to_string(),
+                                ),
+                                data_received: total_rows,
+                            },
+                            map,
+                        );
+                    };
+                    let epss = match parse_unit_interval_f64(row.get("epss")) {
+                        Ok(n) => n,
+                        Err(err) => {
+                            return (
+                                SourceResultEntry {
+                                    source: "epss".to_string(),
+                                    source_status: "INCONCLUSIVE".to_string(),
+                                    dataset_id_or_version: dataset_ver,
+                                    source_updated_at: None,
+                                    checked_at: Some(checked_at),
+                                    error_or_limitation: Some(format!(
+                                        "EPSS inválido para {}: {}",
+                                        cve, err
+                                    )),
+                                    data_received: total_rows,
+                                },
+                                map,
+                            );
+                        }
+                    };
+                    let pct = match parse_unit_interval_f64(row.get("percentile")) {
+                        Ok(n) => n,
+                        Err(err) => {
+                            return (
+                                SourceResultEntry {
+                                    source: "epss".to_string(),
+                                    source_status: "INCONCLUSIVE".to_string(),
+                                    dataset_id_or_version: dataset_ver,
+                                    source_updated_at: None,
+                                    checked_at: Some(checked_at),
+                                    error_or_limitation: Some(format!(
+                                        "Percentile EPSS inválido para {}: {}",
+                                        cve, err
+                                    )),
+                                    data_received: total_rows,
+                                },
+                                map,
+                            );
+                        }
+                    };
+                    map.insert(cve.to_string(), (Some(epss), Some(pct)));
                 }
             }
             Err(e) => {
@@ -1005,12 +1259,14 @@ fn run_dependency_audit(
     let timeout_ms = args
         .get("timeout_ms")
         .and_then(|v| v.as_u64())
-        .unwrap_or(DEFAULT_TIMEOUT_MS);
+        .unwrap_or(DEFAULT_TIMEOUT_MS)
+        .clamp(1, MAX_TIMEOUT_MS);
     let max_response_bytes = args
         .get("max_response_bytes")
         .and_then(|v| v.as_u64())
-        .map(|n| n as usize)
-        .unwrap_or(DEFAULT_MAX_RESPONSE_BYTES);
+        .map(|n| n.min(MAX_RESPONSE_BYTES_CAP as u64) as usize)
+        .unwrap_or(DEFAULT_MAX_RESPONSE_BYTES)
+        .clamp(1024, MAX_RESPONSE_BYTES_CAP);
 
     let sources_requested: Vec<String> = if let Some(raw_sources) = args.get("sources") {
         let Some(arr) = raw_sources.as_array() else {
@@ -1046,7 +1302,7 @@ fn run_dependency_audit(
     let (inventory, mut warnings) = compute_dependency_inventory(repo_root);
     let agent = build_ureq_agent(timeout_ms);
 
-    let mut source_results = Vec::new();
+    let mut source_results_map: BTreeMap<String, SourceResultEntry> = BTreeMap::new();
     let mut raw_by_dep: HashMap<usize, Vec<RawAdvisory>> = HashMap::new();
 
     if sources_requested.iter().any(|s| s == "osv") {
@@ -1058,7 +1314,7 @@ fn run_dependency_audit(
         for (idx, advs) in found {
             raw_by_dep.entry(idx).or_default().extend(advs);
         }
-        source_results.push(sr);
+        source_results_map.insert("osv".to_string(), sr);
     }
 
     if sources_requested.iter().any(|s| s == "offline_bundle") {
@@ -1076,7 +1332,7 @@ fn run_dependency_audit(
             for (idx, advs) in found {
                 raw_by_dep.entry(idx).or_default().extend(advs);
             }
-            source_results.push(sr);
+            source_results_map.insert("offline_bundle".to_string(), sr);
         } else {
             let sr = SourceResultEntry {
                 source: "offline_bundle".to_string(),
@@ -1088,7 +1344,7 @@ fn run_dependency_audit(
                 data_received: 0,
             };
             warnings.push("offline_bundle: Falta parámetro 'advisory_bundle_path'".to_string());
-            source_results.push(sr);
+            source_results_map.insert("offline_bundle".to_string(), sr);
         }
     }
 
@@ -1099,7 +1355,7 @@ fn run_dependency_audit(
             warnings.push(format!("cisa_kev: {}", err));
         }
         kev_map = map;
-        source_results.push(sr);
+        source_results_map.insert("cisa_kev".to_string(), sr);
     }
 
     let mut epss_map: HashMap<String, (Option<f64>, Option<f64>)> = HashMap::new();
@@ -1122,7 +1378,24 @@ fn run_dependency_audit(
             warnings.push(format!("epss: {}", err));
         }
         epss_map = map;
-        source_results.push(sr);
+        source_results_map.insert("epss".to_string(), sr);
+    }
+
+    let mut source_results = Vec::with_capacity(4);
+    for src_name in ["osv", "cisa_kev", "epss", "offline_bundle"] {
+        if let Some(entry) = source_results_map.remove(src_name) {
+            source_results.push(entry);
+        } else {
+            source_results.push(SourceResultEntry {
+                source: src_name.to_string(),
+                source_status: "NOT_QUERIED".to_string(),
+                dataset_id_or_version: None,
+                source_updated_at: None,
+                checked_at: None,
+                error_or_limitation: None,
+                data_received: 0,
+            });
+        }
     }
 
     let sources_completed: Vec<String> = source_results
