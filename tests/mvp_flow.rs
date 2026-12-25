@@ -9018,6 +9018,68 @@ fn c2_h3_precedence_file_exclusion_vs_homonymous_dir_and_parent_dir() {
     assert_eq!(inv.data["lockfile_inventory_status"], "pinned_in_lockfile");
 }
 
+#[test]
+fn c2_a_lockfile_protected_against_wildcard_globs_in_supply_chain() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nserde = \"1.0\"\n").unwrap();
+    fs::write(repo.join("Cargo.lock"), "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"serde\"]\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.200\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n").unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({
+        "repo_path": repo_str,
+        "exclude_globs": [".git", "target", ".personal-mcp", "Cargo.*", "**/Cargo.lock", "*.lock"]
+    })).unwrap();
+
+    let scan = dispatch_tool("panoramic_scan", &json!({ "repo_path": repo_str })).unwrap();
+    let scan_paths: Vec<&str> = scan.data["files"].as_array().unwrap().iter().filter_map(|f| f["path"].as_str()).collect();
+    assert!(!scan_paths.contains(&"Cargo.lock"), "panoramic_scan must omit Cargo.lock under wildcard");
+
+    let inv = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+    assert_eq!(
+        inv.data["lockfile_inventory_status"], "pinned_in_lockfile",
+        "dependency_inventory must still read protected Cargo.lock even when matched by Cargo.* or **/Cargo.lock: {}",
+        inv.data
+    );
+}
+
+#[test]
+fn c2_b_coherent_scope_across_panoramic_manifests_and_4a_imports() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join("vendor/legacy/src")).unwrap();
+
+    fs::write(repo.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nserde = \"1.0\"\n").unwrap();
+    fs::write(repo.join("Cargo.lock"), "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"serde\"]\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.200\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n").unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn root_only() {}\n").unwrap();
+    fs::write(repo.join("vendor/legacy/Cargo.toml"), "[package]\nname = \"legacy\"\nversion = \"0.1.0\"\n").unwrap();
+    fs::write(repo.join("vendor/legacy/src/lib.rs"), "use serde::Serialize;\npub fn legacy_uses_serde() {}\n").unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({
+        "repo_path": repo_str,
+        "exclude_globs": [".git", "target", ".personal-mcp", "Cargo.lock", "vendor/legacy"]
+    })).unwrap();
+
+    let scan = dispatch_tool("panoramic_scan", &json!({ "repo_path": repo_str })).unwrap();
+    let scan_paths: Vec<&str> = scan.data["files"].as_array().unwrap().iter().filter_map(|f| f["path"].as_str()).collect();
+    assert!(!scan_paths.iter().any(|p| p.starts_with("vendor/legacy")));
+
+    let inv = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+    let unit_files: Vec<&str> = inv.data["manifest_units"].as_array().unwrap().iter().filter_map(|u| u["manifest_file"].as_str()).collect();
+    assert_eq!(unit_files, vec!["Cargo.toml"], "vendor/legacy manifest must be excluded");
+
+    let serde_dep = inv.data["dependencies"].as_array().unwrap().iter().find(|d| d["name"] == "serde").unwrap();
+    assert_eq!(
+        serde_dep["usage_reachability_status"], "no_static_import_observed",
+        "collect_source_imports must also exclude vendor/legacy/src/lib.rs: {}",
+        serde_dep
+    );
+}
+
 
 
 

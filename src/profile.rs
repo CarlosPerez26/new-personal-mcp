@@ -389,12 +389,37 @@ impl ScopePolicy {
         if op == ScanOperation::SupplyChainManifests
             && PROTECTED_SUPPLY_CHAIN_FILES.contains(&file_name)
         {
-            if rel_clean
+            let parent_dir = Path::new(&rel_clean)
+                .parent()
+                .and_then(|p| p.to_str())
+                .unwrap_or("");
+            if parent_dir.is_empty() {
+                return false;
+            }
+            if parent_dir
                 .split('/')
                 .any(|seg| ALWAYS_EXCLUDED_DIRS.contains(&seg))
             {
                 return true;
             }
+            for pat in &self.custom_patterns {
+                if Self::has_glob_meta(pat) {
+                    if crate::git_util::glob_matches(pat, parent_dir)
+                        || pat
+                            .strip_suffix("/**")
+                            .is_some_and(|prefix| crate::git_util::glob_matches(prefix, parent_dir))
+                    {
+                        return true;
+                    }
+                } else if pat.contains('/') {
+                    if parent_dir == *pat || parent_dir.starts_with(&format!("{}/", pat)) {
+                        return true;
+                    }
+                } else if parent_dir.split('/').any(|seg| seg == pat) {
+                    return true;
+                }
+            }
+            return false;
         } else {
             if rel_clean
                 .split('/')

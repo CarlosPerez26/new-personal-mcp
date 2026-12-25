@@ -1072,6 +1072,23 @@ fn handle_twin_sync(args: &Value) -> Result<ToolEnvelope, String> {
     })
 }
 
+fn filter_fallback_seed_files(
+    profile: &crate::models::ProjectProfile,
+    mut seed_vec: Vec<String>,
+    max_scan_files: usize,
+) -> (Vec<String>, bool, usize) {
+    let policy = crate::profile::ScopePolicy::from_profile(profile);
+    seed_vec.retain(|sf| !policy.should_omit_file(sf, crate::profile::ScanOperation::AstIndex));
+    let mut ast_scan_truncated = false;
+    let mut ast_files_omitted = 0;
+    if seed_vec.len() > max_scan_files {
+        ast_scan_truncated = true;
+        ast_files_omitted = seed_vec.len() - max_scan_files;
+        seed_vec.truncate(max_scan_files);
+    }
+    (seed_vec, ast_scan_truncated, ast_files_omitted)
+}
+
 fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
     use std::collections::{BTreeMap, HashSet, VecDeque};
 
@@ -1194,31 +1211,18 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
     // Build bounded cross-file AST index (seed_files first + AST-supported repo files up to max_scan_files)
     let mut seed_vec: Vec<String> = seed_files.iter().cloned().collect();
     seed_vec.sort();
-    let mut ast_scan_truncated = false;
-    let mut ast_files_omitted: usize = 0;
     let mut scan_warnings: Vec<String> = Vec::new();
-    let scan_files: Vec<String> =
+    let (scan_files, ast_scan_truncated, ast_files_omitted): (Vec<String>, bool, usize) =
         match crate::scanner::enumerate_ast_candidates(&profile, &seed_vec, max_scan_files) {
             Ok(enum_res) => {
-                ast_scan_truncated = enum_res.truncated;
-                ast_files_omitted = enum_res.omitted_ast;
                 for u in enum_res.unresolved {
                     scan_warnings.push(format!("Incidencia en enumeración AST: {}", u));
                 }
-                enum_res.files
+                (enum_res.files, enum_res.truncated, enum_res.omitted_ast)
             }
             Err(e) => {
                 scan_warnings.push(format!("Error al enumerar archivos AST del repositorio: {}", e));
-                let policy = crate::profile::ScopePolicy::from_profile(&profile);
-                seed_vec.retain(|sf| {
-                    !policy.should_omit_file(sf, crate::profile::ScanOperation::AstIndex)
-                });
-                if seed_vec.len() > max_scan_files {
-                    ast_scan_truncated = true;
-                    ast_files_omitted = seed_vec.len() - max_scan_files;
-                    seed_vec.truncate(max_scan_files);
-                }
-                seed_vec
+                filter_fallback_seed_files(&profile, seed_vec, max_scan_files)
             }
         };
     let ast_files_scanned = scan_files.len();
@@ -2060,6 +2064,38 @@ mod ast_cache_tests {
         let rep2 = extract_file_blocks_cached(dir.path(), "src/mod.ts").unwrap();
         assert_eq!(rep2.file_sha256, sha256_bytes(v2));
         assert_eq!(rep2.blocks[0].symbol, "v2");
+    }
+
+    #[test]
+    fn c2_c_expand_context_fallback_filters_excluded_seeds() {
+        let profile = crate::models::ProjectProfile {
+            project_id: "p".into(),
+            repo_path: "/tmp/nonexistent".into(),
+            storage_mode: StorageMode::InRepo,
+            storage_dir: "/tmp/nonexistent/.personal-mcp".into(),
+            db_path: "/tmp/nonexistent/.personal-mcp/knowledge.db".into(),
+            events_path: "/tmp/nonexistent/.personal-mcp/events.jsonl".into(),
+            detected_manifests: vec![],
+            exclude_globs: vec![
+                ".git".into(),
+                "target".into(),
+                "vendor/legacy".into(),
+                "**/*.generated.ts".into(),
+            ],
+            created_at: "2026-12-25T00:00:00.000000Z".into(),
+            updated_at: "2026-12-25T00:00:00.000000Z".into(),
+        };
+        let seeds = vec![
+            ".venv/lib/x.ts".into(),
+            "src/a.ts".into(),
+            "src/b.ts".into(),
+            "src/schema.generated.ts".into(),
+            "vendor/legacy/src/lib.rs".into(),
+        ];
+        let (filtered, truncated, omitted) = filter_fallback_seed_files(&profile, seeds, 1);
+        assert_eq!(filtered, vec!["src/a.ts".to_string()]);
+        assert!(truncated);
+        assert_eq!(omitted, 1);
     }
 }
 
