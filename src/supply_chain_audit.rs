@@ -701,6 +701,23 @@ fn query_offline_bundle(
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
+fn validate_ecosystem_version(eco: &str, ver: &str) -> Result<(), String> {
+    match eco.to_ascii_lowercase().as_str() {
+        "crates.io" | "npm" => semver::Version::parse(ver)
+            .map(|_| ())
+            .map_err(|e| format!("versión semver inválida '{}': {}", ver, e)),
+        "go" => {
+            let rest = ver
+                .strip_prefix('v')
+                .ok_or_else(|| format!("versión Go '{}' debe iniciar con 'v'", ver))?;
+            semver::Version::parse(rest)
+                .map(|_| ())
+                .map_err(|e| format!("versión Go inválida '{}': {}", ver, e))
+        }
+        _ => Err(format!("ecosistema no soportado en bundle: '{}'", eco)),
+    }
+}
+
     let mut out: HashMap<usize, Vec<RawAdvisory>> = HashMap::new();
     for (adv_idx, adv) in advisories.iter().enumerate() {
         let Some(eco) = adv
@@ -725,6 +742,23 @@ fn query_offline_bundle(
                 HashMap::new(),
             );
         };
+        if !matches!(eco.to_ascii_lowercase().as_str(), "crates.io" | "npm" | "go") {
+            return (
+                SourceResultEntry {
+                    source: "offline_bundle".to_string(),
+                    source_status: "INCONCLUSIVE".to_string(),
+                    dataset_id_or_version: Some(dataset_id),
+                    source_updated_at,
+                    checked_at: Some(checked_at),
+                    error_or_limitation: Some(format!(
+                        "Bundle offline inválido en advisories[{}]: ecosistema no reconocido '{}'",
+                        adv_idx, eco
+                    )),
+                    data_received: 0,
+                },
+                HashMap::new(),
+            );
+        }
         let Some(pkg) = adv
             .get("package")
             .and_then(|v| v.as_str())
@@ -783,6 +817,23 @@ fn query_offline_bundle(
                     HashMap::new(),
                 );
             };
+            if let Err(err) = validate_ecosystem_version(eco, avs) {
+                return (
+                    SourceResultEntry {
+                        source: "offline_bundle".to_string(),
+                        source_status: "INCONCLUSIVE".to_string(),
+                        dataset_id_or_version: Some(dataset_id),
+                        source_updated_at,
+                        checked_at: Some(checked_at),
+                        error_or_limitation: Some(format!(
+                            "Bundle offline inválido en advisories[{}]: 'affected_versions' ({})",
+                            adv_idx, err
+                        )),
+                        data_received: 0,
+                    },
+                    HashMap::new(),
+                );
+            }
             affected_versions.push(avs);
         }
         if affected_versions.is_empty() {
@@ -879,6 +930,23 @@ fn query_offline_bundle(
                             HashMap::new(),
                         );
                     };
+                    if let Err(err) = validate_ecosystem_version(eco, s) {
+                        return (
+                            SourceResultEntry {
+                                source: "offline_bundle".to_string(),
+                                source_status: "INCONCLUSIVE".to_string(),
+                                dataset_id_or_version: Some(dataset_id),
+                                source_updated_at,
+                                checked_at: Some(checked_at),
+                                error_or_limitation: Some(format!(
+                                    "Bundle offline inválido en advisories[{}]: 'patched_versions' ({})",
+                                    adv_idx, err
+                                )),
+                                data_received: 0,
+                            },
+                            HashMap::new(),
+                        );
+                    }
                     pv.push(s.to_string());
                 }
                 (pv, false)
@@ -902,16 +970,99 @@ fn query_offline_bundle(
             }
         };
 
-        let aliases: Vec<String> = adv
-            .get("aliases")
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
-            .unwrap_or_default();
-        let advisory_urls: Vec<String> = adv
-            .get("advisory_urls")
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
-            .unwrap_or_default();
+        let aliases: Vec<String> = match adv.get("aliases") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(arr)) => {
+                let mut out_aliases = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                        return (
+                            SourceResultEntry {
+                                source: "offline_bundle".to_string(),
+                                source_status: "INCONCLUSIVE".to_string(),
+                                dataset_id_or_version: Some(dataset_id),
+                                source_updated_at,
+                                checked_at: Some(checked_at),
+                                error_or_limitation: Some(format!(
+                                    "Bundle offline inválido en advisories[{}]: 'aliases' contiene elemento no string o vacío",
+                                    adv_idx
+                                )),
+                                data_received: 0,
+                            },
+                            HashMap::new(),
+                        );
+                    };
+                    out_aliases.push(s.to_string());
+                }
+                out_aliases
+            }
+            Some(_) => {
+                return (
+                    SourceResultEntry {
+                        source: "offline_bundle".to_string(),
+                        source_status: "INCONCLUSIVE".to_string(),
+                        dataset_id_or_version: Some(dataset_id),
+                        source_updated_at,
+                        checked_at: Some(checked_at),
+                        error_or_limitation: Some(format!(
+                            "Bundle offline inválido en advisories[{}]: 'aliases' debe ser arreglo",
+                            adv_idx
+                        )),
+                        data_received: 0,
+                    },
+                    HashMap::new(),
+                );
+            }
+        };
+
+        let advisory_urls: Vec<String> = match adv.get("advisory_urls") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(arr)) => {
+                let mut out_urls = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let Some(s) = item
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+                    else {
+                        return (
+                            SourceResultEntry {
+                                source: "offline_bundle".to_string(),
+                                source_status: "INCONCLUSIVE".to_string(),
+                                dataset_id_or_version: Some(dataset_id),
+                                source_updated_at,
+                                checked_at: Some(checked_at),
+                                error_or_limitation: Some(format!(
+                                    "Bundle offline inválido en advisories[{}]: 'advisory_urls' debe contener URLs http:// o https://",
+                                    adv_idx
+                                )),
+                                data_received: 0,
+                            },
+                            HashMap::new(),
+                        );
+                    };
+                    out_urls.push(s.to_string());
+                }
+                out_urls
+            }
+            Some(_) => {
+                return (
+                    SourceResultEntry {
+                        source: "offline_bundle".to_string(),
+                        source_status: "INCONCLUSIVE".to_string(),
+                        dataset_id_or_version: Some(dataset_id),
+                        source_updated_at,
+                        checked_at: Some(checked_at),
+                        error_or_limitation: Some(format!(
+                            "Bundle offline inválido en advisories[{}]: 'advisory_urls' debe ser arreglo",
+                            adv_idx
+                        )),
+                        data_received: 0,
+                    },
+                    HashMap::new(),
+                );
+            }
+        };
 
         for (idx, d) in deps.iter().enumerate() {
             let Some(ref rver) = d.resolved_version else {
@@ -1090,10 +1241,13 @@ fn query_epss(
     let mut map = HashMap::new();
     let mut total_rows = 0usize;
     let mut dataset_ver = None;
+    let mut missing_cves: Vec<String> = Vec::new();
 
     for chunk in cve_list.chunks(50) {
         let sep = if base_url.contains('?') { '&' } else { '?' };
         let url = format!("{}{}cve={}", base_url, sep, chunk.join(","));
+        let chunk_expected: BTreeSet<&str> = chunk.iter().map(|s| s.as_str()).collect();
+        let mut chunk_seen: BTreeSet<String> = BTreeSet::new();
         match http_get_json(agent, &url, max_bytes) {
             Ok(val) => {
                 let Some(data) = val.get("data").and_then(|v| v.as_array()) else {
@@ -1141,6 +1295,40 @@ fn query_epss(
                             map,
                         );
                     };
+                    if !chunk_expected.contains(cve) {
+                        return (
+                            SourceResultEntry {
+                                source: "epss".to_string(),
+                                source_status: "INCONCLUSIVE".to_string(),
+                                dataset_id_or_version: dataset_ver,
+                                source_updated_at: None,
+                                checked_at: Some(checked_at),
+                                error_or_limitation: Some(format!(
+                                    "Respuesta EPSS contiene CVE inesperado: {}",
+                                    cve
+                                )),
+                                data_received: total_rows,
+                            },
+                            map,
+                        );
+                    }
+                    if !chunk_seen.insert(cve.to_string()) {
+                        return (
+                            SourceResultEntry {
+                                source: "epss".to_string(),
+                                source_status: "INCONCLUSIVE".to_string(),
+                                dataset_id_or_version: dataset_ver,
+                                source_updated_at: None,
+                                checked_at: Some(checked_at),
+                                error_or_limitation: Some(format!(
+                                    "Respuesta EPSS contiene CVE duplicado: {}",
+                                    cve
+                                )),
+                                data_received: total_rows,
+                            },
+                            map,
+                        );
+                    }
                     let epss = match parse_unit_interval_f64(row.get("epss")) {
                         Ok(n) => n,
                         Err(err) => {
@@ -1183,6 +1371,11 @@ fn query_epss(
                     };
                     map.insert(cve.to_string(), (Some(epss), Some(pct)));
                 }
+                for &req_cve in &chunk_expected {
+                    if !chunk_seen.contains(req_cve) {
+                        missing_cves.push(req_cve.to_string());
+                    }
+                }
             }
             Err(e) => {
                 return (
@@ -1199,6 +1392,24 @@ fn query_epss(
                 );
             }
         }
+    }
+
+    if !missing_cves.is_empty() {
+        return (
+            SourceResultEntry {
+                source: "epss".to_string(),
+                source_status: "INCONCLUSIVE".to_string(),
+                dataset_id_or_version: dataset_ver.or_else(|| Some("first.org/epss".to_string())),
+                source_updated_at: None,
+                checked_at: Some(checked_at),
+                error_or_limitation: Some(format!(
+                    "Cobertura EPSS parcial; CVEs sin respuesta: {}",
+                    missing_cves.join(", ")
+                )),
+                data_received: total_rows,
+            },
+            map,
+        );
     }
 
     (

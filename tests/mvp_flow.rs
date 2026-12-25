@@ -8534,6 +8534,250 @@ fn stage4b_adv_17_bounds_timeout_and_max_response_bytes() {
     assert_eq!(out.data["query_status"], "VERIFIED_COMPLETE");
 }
 
+#[test]
+fn stage4b_adv_18_bundle_invalid_semver_or_go_version_is_inconclusive() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    // 1. crates.io with non-semver affected_version
+    let b1 = repo.join("b1.json");
+    fs::write(&b1, json!({
+        "dataset_id_or_version": "b1",
+        "advisories": [{
+            "ecosystem": "crates.io",
+            "package": "serde",
+            "affected_versions": ["esto-no-es-una-version"],
+            "advisory_id": "RUSTSEC-2026-0001",
+            "advisory_kind": "vulnerability",
+            "patched_versions": []
+        }]
+    }).to_string()).unwrap();
+    let sha1 = new_personal_mcp::git_util::sha256_file(&b1).unwrap();
+    let out1 = dispatch_tool("dependency_audit", &json!({
+        "repo_path": repo_str,
+        "sources": ["offline_bundle"],
+        "advisory_bundle_path": "b1.json",
+        "advisory_bundle_sha256": sha1
+    })).unwrap();
+    assert_eq!(out1.data["query_status"], "INCONCLUSIVE");
+
+    // 2. Go without 'v' prefix
+    let b2 = repo.join("b2.json");
+    fs::write(&b2, json!({
+        "dataset_id_or_version": "b2",
+        "advisories": [{
+            "ecosystem": "Go",
+            "package": "github.com/pkg/errors",
+            "affected_versions": ["0.9.1"],
+            "advisory_id": "GO-2026-0001",
+            "advisory_kind": "vulnerability",
+            "patched_versions": ["v0.9.2"]
+        }]
+    }).to_string()).unwrap();
+    let sha2 = new_personal_mcp::git_util::sha256_file(&b2).unwrap();
+    let out2 = dispatch_tool("dependency_audit", &json!({
+        "repo_path": repo_str,
+        "sources": ["offline_bundle"],
+        "advisory_bundle_path": "b2.json",
+        "advisory_bundle_sha256": sha2
+    })).unwrap();
+    assert_eq!(out2.data["query_status"], "INCONCLUSIVE");
+
+    // 3. Go with valid 'v' prefix
+    let b3 = repo.join("b3.json");
+    fs::write(&b3, json!({
+        "dataset_id_or_version": "b3",
+        "advisories": [{
+            "ecosystem": "Go",
+            "package": "github.com/pkg/errors",
+            "affected_versions": ["v0.9.1"],
+            "advisory_id": "GO-2026-0001",
+            "advisory_kind": "vulnerability",
+            "patched_versions": ["v0.9.2"]
+        }]
+    }).to_string()).unwrap();
+    let sha3 = new_personal_mcp::git_util::sha256_file(&b3).unwrap();
+    let out3 = dispatch_tool("dependency_audit", &json!({
+        "repo_path": repo_str,
+        "sources": ["offline_bundle"],
+        "advisory_bundle_path": "b3.json",
+        "advisory_bundle_sha256": sha3
+    })).unwrap();
+    assert_eq!(out3.data["query_status"], "VERIFIED_COMPLETE");
+}
+
+#[test]
+fn stage4b_adv_19_bundle_unknown_ecosystem_and_invalid_optional_fields() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    for (fname, payload) in [
+        ("b_eco.json", json!({
+            "dataset_id_or_version": "b1",
+            "advisories": [{
+                "ecosystem": "unknown_eco",
+                "package": "foo",
+                "affected_versions": ["1.0.0"],
+                "advisory_id": "ADV-1",
+                "advisory_kind": "vulnerability",
+                "patched_versions": []
+            }]
+        })),
+        ("b_alias.json", json!({
+            "dataset_id_or_version": "b2",
+            "advisories": [{
+                "ecosystem": "crates.io",
+                "package": "serde",
+                "affected_versions": ["1.0.0"],
+                "advisory_id": "RUSTSEC-1",
+                "advisory_kind": "vulnerability",
+                "patched_versions": [],
+                "aliases": [123]
+            }]
+        })),
+        ("b_url.json", json!({
+            "dataset_id_or_version": "b3",
+            "advisories": [{
+                "ecosystem": "crates.io",
+                "package": "serde",
+                "affected_versions": ["1.0.0"],
+                "advisory_id": "RUSTSEC-1",
+                "advisory_kind": "vulnerability",
+                "patched_versions": [],
+                "advisory_urls": ["ftp://invalid.example/adv"]
+            }]
+        })),
+    ] {
+        let bp = repo.join(fname);
+        fs::write(&bp, payload.to_string()).unwrap();
+        let sha = new_personal_mcp::git_util::sha256_file(&bp).unwrap();
+        let out = dispatch_tool("dependency_audit", &json!({
+            "repo_path": repo_str,
+            "sources": ["offline_bundle"],
+            "advisory_bundle_path": fname,
+            "advisory_bundle_sha256": sha
+        })).unwrap();
+        assert_eq!(out.data["query_status"], "INCONCLUSIVE", "bundle {} must be INCONCLUSIVE", fname);
+    }
+}
+
+#[test]
+fn stage4b_adv_20_epss_unexpected_or_duplicate_cve_is_inconclusive() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\npkg_a = \"1.0\"\n").unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+    fs::write(repo.join("Cargo.lock"), "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"pkg_a\"]\n\n[[package]]\nname = \"pkg_a\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n").unwrap();
+    let bp = repo.join("b.json");
+    fs::write(&bp, json!({
+        "dataset_id_or_version": "b1",
+        "advisories": [{ "ecosystem": "crates.io", "package": "pkg_a", "affected_versions": ["1.0.0"], "advisory_id": "CVE-2026-1111", "advisory_kind": "vulnerability", "patched_versions": ["1.0.1"] }]
+    }).to_string()).unwrap();
+    let bsha = new_personal_mcp::git_util::sha256_file(&bp).unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    for body in [
+        r#"{"data":[{"cve":"CVE-2026-9999","epss":"0.5","percentile":"0.5"}]}"#,
+        r#"{"data":[{"cve":"CVE-2026-1111","epss":"0.5","percentile":"0.5"},{"cve":"CVE-2026-1111","epss":"0.6","percentile":"0.6"}]}"#,
+    ] {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let b = body.to_string();
+        let h = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = l.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}", b.len(), b).as_bytes());
+            }
+        });
+        let u = format!("http://{}", addr);
+        let out = new_personal_mcp::supply_chain_audit::handle_dependency_audit_with_urls_for_test(
+            &json!({
+                "repo_path": repo_str,
+                "sources": ["offline_bundle", "epss"],
+                "advisory_bundle_path": "b.json",
+                "advisory_bundle_sha256": bsha
+            }),
+            None,
+            None,
+            Some(&u),
+        ).unwrap();
+        let _ = h.join();
+        let epss = out.data["source_results"].as_array().unwrap().iter().find(|s| s["source"] == "epss").unwrap();
+        assert_eq!(epss["source_status"], "INCONCLUSIVE", "unexpected or duplicate CVE in EPSS must degrade to INCONCLUSIVE: {}", body);
+    }
+}
+
+#[test]
+fn stage4b_adv_21_epss_partial_cve_coverage_preserves_valid_and_degrades() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\npkg_a = \"1.0\"\npkg_b = \"1.0\"\n").unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+    fs::write(repo.join("Cargo.lock"), "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"pkg_a\", \"pkg_b\"]\n\n[[package]]\nname = \"pkg_a\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"pkg_b\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n").unwrap();
+    let bp = repo.join("b.json");
+    fs::write(&bp, json!({
+        "dataset_id_or_version": "b1",
+        "advisories": [
+            { "ecosystem": "crates.io", "package": "pkg_a", "affected_versions": ["1.0.0"], "advisory_id": "CVE-2026-1111", "advisory_kind": "vulnerability", "patched_versions": ["1.0.1"] },
+            { "ecosystem": "crates.io", "package": "pkg_b", "affected_versions": ["1.0.0"], "advisory_id": "CVE-2026-2222", "advisory_kind": "vulnerability", "patched_versions": ["1.0.1"] }
+        ]
+    }).to_string()).unwrap();
+    let bsha = new_personal_mcp::git_util::sha256_file(&bp).unwrap();
+
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let h = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = l.accept() {
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf);
+            // Returns only CVE-2026-1111, omits CVE-2026-2222
+            let b = r#"{"data":[{"cve":"CVE-2026-1111","epss":"0.42","percentile":"0.85"}]}"#;
+            let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}", b.len(), b).as_bytes());
+        }
+    });
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let u = format!("http://{}", addr);
+    let out = new_personal_mcp::supply_chain_audit::handle_dependency_audit_with_urls_for_test(
+        &json!({
+            "repo_path": repo_str,
+            "sources": ["offline_bundle", "epss"],
+            "advisory_bundle_path": "b.json",
+            "advisory_bundle_sha256": bsha
+        }),
+        None,
+        None,
+        Some(&u),
+    ).unwrap();
+    let _ = h.join();
+
+    let epss = out.data["source_results"].as_array().unwrap().iter().find(|s| s["source"] == "epss").unwrap();
+    assert_eq!(epss["source_status"], "INCONCLUSIVE");
+    assert!(epss["error_or_limitation"].as_str().unwrap().contains("CVE-2026-2222"));
+
+    let pa = out.data["packages"].as_array().unwrap().iter().find(|p| p["name"] == "pkg_a").unwrap();
+    assert_eq!(pa["findings"][0]["epss_score"], 0.42);
+}
+
+
 
 
 
