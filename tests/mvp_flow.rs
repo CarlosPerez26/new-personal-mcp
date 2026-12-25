@@ -9356,6 +9356,165 @@ fn c3_red_3_optional_timestamp_validation_and_historical_backcompat() {
     assert_eq!(res.data["db_rebuilt_from_events"], true);
 }
 
+fn assert_next_steps_satisfy_schema(env: &new_personal_mcp::models::ToolEnvelope, defs: &serde_json::Value) {
+    let tools = defs.as_array().expect("tool_definitions must be array");
+    for step in &env.next_steps {
+        let schema = tools
+            .iter()
+            .find(|t| t["name"].as_str() == Some(step.tool.as_str()))
+            .unwrap_or_else(|| panic!("tool '{}' from {} next_steps not found in tool_definitions", step.tool, env.tool));
+        if let Some(reqs) = schema["inputSchema"]["required"].as_array() {
+            for req in reqs {
+                let key = req.as_str().unwrap();
+                let val = step.suggested_args.get(key);
+                assert!(
+                    val.is_some() && !val.unwrap().is_null(),
+                    "tool '{}' next_step -> '{}' missing required arg '{}': {:?}",
+                    env.tool,
+                    step.tool,
+                    key,
+                    step.suggested_args
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn c4_red_1_all_next_steps_satisfy_tool_definitions_required_schema() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nserde = \"1.0\"\n").unwrap();
+    fs::write(repo.join("Cargo.lock"), "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"serde\"]\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.200\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n").unwrap();
+    fs::write(repo.join("src/lib.rs"), "use serde::Serialize;\npub fn f() {}\n").unwrap();
+    let bp = repo.join("b.json");
+    fs::write(&bp, json!({
+        "dataset_id_or_version": "b1",
+        "advisories": [
+            { "ecosystem": "crates.io", "package": "serde", "affected_versions": ["1.0.200"], "advisory_id": "CVE-2026-9999", "advisory_kind": "vulnerability", "patched_versions": ["1.0.201"] }
+        ]
+    }).to_string()).unwrap();
+    let bsha = new_personal_mcp::git_util::sha256_file(&bp).unwrap();
+
+    let defs = new_personal_mcp::engine::tool_definitions();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    let init = dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    assert_next_steps_satisfy_schema(&init, &defs);
+
+    let scan = dispatch_tool("panoramic_scan", &json!({ "repo_path": repo_str })).unwrap();
+    assert_next_steps_satisfy_schema(&scan, &defs);
+
+    let ib = dispatch_tool("inspect_blocks", &json!({ "repo_path": repo_str, "file_path": "src/lib.rs" })).unwrap();
+    assert_next_steps_satisfy_schema(&ib, &defs);
+
+    let rc = dispatch_tool("record_claim", &json!({
+        "repo_path": repo_str,
+        "dimension": "capabilities",
+        "statement": "f exists",
+        "epistemic_kind": "direct_evidence",
+        "status": "analyzed",
+        "evidence": [{ "file_path": "src/lib.rs", "line_start": 2, "line_end": 2, "symbol": "f", "summary": "f" }],
+        "discrepancy": { "kind": "ambiguity", "description": "unclear" }
+    })).unwrap();
+    assert_next_steps_satisfy_schema(&rc, &defs);
+
+    let ts = dispatch_tool("twin_sync", &json!({ "repo_path": repo_str, "target_file": "src/lib.rs" })).unwrap();
+    assert_next_steps_satisfy_schema(&ts, &defs);
+
+    let cr = dispatch_tool("context_resume", &json!({ "repo_path": repo_str })).unwrap();
+    assert_next_steps_satisfy_schema(&cr, &defs);
+
+    let ec = dispatch_tool("expand_context", &json!({ "repo_path": repo_str, "target": "src/lib.rs" })).unwrap();
+    assert_next_steps_satisfy_schema(&ec, &defs);
+
+    let sq = dispatch_tool("spec_query", &json!({ "repo_path": repo_str, "entity_type": "discrepancy" })).unwrap();
+    assert_next_steps_satisfy_schema(&sq, &defs);
+    let disc_id = sq.data["discrepancies"][0]["id"].as_str().unwrap().to_string();
+
+    let rd = dispatch_tool("resolve_discrepancy", &json!({
+        "repo_path": repo_str,
+        "discrepancy_id": disc_id,
+        "resolution_status": "resolved",
+        "rationale": "clarified"
+    })).unwrap();
+    assert_next_steps_satisfy_schema(&rd, &defs);
+
+    let sr = dispatch_tool("spec_record", &json!({
+        "repo_path": repo_str,
+        "spec_type": "logic_spec",
+        "symbol_identity": "src/lib.rs::f#function",
+        "status": "analyzed",
+        "title": "f",
+        "given_clause": "g",
+        "when_clause": "w",
+        "then_clause": "t",
+        "evidence": [{ "file_path": "src/lib.rs", "summary": "s" }]
+    })).unwrap();
+    assert_next_steps_satisfy_schema(&sr, &defs);
+
+    let di = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+    assert_next_steps_satisfy_schema(&di, &defs);
+
+    let da = dispatch_tool("dependency_audit", &json!({
+        "repo_path": repo_str,
+        "sources": ["offline_bundle"],
+        "advisory_bundle_path": "b.json",
+        "advisory_bundle_sha256": bsha
+    })).unwrap();
+    assert_next_steps_satisfy_schema(&da, &defs);
+
+    // Also test stale twin_sync branch
+    fs::write(repo.join("src/lib.rs"), "pub fn f_modified() {}\n").unwrap();
+    let ts_stale = dispatch_tool("twin_sync", &json!({ "repo_path": repo_str, "target_file": "src/lib.rs" })).unwrap();
+    assert_next_steps_satisfy_schema(&ts_stale, &defs);
+}
+
+#[test]
+fn c4_red_2_panoramic_and_supply_chain_next_steps_flow_and_opt_in() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nserde = \"1.0\"\n").unwrap();
+    fs::write(repo.join("Cargo.lock"), "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"serde\"]\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.200\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n").unwrap();
+    fs::write(repo.join("src/lib.rs"), "use serde::Serialize;\npub fn f() {}\n").unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    let scan = dispatch_tool("panoramic_scan", &json!({ "repo_path": repo_str })).unwrap();
+    assert!(
+        scan.next_steps.iter().any(|s| s.tool == "dependency_inventory"),
+        "panoramic_scan with manifests must suggest dependency_inventory: {:?}",
+        scan.next_steps
+    );
+
+    let di = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+    let ec_step = di.next_steps.iter().find(|s| s.tool == "expand_context").expect("must suggest expand_context when usage_sites exist");
+    assert_eq!(ec_step.suggested_args["target"], "src/lib.rs");
+    // Must be directly executable!
+    let ec_exec = dispatch_tool("expand_context", &ec_step.suggested_args).unwrap();
+    assert!(ec_exec.ok);
+
+    let audit_step = di.next_steps.iter().find(|s| s.tool == "dependency_audit").expect("must mention dependency_audit as opt-in option");
+    let reason_lower = audit_step.reason.to_lowercase();
+    assert!(
+        reason_lower.contains("opt-in") || reason_lower.contains("opcional"),
+        "dependency_audit suggestion must explicitly state opt-in/optional: {}",
+        audit_step.reason
+    );
+
+    // Without usage_sites, dependency_inventory must not emit expand_context without a target
+    fs::write(repo.join("src/lib.rs"), "pub fn no_imports() {}\n").unwrap();
+    let di_no_use = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+    assert!(
+        !di_no_use.next_steps.iter().any(|s| s.tool == "expand_context"),
+        "must not emit expand_context without a concrete usage_site target: {:?}",
+        di_no_use.next_steps
+    );
+}
+
 
 
 

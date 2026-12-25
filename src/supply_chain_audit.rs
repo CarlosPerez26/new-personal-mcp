@@ -1821,17 +1821,49 @@ fn run_dependency_audit(
         coverage_matrix,
     };
 
+    let first_finding_pkg = report
+        .packages
+        .iter()
+        .find(|p| !p.findings.is_empty());
+    let next_steps = if let Some(pkg) = first_finding_pkg {
+        vec![NextStep {
+            tool: "spec_record".into(),
+            reason: "Opcional: si decides persistir un hallazgo confirmado, regístralo anclado al lockfile con su advisory_id y checked_at.".into(),
+            suggested_args: json!({
+                "repo_path": profile.repo_path,
+                "spec_type": "failure_mode",
+                "symbol_identity": format!("{}::{}", pkg.source_file, pkg.name),
+                "status": "analyzed",
+                "trigger": "...",
+                "failure_behavior": "...",
+                "recovery_status": "none_observed",
+                "severity": "medium",
+                "evidence": [{
+                    "file_path": pkg.source_file,
+                    "line_start": pkg.line_start,
+                    "line_end": pkg.line_end,
+                    "summary": "..."
+                }]
+            }),
+        }]
+    } else {
+        vec![NextStep {
+            tool: "spec_query".into(),
+            reason: "Consulta especificaciones existentes o registra hallazgos si decides persistir alguno.".into(),
+            suggested_args: json!({
+                "repo_path": profile.repo_path,
+                "entity_type": "all"
+            }),
+        }]
+    };
+
     Ok(ToolEnvelope {
         ok: true,
         tool: "dependency_audit".into(),
         project_id: profile.project_id,
         git_ref,
         data: serde_json::to_value(&report).unwrap_or(json!({})),
-        next_steps: vec![NextStep {
-            tool: "spec_record".into(),
-            reason: "Si decides persistir un hallazgo confirmado, regístralo anclado al lockfile con su advisory_id y checked_at.".into(),
-            suggested_args: json!({ "repo_path": profile.repo_path }),
-        }],
+        next_steps,
         warnings,
     })
 }

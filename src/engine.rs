@@ -332,9 +332,12 @@ fn handle_context_resume(args: &Value) -> Result<ToolEnvelope, String> {
         });
     } else {
         next_steps.push(NextStep {
-            tool: "record_claim".into(),
-            reason: "Contexto restaurado; continúa registrando evidencia/afirmaciones o sincroniza un gemelo .md.".into(),
-            suggested_args: json!({ "repo_path": profile.repo_path }),
+            tool: "spec_query".into(),
+            reason: "Contexto restaurado; consulta especificaciones o discrepancias vigentes para elegir el siguiente objetivo.".into(),
+            suggested_args: json!({
+                "repo_path": profile.repo_path,
+                "entity_type": "all"
+            }),
         });
     }
 
@@ -385,8 +388,9 @@ fn handle_panoramic_scan(args: &Value) -> Result<ToolEnvelope, String> {
         .cloned()
         .or_else(|| report.files.first().map(|f| f.path.clone()));
 
-    let next_steps = if let Some(target) = &first_target {
-        vec![NextStep {
+    let mut next_steps = Vec::new();
+    if let Some(target) = &first_target {
+        next_steps.push(NextStep {
             tool: "inspect_blocks".into(),
             reason: format!(
                 "Extrae los bloques sintácticos de '{}' (o omite file_path para extraer todos) antes de documentar cada bloque con record_claim.",
@@ -396,10 +400,17 @@ fn handle_panoramic_scan(args: &Value) -> Result<ToolEnvelope, String> {
                 "repo_path": profile.repo_path,
                 "file_path": target
             }),
-        }]
-    } else {
-        vec![]
-    };
+        });
+    }
+    if !report.manifests.is_empty() {
+        next_steps.push(NextStep {
+            tool: "dependency_inventory".into(),
+            reason: "Se detectaron manifiestos; ejecuta el inventario determinista 100% offline de dependencias y su alcanzabilidad AST.".into(),
+            suggested_args: json!({
+                "repo_path": profile.repo_path
+            }),
+        });
+    }
 
     store.record_event(
         &session_id,
@@ -532,6 +543,7 @@ fn handle_inspect_blocks(args: &Value) -> Result<ToolEnvelope, String> {
             suggested_args: json!({
                 "repo_path": profile.repo_path,
                 "dimension": "capabilities",
+                "statement": "...",
                 "epistemic_kind": "direct_evidence",
                 "status": "evidence_collected",
                 "evidence": [{
@@ -834,9 +846,12 @@ fn handle_twin_sync(args: &Value) -> Result<ToolEnvelope, String> {
 
     let next_steps = if is_stale {
         vec![NextStep {
-            tool: "record_claim".into(),
-            reason: "El gemelo está stale; reevalúa el bloque modificado y actualiza su afirmación canónica.".into(),
-            suggested_args: json!({ "repo_path": profile.repo_path, "evidence": [{ "file_path": target_file, "summary": "..." }] }),
+            tool: "inspect_blocks".into(),
+            reason: "El gemelo está stale; re-inspecciona los bloques actuales del archivo antes de actualizar su afirmación canónica con record_claim.".into(),
+            suggested_args: json!({
+                "repo_path": profile.repo_path,
+                "file_path": target_file
+            }),
         }]
     } else {
         vec![NextStep {
@@ -1726,7 +1741,17 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
         next_steps: vec![NextStep {
             tool: "record_claim".into(),
             reason: "Registra nuevas afirmaciones o relaciones verificadas sobre los nodos descubiertos.".into(),
-            suggested_args: json!({ "repo_path": profile.repo_path }),
+            suggested_args: json!({
+                "repo_path": profile.repo_path,
+                "dimension": "relations",
+                "statement": "...",
+                "epistemic_kind": "direct_evidence",
+                "status": "evidence_collected",
+                "evidence": [{
+                    "file_path": target_file_rel,
+                    "summary": "..."
+                }]
+            }),
         }],
         warnings: out_warnings,
     })

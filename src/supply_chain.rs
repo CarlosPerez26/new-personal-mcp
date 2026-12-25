@@ -1714,17 +1714,39 @@ pub fn handle_dependency_inventory(args: &Value) -> Result<ToolEnvelope, String>
     let git_ref = current_git_ref(repo_root);
     let (report, warnings) = compute_dependency_inventory_with_profile(repo_root, Some(&profile));
 
+    let first_usage_file = report
+        .dependencies
+        .iter()
+        .find_map(|d| d.usage_sites.first().map(|u| u.file_path.clone()));
+    let mut next_steps = Vec::new();
+    if let Some(target_file) = first_usage_file {
+        next_steps.push(NextStep {
+            tool: "expand_context".into(),
+            reason: format!(
+                "Inspecciona el contexto AST de '{}' donde se observó importación directa.",
+                target_file
+            ),
+            suggested_args: json!({
+                "repo_path": profile.repo_path,
+                "target": target_file
+            }),
+        });
+    }
+    if !report.dependencies.is_empty() {
+        next_steps.push(NextStep {
+            tool: "dependency_audit".into(),
+            reason: "Opcional (opt-in; realiza consultas externas salvo que uses offline_bundle): audita vulnerabilidades conocidas sobre el inventario offline.".into(),
+            suggested_args: json!({ "repo_path": profile.repo_path }),
+        });
+    }
+
     Ok(ToolEnvelope {
         ok: true,
         tool: "dependency_inventory".into(),
         project_id: profile.project_id,
         git_ref,
         data: serde_json::to_value(&report).unwrap_or(json!({})),
-        next_steps: vec![NextStep {
-            tool: "expand_context".into(),
-            reason: "Inspecciona el contexto AST de los archivos que importan dependencias directas.".into(),
-            suggested_args: json!({ "repo_path": profile.repo_path }),
-        }],
+        next_steps,
         warnings,
     })
 }

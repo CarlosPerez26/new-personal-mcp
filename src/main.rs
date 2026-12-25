@@ -28,7 +28,7 @@ enum Commands {
     },
     /// Ejecuta directamente una herramienta del motor con salida JSON
     Call {
-        /// Nombre de la herramienta (profile_init, context_resume, panoramic_scan, record_claim, twin_sync)
+        /// Nombre de la herramienta (profile_init, context_resume, panoramic_scan, inspect_blocks, record_claim, twin_sync, expand_context, resolve_discrepancy, spec_record, spec_query, dependency_inventory, dependency_audit)
         tool: String,
         /// Argumentos en JSON (por defecto '{}')
         #[arg(default_value = "{}")]
