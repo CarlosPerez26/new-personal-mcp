@@ -434,24 +434,27 @@ pub fn extract_system_surface(repo_root: &Path, report: &PanoramicReport) -> Sys
                 }
             }
         } else if file_name == "Cargo.toml" {
-            let mut in_deps = false;
-            let mut dep_section = "";
-            for (idx, line) in content.lines().enumerate() {
-                let t = line.trim();
-                if t.starts_with('[') {
-                    in_deps = t == "[dependencies]" || t == "[dev-dependencies]";
-                    dep_section = t.trim_matches(|c| c == '[' || c == ']');
-                    continue;
-                }
-                if in_deps && !t.is_empty() && !t.starts_with('#') {
-                    if let Some((k, v)) = t.split_once('=') {
-                        observations.push(SystemSurfaceObservation {
-                            kind: "runtime_dependency".into(),
-                            file_path: f.path.clone(),
-                            line: idx + 1,
-                            symbol_or_value: k.trim().to_string(),
-                            detail: format!("{} ({})", v.trim(), dep_section),
-                        });
+            if let Ok(val) = toml::from_str::<toml::Value>(&content) {
+                for section in ["dependencies", "dev-dependencies"] {
+                    if let Some(tbl) = val.get(section).and_then(|v| v.as_table()) {
+                        for (dep, spec) in tbl {
+                            let ver_str = match spec {
+                                toml::Value::String(s) => s.clone(),
+                                toml::Value::Table(t) => t
+                                    .get("version")
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.to_string())
+                                    .unwrap_or_else(|| spec.to_string()),
+                                other => other.to_string(),
+                            };
+                            observations.push(SystemSurfaceObservation {
+                                kind: "runtime_dependency".into(),
+                                file_path: f.path.clone(),
+                                line: find_line_for_key(&content, dep),
+                                symbol_or_value: dep.clone(),
+                                detail: format!("{} ({})", ver_str, section),
+                            });
+                        }
                     }
                 }
             }
@@ -705,7 +708,7 @@ pub fn compute_test_gaps(
     let known_files: HashSet<String> = report.files.iter().map(|f| f.path.clone()).collect();
     let test_set: HashSet<String> = report.test_files.iter().cloned().collect();
 
-    // 1. Static links from test_files -> target modules
+    // 1. Static links from test_files -> target modules (conservative 1-line specifier heuristic per Stage 3B)
     let mut static_links_map: HashMap<String, Vec<String>> = HashMap::new();
     for tf in &report.test_files {
         let full = repo_root.join(tf);
@@ -713,18 +716,6 @@ pub fn compute_test_gaps(
             for spec in extract_import_specifiers(&content) {
                 if let Some(resolved) = resolve_relative_ts_import(tf, &spec, &known_files) {
                     static_links_map.entry(resolved).or_default().push(tf.clone());
-                }
-            }
-        }
-        if let Ok(rep) = crate::blocks::extract_file_blocks(repo_root, tf) {
-            for sr in &rep.static_references {
-                if let Some((target_file, _)) = sr.to_ref.split_once("::") {
-                    if known_files.contains(target_file) && !test_set.contains(target_file) {
-                        static_links_map
-                            .entry(target_file.to_string())
-                            .or_default()
-                            .push(tf.clone());
-                    }
                 }
             }
         }

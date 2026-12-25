@@ -9639,6 +9639,68 @@ fn c4_h2_h3_h4_epistemic_neutrality_and_no_fabricated_failure_mode() {
     assert_eq!(da_ec.suggested_args["target"], "src/lib.rs");
 }
 
+#[test]
+fn c5a_compute_test_gaps_preserves_results_across_ts_rust_and_go() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+
+    fs::write(repo.join("src/math.ts"), "export function add(a: number, b: number) { return a + b; }\n").unwrap();
+    fs::write(repo.join("tests/math.test.ts"), "import { add } from '../src/math';\nconsole.log(add(1, 2));\n").unwrap();
+    fs::write(repo.join("src/core.rs"), "pub fn core_fn() {}\n").unwrap();
+    fs::write(repo.join("tests/core_test.rs"), "use crate::core::core_fn;\n#[test] fn t() { core_fn(); }\n").unwrap();
+    fs::write(repo.join("src/svc.go"), "package src\nfunc Run() {}\n").unwrap();
+    fs::write(repo.join("tests/svc_test.go"), "package tests\nimport \"example.com/app/src\"\nfunc TestRun() {}\n").unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    let scan = dispatch_tool("panoramic_scan", &json!({ "repo_path": repo_str })).unwrap();
+    let gaps = scan.data["test_gaps"].as_array().unwrap();
+
+    let ts_gap = gaps.iter().find(|g| g["file_path"] == "src/math.ts").unwrap();
+    assert_eq!(ts_gap["status"], "test_link_observed");
+    assert_eq!(ts_gap["static_links"], json!(["tests/math.test.ts"]));
+
+    let rs_gap = gaps.iter().find(|g| g["file_path"] == "src/core.rs").unwrap();
+    assert_eq!(rs_gap["status"], "no_test_evidence_observed");
+
+    let go_gap = gaps.iter().find(|g| g["file_path"] == "src/svc.go").unwrap();
+    assert_eq!(go_gap["status"], "no_test_evidence_observed");
+}
+
+#[test]
+fn c5b_shared_manifest_parsing_handles_toml_sections_and_subtables() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace.metadata]\nname = \"wrong_name\"\n\n[package]\nname = \"real_pkg\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde = \"1.0\"\n\n[dependencies.tokio_lite]\nversion = \"0.2\"\n\n[dev-dependencies]\ntempfile = \"3\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    let init = dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    assert_eq!(
+        init.data["profile"]["project_id"], "real_pkg",
+        "infer_project_id must read [package].name via TOML parser, not first name= line"
+    );
+
+    let scan = dispatch_tool("panoramic_scan", &json!({ "repo_path": repo_str })).unwrap();
+    let obs = scan.data["system_surface"]["observations"].as_array().unwrap();
+    let runtime_deps: Vec<&str> = obs
+        .iter()
+        .filter(|o| o["kind"] == "runtime_dependency")
+        .filter_map(|o| o["symbol_or_value"].as_str())
+        .collect();
+    assert!(runtime_deps.contains(&"serde"), "must detect serde: {:?}", runtime_deps);
+    assert!(runtime_deps.contains(&"tokio_lite"), "must detect [dependencies.tokio_lite] subtable: {:?}", runtime_deps);
+    assert!(runtime_deps.contains(&"tempfile"), "must detect tempfile in dev-dependencies: {:?}", runtime_deps);
+}
+
 
 
 

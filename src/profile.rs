@@ -114,15 +114,15 @@ fn infer_project_id(repo_path: &Path, explicit_id: Option<&str>) -> String {
 
     let cargo = repo_path.join("Cargo.toml");
     if let Ok(raw) = fs::read_to_string(&cargo) {
-        for line in raw.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("name") && trimmed.contains('=') {
-                if let Some(rhs) = trimmed.split('=').nth(1) {
-                    let clean = rhs.trim().trim_matches('"').trim_matches('\'');
-                    if !clean.is_empty() {
-                        return clean.to_string();
-                    }
-                }
+        if let Ok(val) = toml::from_str::<toml::Value>(&raw) {
+            if let Some(name) = val
+                .get("package")
+                .and_then(|p| p.get("name"))
+                .and_then(|n| n.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return name.to_string();
             }
         }
     }
