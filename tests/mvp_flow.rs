@@ -9196,6 +9196,166 @@ fn c1_step2a_stage2b_spec_record_equivalence_and_cache_reuse() {
     assert!(rec_stale.is_err(), "cache must invalidate on disk change and reject missing symbol_identity");
 }
 
+fn is_fixed_micros_utc_rfc3339(ts: &str) -> bool {
+    let b = ts.as_bytes();
+    if b.len() != 27 {
+        return false;
+    }
+    b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b'T'
+        && b[13] == b':'
+        && b[16] == b':'
+        && b[19] == b'.'
+        && b[26] == b'Z'
+        && b[20..26].iter().all(|c| c.is_ascii_digit())
+}
+
+#[test]
+fn c3_red_1_fixed_microseconds_format_across_modules() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap();
+    fs::write(repo.join("Cargo.lock"), "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+    let bp = repo.join("b.json");
+    fs::write(&bp, json!({
+        "dataset_id_or_version": "b1",
+        "source_updated_at": "2026-12-25T10:00:00Z",
+        "advisories": []
+    }).to_string()).unwrap();
+    let bsha = new_personal_mcp::git_util::sha256_file(&bp).unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    let init = dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let created_at = init.data["profile"]["created_at"].as_str().unwrap();
+    assert!(is_fixed_micros_utc_rfc3339(created_at), "profile created_at must be fixed 6-digit UTC: {}", created_at);
+
+    dispatch_tool("panoramic_scan", &json!({ "repo_path": repo_str })).unwrap();
+    let events_raw = fs::read_to_string(repo.join(".personal-mcp/events.jsonl")).unwrap();
+    let first_ev: serde_json::Value = serde_json::from_str(events_raw.lines().next().unwrap()).unwrap();
+    let ev_ts = first_ev["ts"].as_str().unwrap();
+    assert!(is_fixed_micros_utc_rfc3339(ev_ts), "HistoryEvent.ts must be fixed 6-digit UTC: {}", ev_ts);
+
+    let audit = dispatch_tool("dependency_audit", &json!({
+        "repo_path": repo_str,
+        "sources": ["offline_bundle"],
+        "advisory_bundle_path": "b.json",
+        "advisory_bundle_sha256": bsha
+    })).unwrap();
+    let bundle_sr = audit.data["source_results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["source"] == "offline_bundle")
+        .unwrap();
+    let checked_at = bundle_sr["checked_at"].as_str().unwrap();
+    assert!(is_fixed_micros_utc_rfc3339(checked_at), "audit checked_at must be fixed 6-digit UTC: {}", checked_at);
+}
+
+#[test]
+fn c3_red_2_resolve_discrepancy_single_clock_capture() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    dispatch_tool("record_claim", &json!({
+        "repo_path": repo_str,
+        "dimension": "capabilities",
+        "statement": "f exists",
+        "epistemic_kind": "direct_evidence",
+        "status": "analyzed",
+        "evidence": [{ "file_path": "src/lib.rs", "line_start": 1, "line_end": 1, "summary": "f" }],
+        "discrepancy": { "kind": "ambiguity", "description": "unclear" }
+    })).unwrap();
+
+    let q = dispatch_tool("spec_query", &json!({ "repo_path": repo_str, "entity_type": "discrepancy" })).unwrap();
+    let disc_id = q.data["discrepancies"][0]["id"].as_str().unwrap().to_string();
+
+    let res = dispatch_tool("resolve_discrepancy", &json!({
+        "repo_path": repo_str,
+        "discrepancy_id": disc_id,
+        "resolution_status": "resolved",
+        "rationale": "clarified"
+    })).unwrap();
+    let resolved_at = res.data["resolved_at"].as_str().unwrap();
+    assert!(is_fixed_micros_utc_rfc3339(resolved_at), "resolved_at must be fixed 6-digit UTC: {}", resolved_at);
+
+    let events_raw = fs::read_to_string(repo.join(".personal-mcp/events.jsonl")).unwrap();
+    let last_ev: serde_json::Value = serde_json::from_str(events_raw.lines().last().unwrap()).unwrap();
+    assert_eq!(last_ev["ts"].as_str().unwrap(), resolved_at, "HistoryEvent.ts must match resolved_at exactly");
+}
+
+#[test]
+fn c3_red_3_optional_timestamp_validation_and_historical_backcompat() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap();
+    fs::write(repo.join("Cargo.lock"), "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    // 1. spec_record rejects invalid executed_at
+    let bad_spec = dispatch_tool("spec_record", &json!({
+        "repo_path": repo_str,
+        "spec_type": "logic_spec",
+        "symbol_identity": "src/lib.rs::f#function",
+        "status": "analyzed",
+        "title": "f",
+        "given_clause": "g",
+        "when_clause": "w",
+        "then_clause": "t",
+        "evidence": [{ "file_path": "src/lib.rs", "summary": "s" }],
+        "verification_evidence_refs": [{
+            "provenance_kind": "agent_reported",
+            "commit_sha": "no-git",
+            "command": "cargo test",
+            "executed_at": "not-a-timestamp",
+            "test_file": "src/lib.rs",
+            "test_name": "t",
+            "observed_result": "passed",
+            "aspect": "whole_entity"
+        }]
+    }));
+    assert!(bad_spec.is_err(), "invalid executed_at must be rejected");
+
+    // 2. offline_bundle degrades on invalid source_updated_at
+    let bp = repo.join("bad_ts.json");
+    fs::write(&bp, json!({
+        "dataset_id_or_version": "b1",
+        "source_updated_at": "yesterday",
+        "advisories": []
+    }).to_string()).unwrap();
+    let bsha = new_personal_mcp::git_util::sha256_file(&bp).unwrap();
+    let audit = dispatch_tool("dependency_audit", &json!({
+        "repo_path": repo_str,
+        "sources": ["offline_bundle"],
+        "advisory_bundle_path": "bad_ts.json",
+        "advisory_bundle_sha256": bsha
+    })).unwrap();
+    let bundle_sr = audit.data["source_results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["source"] == "offline_bundle")
+        .unwrap();
+    assert_eq!(bundle_sr["source_status"], "INCONCLUSIVE");
+
+    // 3. Historical events without fixed microseconds still rebuild SQLite cleanly
+    let ev_path = repo.join(".personal-mcp/events.jsonl");
+    fs::write(&ev_path, "{\"schema_version\":1,\"event_id\":\"hist-1\",\"session_id\":\"s1\",\"entity_type\":\"session\",\"entity_id\":\"s1\",\"action\":\"created\",\"payload\":{\"mode\":\"panoramic\",\"goal\":\"g\",\"success_criteria\":\"c\",\"status\":\"completed\",\"next_steps\":[]},\"git_ref\":\"no-git\",\"ts\":\"2026-12-14T10:00:00Z\"}\n").unwrap();
+    fs::remove_file(repo.join(".personal-mcp/knowledge.db")).ok();
+    let res = dispatch_tool("context_resume", &json!({ "repo_path": repo_str })).unwrap();
+    assert_eq!(res.data["db_rebuilt_from_events"], true);
+}
+
 
 
 

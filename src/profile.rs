@@ -164,7 +164,7 @@ pub fn init_or_load_profile(
 
     let profile_file = storage_dir.join("profile.json");
     let existed = profile_file.exists();
-    let now = jiff::Timestamp::now().to_string();
+    let now = crate::git_util::now_utc_rfc3339();
     let manifests = detect_manifests(&canon_repo);
 
     let mut profile = if existed {

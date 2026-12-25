@@ -226,8 +226,8 @@ pub fn handle_resolve_discrepancy(args: &Value) -> Result<ToolEnvelope, String> 
         }
     }
 
-    let resolved_at = jiff::Timestamp::now().to_string();
-    let ev = store.record_event(
+    let resolved_at = crate::git_util::now_utc_rfc3339();
+    let ev = store.record_event_with_ts(
         session_id,
         "discrepancy",
         discrepancy_id,
@@ -240,6 +240,7 @@ pub fn handle_resolve_discrepancy(args: &Value) -> Result<ToolEnvelope, String> 
             "resolved_at": resolved_at
         }),
         &git_ref,
+        Some(&resolved_at),
     )?;
 
     Ok(ToolEnvelope {
@@ -542,6 +543,11 @@ pub fn handle_spec_record(args: &Value) -> Result<ToolEnvelope, String> {
                             "verification_evidence_refs entries must have non-empty commit_sha, command, test_file, test_name, observed_result and aspect"
                                 .into(),
                         );
+                    }
+                    if let Some(ref ex_at) = r.executed_at {
+                        crate::git_util::validate_rfc3339_timestamp(ex_at).map_err(|e| {
+                            format!("Invalid verification_evidence_refs executed_at: {}", e)
+                        })?;
                     }
                     if let Some(ref hs) = head_sha {
                         let matches_head = r.commit_sha == *hs

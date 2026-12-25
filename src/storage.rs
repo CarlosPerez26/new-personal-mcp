@@ -384,8 +384,26 @@ impl KnowledgeStore {
         payload: Value,
         git_ref: &str,
     ) -> Result<HistoryEvent, String> {
+        self.record_event_with_ts(session_id, entity_type, entity_id, action, payload, git_ref, None)
+    }
+
+    pub fn record_event_with_ts(
+        &mut self,
+        session_id: &str,
+        entity_type: &str,
+        entity_id: &str,
+        action: &str,
+        payload: Value,
+        git_ref: &str,
+        explicit_ts: Option<&str>,
+    ) -> Result<HistoryEvent, String> {
         let _lock = FileLock::acquire(&self.events_path)?;
         self.sync_from_events_if_needed(false)?;
+
+        let ts = match explicit_ts {
+            Some(raw) => crate::git_util::validate_rfc3339_timestamp(raw)?,
+            None => crate::git_util::now_utc_rfc3339(),
+        };
 
         let ev = HistoryEvent {
             schema_version: 1,
@@ -396,7 +414,7 @@ impl KnowledgeStore {
             action: action.to_string(),
             payload,
             git_ref: git_ref.to_string(),
-            ts: jiff::Timestamp::now().to_string(),
+            ts,
         };
 
         let line = serde_json::to_string(&ev)

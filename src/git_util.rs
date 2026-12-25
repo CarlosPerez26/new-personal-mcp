@@ -298,3 +298,42 @@ pub fn glob_matches(pattern: &str, rel_path: &str) -> bool {
     match_segs(&p_segs, &r_segs)
 }
 
+pub fn format_utc_rfc3339_micros(ts: jiff::Timestamp) -> String {
+    let raw = ts.to_string();
+    let no_z = raw.strip_suffix('Z').unwrap_or(&raw);
+    let secs = no_z.split('.').next().unwrap_or(no_z);
+    let micros = (ts.subsec_nanosecond().max(0)) / 1_000;
+    format!("{}.{:06}Z", secs, micros)
+}
+
+pub fn now_utc_rfc3339() -> String {
+    format_utc_rfc3339_micros(jiff::Timestamp::now())
+}
+
+pub fn validate_rfc3339_timestamp(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Timestamp RFC 3339 no puede estar vacío".to_string());
+    }
+    trimmed
+        .parse::<jiff::Timestamp>()
+        .map(|_| trimmed.to_string())
+        .map_err(|e| format!("Timestamp RFC 3339 inválido '{}': {}", trimmed, e))
+}
+
+#[cfg(test)]
+mod timestamp_tests {
+    use super::*;
+
+    #[test]
+    fn fixed_micros_preserves_zero_fraction_and_lexicographic_order() {
+        let exact_sec: jiff::Timestamp = "2026-12-25T18:00:00Z".parse().unwrap();
+        let later_same_sec: jiff::Timestamp = "2026-12-25T18:00:00.999999Z".parse().unwrap();
+        let s1 = format_utc_rfc3339_micros(exact_sec);
+        let s2 = format_utc_rfc3339_micros(later_same_sec);
+        assert_eq!(s1, "2026-12-25T18:00:00.000000Z");
+        assert_eq!(s2, "2026-12-25T18:00:00.999999Z");
+        assert!(s1 < s2, "fixed 6-digit UTC must sort lexicographically");
+    }
+}
+

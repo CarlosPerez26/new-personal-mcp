@@ -91,7 +91,7 @@ pub struct DependencyAuditReport {
 }
 
 fn now_rfc3339() -> String {
-    jiff::Timestamp::now().to_string()
+    crate::git_util::now_utc_rfc3339()
 }
 
 fn build_ureq_agent(timeout_ms: u64) -> ureq::Agent {
@@ -696,10 +696,46 @@ fn query_offline_bundle(
         .and_then(|v| v.as_str())
         .map(|s| format!("{} (sha256:{})", s, actual_sha))
         .unwrap_or_else(|| format!("sha256:{}", actual_sha));
-    let source_updated_at = val
-        .get("source_updated_at")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
+    let source_updated_at = match val.get("source_updated_at") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => match crate::git_util::validate_rfc3339_timestamp(s) {
+            Ok(valid) => Some(valid),
+            Err(err) => {
+                return (
+                    SourceResultEntry {
+                        source: "offline_bundle".to_string(),
+                        source_status: "INCONCLUSIVE".to_string(),
+                        dataset_id_or_version: Some(dataset_id),
+                        source_updated_at: None,
+                        checked_at: Some(checked_at),
+                        error_or_limitation: Some(format!(
+                            "Bundle offline inválido: 'source_updated_at' ({})",
+                            err
+                        )),
+                        data_received: 0,
+                    },
+                    HashMap::new(),
+                );
+            }
+        },
+        Some(_) => {
+            return (
+                SourceResultEntry {
+                    source: "offline_bundle".to_string(),
+                    source_status: "INCONCLUSIVE".to_string(),
+                    dataset_id_or_version: Some(dataset_id),
+                    source_updated_at: None,
+                    checked_at: Some(checked_at),
+                    error_or_limitation: Some(
+                        "Bundle offline inválido: 'source_updated_at' debe ser string RFC 3339"
+                            .to_string(),
+                    ),
+                    data_received: 0,
+                },
+                HashMap::new(),
+            );
+        }
+    };
 
 fn validate_ecosystem_version(eco: &str, ver: &str) -> Result<(), String> {
     match eco.to_ascii_lowercase().as_str() {
