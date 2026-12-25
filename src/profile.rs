@@ -389,16 +389,26 @@ impl ScopePolicy {
         if op == ScanOperation::SupplyChainManifests
             && PROTECTED_SUPPLY_CHAIN_FILES.contains(&file_name)
         {
-            return false;
-        }
-
-        if op != ScanOperation::SupplyChainManifests
-            && self
+            if rel_clean
+                .split('/')
+                .any(|seg| ALWAYS_EXCLUDED_DIRS.contains(&seg))
+            {
+                return true;
+            }
+        } else {
+            if rel_clean
+                .split('/')
+                .any(|seg| ALWAYS_EXCLUDED_DIRS.contains(&seg))
+            {
+                return true;
+            }
+            if self
                 .panoramic_omitted_files
                 .iter()
                 .any(|f| f == file_name || f == &rel_clean)
-        {
-            return true;
+            {
+                return true;
+            }
         }
 
         for pat in &self.custom_patterns {
@@ -412,7 +422,7 @@ impl ScopePolicy {
                 if rel_clean == *pat || rel_clean.starts_with(&format!("{}/", pat)) {
                     return true;
                 }
-            } else if file_name == pat || rel_clean == *pat {
+            } else if rel_clean.split('/').any(|seg| seg == pat) {
                 return true;
             }
         }

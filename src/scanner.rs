@@ -245,7 +245,11 @@ pub fn enumerate_ast_candidates(
 
     let repo_root = Path::new(&profile.repo_path);
     let policy = crate::profile::ScopePolicy::from_profile(profile);
-    let mut files: Vec<String> = seed_files.to_vec();
+    let mut files: Vec<String> = seed_files
+        .iter()
+        .filter(|sf| !policy.should_omit_file(sf, crate::profile::ScanOperation::AstIndex))
+        .cloned()
+        .collect();
     files.sort();
     files.dedup();
     let mut omitted_ast = 0usize;

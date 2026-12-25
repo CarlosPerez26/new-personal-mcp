@@ -1209,6 +1209,10 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
             }
             Err(e) => {
                 scan_warnings.push(format!("Error al enumerar archivos AST del repositorio: {}", e));
+                let policy = crate::profile::ScopePolicy::from_profile(&profile);
+                seed_vec.retain(|sf| {
+                    !policy.should_omit_file(sf, crate::profile::ScanOperation::AstIndex)
+                });
                 if seed_vec.len() > max_scan_files {
                     ast_scan_truncated = true;
                     ast_files_omitted = seed_vec.len() - max_scan_files;

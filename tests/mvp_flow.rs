@@ -8902,11 +8902,120 @@ fn c2_red_5_events_jsonl_untouched_and_profile_json_unchanged() {
     assert!(excludes.iter().any(|v| v == "Cargo.lock"));
     assert!(excludes.iter().any(|v| v == "package-lock.json"));
 
+    // Create events.jsonl via panoramic_scan so we can verify exact byte/SHA-256 immutability
+    let _ = dispatch_tool("panoramic_scan", &json!({ "repo_path": repo_str })).unwrap();
+
+    let profile_path = repo.join(".personal-mcp/profile.json");
     let events_path = repo.join(".personal-mcp/events.jsonl");
-    let before_exists = events_path.exists();
+    assert!(events_path.exists(), "events.jsonl should exist after panoramic_scan");
+
+    let profile_bytes_before = fs::read(&profile_path).unwrap();
+    let profile_sha_before = new_personal_mcp::git_util::sha256_bytes(&profile_bytes_before);
+    let events_bytes_before = fs::read(&events_path).unwrap();
+    let events_sha_before = new_personal_mcp::git_util::sha256_bytes(&events_bytes_before);
+
     let _ = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
     let _ = dispatch_tool("expand_context", &json!({ "repo_path": repo_str, "target": "src/lib.rs" })).unwrap();
-    assert_eq!(events_path.exists(), before_exists, "events.jsonl must not be created/mutated by read-only tools");
+
+    let profile_bytes_after = fs::read(&profile_path).unwrap();
+    let profile_sha_after = new_personal_mcp::git_util::sha256_bytes(&profile_bytes_after);
+    let events_bytes_after = fs::read(&events_path).unwrap();
+    let events_sha_after = new_personal_mcp::git_util::sha256_bytes(&events_bytes_after);
+
+    assert_eq!(profile_sha_after, profile_sha_before, "profile.json SHA-256 must remain identical");
+    assert_eq!(profile_bytes_after, profile_bytes_before, "profile.json bytes must remain identical");
+    assert_eq!(events_sha_after, events_sha_before, "events.jsonl SHA-256 must remain identical");
+    assert_eq!(events_bytes_after, events_bytes_before, "events.jsonl bytes must remain identical");
+}
+
+#[test]
+fn c2_h1_seed_files_cannot_bypass_scope_policy_in_expand_context() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join("vendor/legacy/src")).unwrap();
+    fs::create_dir_all(repo.join(".venv/lib")).unwrap();
+
+    fs::write(repo.join("src/lib.rs"), "pub fn root_fn() {}\n").unwrap();
+    fs::write(repo.join("vendor/legacy/src/lib.rs"), "pub fn legacy_secret() {}\n").unwrap();
+    fs::write(repo.join(".venv/lib/mod.ts"), "export function venvFn() { return 1; }\n").unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    let init = dispatch_tool("profile_init", &json!({
+        "repo_path": repo_str,
+        "exclude_globs": [".git", "target", ".personal-mcp", "vendor/legacy"]
+    })).unwrap();
+    let profile: new_personal_mcp::models::ProjectProfile =
+        serde_json::from_value(init.data["profile"].clone()).unwrap();
+
+    // Direct call to enumerate_ast_candidates with excluded seed files must filter them out
+    let enum_res = new_personal_mcp::scanner::enumerate_ast_candidates(
+        &profile,
+        &[
+            "src/lib.rs".to_string(),
+            "vendor/legacy/src/lib.rs".to_string(),
+            ".venv/lib/mod.ts".to_string(),
+        ],
+        200,
+    )
+    .unwrap();
+    assert!(enum_res.files.contains(&"src/lib.rs".to_string()));
+    assert!(
+        !enum_res.files.contains(&"vendor/legacy/src/lib.rs".to_string()),
+        "excluded vendor/legacy seed must be filtered out: {:?}",
+        enum_res.files
+    );
+    assert!(
+        !enum_res.files.contains(&".venv/lib/mod.ts".to_string()),
+        "excluded .venv seed must be filtered out: {:?}",
+        enum_res.files
+    );
+
+    // End-to-end expand_context targeting an excluded file must not index its AST nodes
+    let ec = dispatch_tool("expand_context", &json!({
+        "repo_path": repo_str,
+        "target": "vendor/legacy/src/lib.rs"
+    }))
+    .unwrap();
+    let nodes = ec.data["nodes"].as_array().unwrap();
+    assert!(
+        !nodes.iter().any(|n| n["id"].as_str().unwrap_or("").contains("legacy_secret")),
+        "expand_context must not index excluded seed file symbols: {:?}",
+        nodes
+    );
+}
+
+#[test]
+fn c2_h3_precedence_file_exclusion_vs_homonymous_dir_and_parent_dir() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src/Cargo.lock")).unwrap();
+    fs::create_dir_all(repo.join("src/notes")).unwrap();
+
+    fs::write(repo.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap();
+    fs::write(repo.join("Cargo.lock"), "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    // File named Cargo.lock inside a homonymous directory Cargo.lock/ should not prune the directory when Cargo.lock is only a panoramic file omission
+    fs::write(repo.join("src/Cargo.lock/helper.rs"), "pub fn inside_dir() {}\n").unwrap();
+    // Explicit file exclusion src/notes.ts must not exclude directory src/notes/
+    fs::write(repo.join("src/notes.ts"), "export const excludedFile = 1;\n").unwrap();
+    fs::write(repo.join("src/notes/keep.ts"), "export const keptInDir = 2;\n").unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({
+        "repo_path": repo_str,
+        "exclude_globs": [".git", "target", ".personal-mcp", "Cargo.lock", "src/notes.ts", "**/*.generated.ts"]
+    })).unwrap();
+
+    let scan = dispatch_tool("panoramic_scan", &json!({ "repo_path": repo_str })).unwrap();
+    let scan_paths: Vec<&str> = scan.data["files"].as_array().unwrap().iter().filter_map(|f| f["path"].as_str()).collect();
+    assert!(!scan_paths.contains(&"Cargo.lock"), "Cargo.lock file omitted in panoramic_scan");
+    assert!(scan_paths.contains(&"src/Cargo.lock/helper.rs"), "homonymous dir Cargo.lock/ must not be pruned: {:?}", scan_paths);
+    assert!(!scan_paths.contains(&"src/notes.ts"), "src/notes.ts must be omitted");
+    assert!(scan_paths.contains(&"src/notes/keep.ts"), "dir src/notes/ must not be pruned by src/notes.ts: {:?}", scan_paths);
+
+    let inv = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+    assert_eq!(inv.data["lockfile_inventory_status"], "pinned_in_lockfile");
 }
 
 
