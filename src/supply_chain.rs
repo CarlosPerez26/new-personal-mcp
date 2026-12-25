@@ -1,7 +1,7 @@
 use crate::engine::extract_file_blocks_cached;
 use crate::git_util::{current_git_ref, sha256_bytes};
-use crate::models::{NextStep, ToolEnvelope};
-use crate::profile::load_profile_for_repo;
+use crate::models::{NextStep, ProjectProfile, ToolEnvelope};
+use crate::profile::{load_profile_for_repo, ScanOperation, ScopePolicy};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -145,7 +145,7 @@ fn normalize_rust_import_root(spec: &str) -> Option<String> {
     Some(root.to_string())
 }
 
-fn collect_source_imports(repo_root: &Path) -> CollectedImports {
+fn collect_source_imports(repo_root: &Path, policy: &ScopePolicy) -> CollectedImports {
     let mut rust_imports: HashMap<String, Vec<UsageSite>> = HashMap::new();
     let mut npm_imports: HashMap<String, Vec<UsageSite>> = HashMap::new();
     let mut go_imports: Vec<(String, UsageSite)> = Vec::new();
@@ -154,13 +154,7 @@ fn collect_source_imports(repo_root: &Path) -> CollectedImports {
 
     for res in WalkDir::new(repo_root)
         .into_iter()
-        .filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
-            !matches!(
-                name.as_ref(),
-                ".git" | ".personal-mcp" | "node_modules" | "target" | "dist" | "build"
-            )
-        })
+        .filter_entry(|e| !policy.should_prune_dir(repo_root, e))
     {
         let entry = match res {
             Ok(e) => e,
@@ -177,6 +171,9 @@ fn collect_source_imports(repo_root: &Path) -> CollectedImports {
             continue;
         }
         let rel = normalize_rel(repo_root, entry.path());
+        if policy.should_omit_file(&rel, ScanOperation::SupplyChainImports) {
+            continue;
+        }
         let ext = Path::new(&rel)
             .extension()
             .and_then(|e| e.to_str())
@@ -589,125 +586,8 @@ fn resolve_local_cargo_lib_name(base_dir: &Path, rel_path: &str) -> Option<Strin
         .lib_name
 }
 
-#[derive(Clone)]
-enum GlobTok {
-    Star,
-    Any,
-    Char(char),
-    Class {
-        negated: bool,
-        ranges: Vec<(char, char)>,
-    },
-}
-
-fn parse_glob_tokens(pat: &str) -> Vec<GlobTok> {
-    let chars: Vec<char> = pat.chars().collect();
-    let mut toks = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        match chars[i] {
-            '*' => {
-                toks.push(GlobTok::Star);
-                i += 1;
-            }
-            '?' => {
-                toks.push(GlobTok::Any);
-                i += 1;
-            }
-            '[' => {
-                if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == ']') {
-                    let end = i + 1 + rel_end;
-                    let mut inner = &chars[i + 1..end];
-                    let negated = if inner.first().is_some_and(|&c| c == '!' || c == '^') {
-                        inner = &inner[1..];
-                        true
-                    } else {
-                        false
-                    };
-                    let mut ranges = Vec::new();
-                    let mut j = 0;
-                    while j < inner.len() {
-                        if j + 2 < inner.len() && inner[j + 1] == '-' {
-                            ranges.push((inner[j], inner[j + 2]));
-                            j += 3;
-                        } else {
-                            ranges.push((inner[j], inner[j]));
-                            j += 1;
-                        }
-                    }
-                    toks.push(GlobTok::Class { negated, ranges });
-                    i = end + 1;
-                } else {
-                    toks.push(GlobTok::Char('['));
-                    i += 1;
-                }
-            }
-            c => {
-                toks.push(GlobTok::Char(c));
-                i += 1;
-            }
-        }
-    }
-    toks
-}
-
-fn cargo_glob_segment_match(pat: &str, seg: &str) -> bool {
-    let p = parse_glob_tokens(pat);
-    let s: Vec<char> = seg.chars().collect();
-    let mut dp = vec![vec![false; s.len() + 1]; p.len() + 1];
-    dp[0][0] = true;
-    for i in 1..=p.len() {
-        if matches!(p[i - 1], GlobTok::Star) {
-            dp[i][0] = dp[i - 1][0];
-        }
-    }
-    for i in 1..=p.len() {
-        for j in 1..=s.len() {
-            match &p[i - 1] {
-                GlobTok::Star => {
-                    dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
-                }
-                GlobTok::Any => {
-                    dp[i][j] = dp[i - 1][j - 1];
-                }
-                GlobTok::Char(c) => {
-                    if *c == s[j - 1] {
-                        dp[i][j] = dp[i - 1][j - 1];
-                    }
-                }
-                GlobTok::Class { negated, ranges } => {
-                    let ch = s[j - 1];
-                    let in_range = ranges.iter().any(|&(lo, hi)| ch >= lo && ch <= hi);
-                    if in_range != *negated {
-                        dp[i][j] = dp[i - 1][j - 1];
-                    }
-                }
-            }
-        }
-    }
-    dp[p.len()][s.len()]
-}
-
 fn cargo_glob_matches(pattern: &str, rel_path: &str) -> bool {
-    let pat_clean = pattern.trim_start_matches("./").trim_end_matches('/');
-    let rel_clean = rel_path.trim_start_matches("./").trim_end_matches('/');
-    let p_segs: Vec<&str> = pat_clean.split('/').filter(|s| !s.is_empty()).collect();
-    let r_segs: Vec<&str> = rel_clean.split('/').filter(|s| !s.is_empty()).collect();
-
-    fn match_segs(p: &[&str], r: &[&str]) -> bool {
-        if p.is_empty() {
-            return r.is_empty();
-        }
-        if p[0] == "**" {
-            return match_segs(&p[1..], r) || (!r.is_empty() && match_segs(p, &r[1..]));
-        }
-        if r.is_empty() {
-            return false;
-        }
-        cargo_glob_segment_match(p[0], r[0]) && match_segs(&p[1..], &r[1..])
-    }
-
-    match_segs(&p_segs, &r_segs)
+    crate::git_util::glob_matches(pattern, rel_path)
 }
 
 fn is_workspace_excluded(rel: &str, excludes: &[String]) -> bool {
@@ -1832,7 +1712,7 @@ pub fn handle_dependency_inventory(args: &Value) -> Result<ToolEnvelope, String>
     let profile = load_profile_for_repo(Path::new(repo_path_str))?;
     let repo_root = Path::new(&profile.repo_path);
     let git_ref = current_git_ref(repo_root);
-    let (report, warnings) = compute_dependency_inventory(repo_root);
+    let (report, warnings) = compute_dependency_inventory_with_profile(repo_root, Some(&profile));
 
     Ok(ToolEnvelope {
         ok: true,
@@ -1850,7 +1730,17 @@ pub fn handle_dependency_inventory(args: &Value) -> Result<ToolEnvelope, String>
 }
 
 pub fn compute_dependency_inventory(repo_root: &Path) -> (DependencyInventoryReport, Vec<String>) {
-    let imports = collect_source_imports(repo_root);
+    compute_dependency_inventory_with_profile(repo_root, None)
+}
+
+pub fn compute_dependency_inventory_with_profile(
+    repo_root: &Path,
+    profile: Option<&ProjectProfile>,
+) -> (DependencyInventoryReport, Vec<String>) {
+    let policy = profile
+        .map(ScopePolicy::from_profile)
+        .unwrap_or_else(ScopePolicy::default_policy);
+    let imports = collect_source_imports(repo_root, &policy);
     let mut warnings: Vec<String> = imports.walk_warnings.iter().cloned().collect();
 
     let mut unit_dirs: BTreeSet<PathBuf> = BTreeSet::new();
@@ -1859,13 +1749,7 @@ pub fn compute_dependency_inventory(repo_root: &Path) -> (DependencyInventoryRep
 
     for res in WalkDir::new(repo_root)
         .into_iter()
-        .filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
-            !matches!(
-                name.as_ref(),
-                ".git" | ".personal-mcp" | "node_modules" | "target" | "dist" | "build"
-            )
-        })
+        .filter_entry(|e| !policy.should_prune_dir(repo_root, e))
     {
         let entry = match res {
             Ok(e) => e,
@@ -1882,6 +1766,10 @@ pub fn compute_dependency_inventory(repo_root: &Path) -> (DependencyInventoryRep
             }
         };
         if !entry.file_type().is_file() {
+            continue;
+        }
+        let rel = normalize_rel(repo_root, entry.path());
+        if policy.should_omit_file(&rel, ScanOperation::SupplyChainManifests) {
             continue;
         }
         let fname = entry.file_name().to_string_lossy();

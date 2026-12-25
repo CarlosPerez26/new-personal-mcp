@@ -8777,6 +8777,138 @@ fn stage4b_adv_21_epss_partial_cve_coverage_preserves_valid_and_degrades() {
     assert_eq!(pa["findings"][0]["epss_score"], 0.42);
 }
 
+#[test]
+fn c2_red_1_default_profile_lockfiles_omitted_in_panoramic_but_read_in_4a() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nserde = \"1.0\"\n").unwrap();
+    fs::write(repo.join("Cargo.lock"), "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"serde\"]\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.200\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n").unwrap();
+    fs::write(repo.join("src/lib.rs"), "use serde::Serialize;\npub fn f() {}\n").unwrap();
+    fs::write(repo.join("package.json"), r#"{"name":"web","dependencies":{"lodash":"^4.17.21"}}"#).unwrap();
+    fs::write(repo.join("package-lock.json"), r#"{"name":"web","lockfileVersion":3,"packages":{"":{"dependencies":{"lodash":"^4.17.21"}},"node_modules/lodash":{"version":"4.17.21"}}}"#).unwrap();
+    fs::write(repo.join("src/app.ts"), "import _ from 'lodash';\nexport const x = 1;\n").unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    let scan = dispatch_tool("panoramic_scan", &json!({ "repo_path": repo_str })).unwrap();
+    let scan_paths: Vec<&str> = scan.data["files"].as_array().unwrap().iter().filter_map(|f| f["path"].as_str()).collect();
+    assert!(!scan_paths.contains(&"Cargo.lock"), "panoramic_scan must omit Cargo.lock");
+    assert!(!scan_paths.contains(&"package-lock.json"), "panoramic_scan must omit package-lock.json");
+
+    let inv = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+    assert_eq!(inv.data["lockfile_inventory_status"], "pinned_in_lockfile");
+    let units = inv.data["manifest_units"].as_array().unwrap();
+    assert_eq!(units.len(), 2);
+    assert!(units.iter().all(|u| u["lockfile_inventory_status"] == "pinned_in_lockfile"));
+}
+
+#[test]
+fn c2_red_2_custom_relpath_dir_vendor_legacy_excluded_across_all_scans() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join("vendor/legacy/src")).unwrap();
+    fs::create_dir_all(repo.join("vendor/active/src")).unwrap();
+
+    fs::write(repo.join("Cargo.toml"), "[package]\nname = \"root_app\"\nversion = \"0.1.0\"\n").unwrap();
+    fs::write(repo.join("Cargo.lock"), "version = 3\n\n[[package]]\nname = \"root_app\"\nversion = \"0.1.0\"\n").unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn root_fn() {}\n").unwrap();
+    fs::write(repo.join("vendor/legacy/Cargo.toml"), "[package]\nname = \"legacy_app\"\nversion = \"0.1.0\"\n[dependencies]\nfake_dep = \"1.0\"\n").unwrap();
+    fs::write(repo.join("vendor/legacy/src/lib.rs"), "pub fn legacy_fn() {}\n").unwrap();
+    fs::write(repo.join("vendor/active/src/mod.rs"), "pub fn active_fn() {}\n").unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({
+        "repo_path": repo_str,
+        "exclude_globs": [".git", "target", ".personal-mcp", "Cargo.lock", "vendor/legacy"]
+    })).unwrap();
+
+    let scan = dispatch_tool("panoramic_scan", &json!({ "repo_path": repo_str })).unwrap();
+    let scan_paths: Vec<&str> = scan.data["files"].as_array().unwrap().iter().filter_map(|f| f["path"].as_str()).collect();
+    assert!(!scan_paths.iter().any(|p| p.starts_with("vendor/legacy")), "vendor/legacy must be excluded from panoramic_scan: {:?}", scan_paths);
+    assert!(scan_paths.contains(&"vendor/active/src/mod.rs"), "vendor/active must NOT be pruned by vendor/legacy: {:?}", scan_paths);
+
+    let inv = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+    let unit_files: Vec<&str> = inv.data["manifest_units"].as_array().unwrap().iter().filter_map(|u| u["manifest_file"].as_str()).collect();
+    assert!(!unit_files.iter().any(|p| p.starts_with("vendor/legacy")), "vendor/legacy must be excluded from dependency_inventory: {:?}", unit_files);
+}
+
+#[test]
+fn c2_red_3_single_segment_dir_and_file_glob_pattern_do_not_prune_parent() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join("third_party")).unwrap();
+
+    fs::write(repo.join("package.json"), r#"{"name":"web","dependencies":{"lodash":"^4.17.21"}}"#).unwrap();
+    fs::write(repo.join("package-lock.json"), r#"{"name":"web","lockfileVersion":3,"packages":{"":{"dependencies":{"lodash":"^4.17.21"}},"node_modules/lodash":{"version":"4.17.21"}}}"#).unwrap();
+    fs::write(repo.join("src/app.ts"), "export function main() { return 1; }\n").unwrap();
+    fs::write(repo.join("src/schema.generated.ts"), "import _ from 'lodash';\nexport const gen = 1;\n").unwrap();
+    fs::write(repo.join("third_party/lib.ts"), "import _ from 'lodash';\nexport const tp = 1;\n").unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({
+        "repo_path": repo_str,
+        "exclude_globs": [".git", "node_modules", ".personal-mcp", "package-lock.json", "third_party", "**/*.generated.ts"]
+    })).unwrap();
+
+    let scan = dispatch_tool("panoramic_scan", &json!({ "repo_path": repo_str })).unwrap();
+    let scan_paths: Vec<&str> = scan.data["files"].as_array().unwrap().iter().filter_map(|f| f["path"].as_str()).collect();
+    assert!(scan_paths.contains(&"src/app.ts"), "src/ must not be pruned by **/*.generated.ts");
+    assert!(!scan_paths.contains(&"src/schema.generated.ts"), "src/schema.generated.ts must be excluded by **/*.generated.ts");
+    assert!(!scan_paths.contains(&"third_party/lib.ts"), "third_party/ must be excluded");
+
+    let inv = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+    let lodash = inv.data["dependencies"].as_array().unwrap().iter().find(|d| d["name"] == "lodash").unwrap();
+    assert_eq!(lodash["usage_reachability_status"], "no_static_import_observed", "excluded third_party and *.generated.ts must not produce usage_sites: {}", lodash);
+}
+
+#[test]
+fn c2_red_4_venv_pycache_coverage_excluded_in_4a_source_imports() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join(".venv/lib")).unwrap();
+    fs::create_dir_all(repo.join("coverage")).unwrap();
+
+    fs::write(repo.join("package.json"), r#"{"name":"web","dependencies":{"lodash":"^4.17.21"}}"#).unwrap();
+    fs::write(repo.join("package-lock.json"), r#"{"name":"web","lockfileVersion":3,"packages":{"":{"dependencies":{"lodash":"^4.17.21"}},"node_modules/lodash":{"version":"4.17.21"}}}"#).unwrap();
+    fs::write(repo.join("src/app.ts"), "export const ok = true;\n").unwrap();
+    fs::write(repo.join(".venv/lib/fake.ts"), "import _ from 'lodash';\n").unwrap();
+    fs::write(repo.join("coverage/report.ts"), "import _ from 'lodash';\n").unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    let inv = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+    let lodash = inv.data["dependencies"].as_array().unwrap().iter().find(|d| d["name"] == "lodash").unwrap();
+    assert_eq!(lodash["usage_reachability_status"], "no_static_import_observed", ".venv and coverage must be excluded in 4A: {}", lodash);
+}
+
+#[test]
+fn c2_red_5_events_jsonl_untouched_and_profile_json_unchanged() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap();
+    fs::write(repo.join("Cargo.lock"), "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    let init = dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let excludes = init.data["profile"]["exclude_globs"].as_array().unwrap();
+    assert!(excludes.iter().any(|v| v == "Cargo.lock"));
+    assert!(excludes.iter().any(|v| v == "package-lock.json"));
+
+    let events_path = repo.join(".personal-mcp/events.jsonl");
+    let before_exists = events_path.exists();
+    let _ = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+    let _ = dispatch_tool("expand_context", &json!({ "repo_path": repo_str, "target": "src/lib.rs" })).unwrap();
+    assert_eq!(events_path.exists(), before_exists, "events.jsonl must not be created/mutated by read-only tools");
+}
+
 
 
 

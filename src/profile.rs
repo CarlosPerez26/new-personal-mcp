@@ -258,3 +258,165 @@ pub fn init_or_load_profile(
 
     Ok((profile, existed))
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanOperation {
+    Panoramic,
+    AstIndex,
+    SupplyChainImports,
+    SupplyChainManifests,
+}
+
+const ALWAYS_EXCLUDED_DIRS: &[&str] = &[
+    ".git",
+    ".personal-mcp",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "coverage",
+    ".venv",
+    "__pycache__",
+];
+
+const PROTECTED_SUPPLY_CHAIN_FILES: &[&str] = &[
+    "Cargo.toml",
+    "Cargo.lock",
+    "package.json",
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "go.mod",
+    "go.sum",
+    "go.work",
+    "pyproject.toml",
+    "requirements.txt",
+];
+
+#[derive(Debug, Clone)]
+pub struct ScopePolicy {
+    custom_patterns: Vec<String>,
+    panoramic_omitted_files: Vec<String>,
+}
+
+impl ScopePolicy {
+    pub fn default_policy() -> Self {
+        Self {
+            custom_patterns: Vec::new(),
+            panoramic_omitted_files: vec!["package-lock.json".into(), "Cargo.lock".into()],
+        }
+    }
+
+    pub fn from_profile(profile: &ProjectProfile) -> Self {
+        let mut custom_patterns = Vec::new();
+        let mut panoramic_omitted_files = Vec::new();
+
+        for raw in &profile.exclude_globs {
+            let norm = raw
+                .replace('\\', "/")
+                .trim()
+                .trim_start_matches("./")
+                .trim_end_matches('/')
+                .to_string();
+            if norm.is_empty() {
+                continue;
+            }
+            if PROTECTED_SUPPLY_CHAIN_FILES.contains(&norm.as_str()) {
+                panoramic_omitted_files.push(norm);
+            } else {
+                custom_patterns.push(norm);
+            }
+        }
+
+        Self {
+            custom_patterns,
+            panoramic_omitted_files,
+        }
+    }
+
+    fn has_glob_meta(pat: &str) -> bool {
+        pat.contains('*') || pat.contains('?') || pat.contains('[')
+    }
+
+    pub fn should_prune_dir(&self, repo_root: &Path, entry: &walkdir::DirEntry) -> bool {
+        if entry.depth() == 0 || !entry.file_type().is_dir() {
+            return false;
+        }
+        let dir_name = entry.file_name().to_string_lossy();
+        if ALWAYS_EXCLUDED_DIRS.contains(&dir_name.as_ref()) {
+            return true;
+        }
+        let rel_dir = entry
+            .path()
+            .strip_prefix(repo_root)
+            .unwrap_or(entry.path())
+            .to_string_lossy()
+            .replace('\\', "/");
+        let rel_clean = rel_dir.trim_start_matches("./").trim_end_matches('/');
+
+        for pat in &self.custom_patterns {
+            if Self::has_glob_meta(pat) {
+                if crate::git_util::glob_matches(pat, rel_clean)
+                    || pat
+                        .strip_suffix("/**")
+                        .is_some_and(|prefix| crate::git_util::glob_matches(prefix, rel_clean))
+                {
+                    return true;
+                }
+            } else if pat.contains('/') {
+                if rel_clean == pat || rel_clean.starts_with(&format!("{}/", pat)) {
+                    return true;
+                }
+            } else if dir_name.as_ref() == pat {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    pub fn should_omit_file(&self, rel_path: &str, op: ScanOperation) -> bool {
+        let rel_clean = rel_path
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .trim_end_matches('/')
+            .to_string();
+        let file_name = Path::new(&rel_clean)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+
+        if op == ScanOperation::SupplyChainManifests
+            && PROTECTED_SUPPLY_CHAIN_FILES.contains(&file_name)
+        {
+            return false;
+        }
+
+        if op != ScanOperation::SupplyChainManifests
+            && self
+                .panoramic_omitted_files
+                .iter()
+                .any(|f| f == file_name || f == &rel_clean)
+        {
+            return true;
+        }
+
+        for pat in &self.custom_patterns {
+            if Self::has_glob_meta(pat) {
+                if crate::git_util::glob_matches(pat, &rel_clean)
+                    || (!pat.contains('/') && crate::git_util::glob_matches(pat, file_name))
+                {
+                    return true;
+                }
+            } else if pat.contains('/') {
+                if rel_clean == *pat || rel_clean.starts_with(&format!("{}/", pat)) {
+                    return true;
+                }
+            } else if file_name == pat || rel_clean == *pat {
+                return true;
+            }
+        }
+
+        false
+    }
+}

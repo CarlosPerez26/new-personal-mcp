@@ -169,3 +169,132 @@ pub fn resolve_safe_write_path(root: &Path, rel_path: &str) -> Result<PathBuf, S
     Err(format!("No valid ancestor directory for '{}'", rel_path))
 }
 
+#[derive(Clone)]
+enum GlobTok {
+    Star,
+    Any,
+    Char(char),
+    Class {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+    },
+}
+
+fn parse_glob_tokens(pat: &str) -> Vec<GlobTok> {
+    let chars: Vec<char> = pat.chars().collect();
+    let mut toks = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '*' => {
+                toks.push(GlobTok::Star);
+                i += 1;
+            }
+            '?' => {
+                toks.push(GlobTok::Any);
+                i += 1;
+            }
+            '[' => {
+                if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == ']') {
+                    let end = i + 1 + rel_end;
+                    let mut inner = &chars[i + 1..end];
+                    let negated = if inner.first().is_some_and(|&c| c == '!' || c == '^') {
+                        inner = &inner[1..];
+                        true
+                    } else {
+                        false
+                    };
+                    let mut ranges = Vec::new();
+                    let mut j = 0;
+                    while j < inner.len() {
+                        if j + 2 < inner.len() && inner[j + 1] == '-' {
+                            ranges.push((inner[j], inner[j + 2]));
+                            j += 3;
+                        } else {
+                            ranges.push((inner[j], inner[j]));
+                            j += 1;
+                        }
+                    }
+                    toks.push(GlobTok::Class { negated, ranges });
+                    i = end + 1;
+                } else {
+                    toks.push(GlobTok::Char('['));
+                    i += 1;
+                }
+            }
+            c => {
+                toks.push(GlobTok::Char(c));
+                i += 1;
+            }
+        }
+    }
+    toks
+}
+
+fn glob_segment_match(pat: &str, seg: &str) -> bool {
+    let p = parse_glob_tokens(pat);
+    let s: Vec<char> = seg.chars().collect();
+    let mut dp = vec![vec![false; s.len() + 1]; p.len() + 1];
+    dp[0][0] = true;
+    for i in 1..=p.len() {
+        if matches!(p[i - 1], GlobTok::Star) {
+            dp[i][0] = dp[i - 1][0];
+        }
+    }
+    for i in 1..=p.len() {
+        for j in 1..=s.len() {
+            match &p[i - 1] {
+                GlobTok::Star => {
+                    dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
+                }
+                GlobTok::Any => {
+                    dp[i][j] = dp[i - 1][j - 1];
+                }
+                GlobTok::Char(c) => {
+                    if *c == s[j - 1] {
+                        dp[i][j] = dp[i - 1][j - 1];
+                    }
+                }
+                GlobTok::Class { negated, ranges } => {
+                    let ch = s[j - 1];
+                    let in_range = ranges.iter().any(|&(lo, hi)| ch >= lo && ch <= hi);
+                    if in_range != *negated {
+                        dp[i][j] = dp[i - 1][j - 1];
+                    }
+                }
+            }
+        }
+    }
+    dp[p.len()][s.len()]
+}
+
+pub fn glob_matches(pattern: &str, rel_path: &str) -> bool {
+    let pat_clean = pattern
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_string();
+    let rel_clean = rel_path
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_string();
+    let p_segs: Vec<&str> = pat_clean.split('/').filter(|s| !s.is_empty()).collect();
+    let r_segs: Vec<&str> = rel_clean.split('/').filter(|s| !s.is_empty()).collect();
+
+    fn match_segs(p: &[&str], r: &[&str]) -> bool {
+        if p.is_empty() {
+            return r.is_empty();
+        }
+        if p[0] == "**" {
+            return match_segs(&p[1..], r) || (!r.is_empty() && match_segs(p, &r[1..]));
+        }
+        if r.is_empty() {
+            return false;
+        }
+        glob_segment_match(p[0], r[0]) && match_segs(&p[1..], &r[1..])
+    }
+
+    match_segs(&p_segs, &r_segs)
+}
+

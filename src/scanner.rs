@@ -29,10 +29,6 @@ pub struct PanoramicReport {
     pub max_files_limit: usize,
 }
 
-fn should_skip_dir(name: &str, excludes: &[String]) -> bool {
-    excludes.iter().any(|ex| ex == name)
-}
-
 pub fn primary_role_for(rel: &str) -> &'static str {
     let lower = rel.to_lowercase();
     let file_name = Path::new(&lower)
@@ -127,19 +123,12 @@ pub fn run_panoramic_scan(
     let mut omitted_by_limit = 0usize;
     let mut unresolved = Vec::new();
 
+    let policy = crate::profile::ScopePolicy::from_profile(profile);
+
     let walker = WalkDir::new(repo_root)
         .sort_by_file_name()
         .into_iter()
-        .filter_entry(|e| {
-            if e.depth() == 0 {
-                return true;
-            }
-            let name = e.file_name().to_string_lossy();
-            if should_skip_dir(&name, &profile.exclude_globs) {
-                return false;
-            }
-            true
-        });
+        .filter_entry(|e| !policy.should_prune_dir(repo_root, e));
 
     for entry in walker {
         let entry = match entry {
@@ -160,6 +149,11 @@ pub fn run_panoramic_scan(
             .unwrap_or(path)
             .to_string_lossy()
             .to_string();
+
+        if policy.should_omit_file(&rel, crate::profile::ScanOperation::Panoramic) {
+            omitted_entries += 1;
+            continue;
+        }
 
         // Skip generated twin .md files during source scan
         if rel.ends_with(".md") {
@@ -250,6 +244,7 @@ pub fn enumerate_ast_candidates(
     use std::collections::HashSet;
 
     let repo_root = Path::new(&profile.repo_path);
+    let policy = crate::profile::ScopePolicy::from_profile(profile);
     let mut files: Vec<String> = seed_files.to_vec();
     files.sort();
     files.dedup();
@@ -266,13 +261,7 @@ pub fn enumerate_ast_candidates(
     let walker = WalkDir::new(repo_root)
         .sort_by_file_name()
         .into_iter()
-        .filter_entry(|e| {
-            if e.depth() == 0 {
-                return true;
-            }
-            let name = e.file_name().to_string_lossy();
-            !should_skip_dir(&name, &profile.exclude_globs)
-        });
+        .filter_entry(|e| !policy.should_prune_dir(repo_root, e));
 
     for entry in walker {
         let entry = match entry {
@@ -291,6 +280,9 @@ pub fn enumerate_ast_candidates(
             .unwrap_or(path)
             .to_string_lossy()
             .to_string();
+        if policy.should_omit_file(&rel, crate::profile::ScanOperation::AstIndex) {
+            continue;
+        }
         if !is_ast_supported_extension(&rel) || seen.contains(&rel) {
             continue;
         }

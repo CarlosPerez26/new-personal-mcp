@@ -1,7 +1,7 @@
 use crate::git_util::{current_git_ref, sha256_bytes};
 use crate::models::{NextStep, ToolEnvelope};
 use crate::profile::load_profile_for_repo;
-use crate::supply_chain::{compute_dependency_inventory, DependencyEntry};
+use crate::supply_chain::{compute_dependency_inventory_with_profile, DependencyEntry};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1510,7 +1510,7 @@ fn run_dependency_audit(
         ]
     };
 
-    let (inventory, mut warnings) = compute_dependency_inventory(repo_root);
+    let (inventory, mut warnings) = compute_dependency_inventory_with_profile(repo_root, Some(&profile));
     let agent = build_ureq_agent(timeout_ms);
 
     let mut source_results_map: BTreeMap<String, SourceResultEntry> = BTreeMap::new();
