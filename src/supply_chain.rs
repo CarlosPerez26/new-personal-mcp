@@ -1,4 +1,4 @@
-use crate::engine::extract_file_blocks_cached;
+use crate::blocks::extract_file_blocks_cached;
 use crate::git_util::{current_git_ref, sha256_bytes};
 use crate::models::{NextStep, ProjectProfile, ToolEnvelope};
 use crate::profile::{load_profile_for_repo, ScanOperation, ScopePolicy};

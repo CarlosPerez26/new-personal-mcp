@@ -9080,6 +9080,39 @@ fn c2_b_coherent_scope_across_panoramic_manifests_and_4a_imports() {
     );
 }
 
+#[test]
+fn c1_step1_tool_envelope_equivalence_and_cache_invalidation() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nserde = \"1.0\"\n").unwrap();
+    fs::write(repo.join("Cargo.lock"), "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"serde\"]\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.200\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n").unwrap();
+    fs::write(repo.join("src/lib.rs"), "use serde::Serialize;\npub fn alpha() -> i32 { 1 }\n").unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    let ib1 = serde_json::to_value(dispatch_tool("inspect_blocks", &json!({ "repo_path": repo_str })).unwrap()).unwrap();
+    let ib2 = serde_json::to_value(dispatch_tool("inspect_blocks", &json!({ "repo_path": repo_str })).unwrap()).unwrap();
+    assert_eq!(ib1, ib2, "inspect_blocks ToolEnvelope must match across cold and warm cache");
+
+    let ec1 = serde_json::to_value(dispatch_tool("expand_context", &json!({ "repo_path": repo_str, "target": "src/lib.rs" })).unwrap()).unwrap();
+    let ec2 = serde_json::to_value(dispatch_tool("expand_context", &json!({ "repo_path": repo_str, "target": "src/lib.rs" })).unwrap()).unwrap();
+    assert_eq!(ec1, ec2, "expand_context ToolEnvelope must match across cold and warm cache");
+
+    let di1 = serde_json::to_value(dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap()).unwrap();
+    let di2 = serde_json::to_value(dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap()).unwrap();
+    assert_eq!(di1, di2, "dependency_inventory ToolEnvelope must match across cold and warm cache");
+
+    // Mutate file on disk and verify ToolEnvelope reflects new AST immediately
+    fs::write(repo.join("src/lib.rs"), "pub fn beta() -> i32 { 2 }\n").unwrap();
+    let ib3 = dispatch_tool("inspect_blocks", &json!({ "repo_path": repo_str, "file_path": "src/lib.rs" })).unwrap();
+    assert_eq!(ib3.data["files"][0]["blocks"][0]["symbol"], "beta");
+    let di3 = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+    let serde_dep = di3.data["dependencies"].as_array().unwrap().iter().find(|d| d["name"] == "serde").unwrap();
+    assert_eq!(serde_dep["usage_reachability_status"], "no_static_import_observed");
+}
+
 
 
 
