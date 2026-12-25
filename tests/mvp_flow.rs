@@ -7609,17 +7609,17 @@ fn stage4b_red_2_source_isolation_osv_vulnerable_epss_timeout() {
 
     let repo_str = repo.to_string_lossy().to_string();
     dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
-    let out = dispatch_tool(
-        "dependency_audit",
+    let osv_url = format!("http://{}", osv_addr);
+    let epss_url = format!("http://{}", epss_addr);
+    let out = new_personal_mcp::supply_chain_audit::handle_dependency_audit_with_urls_for_test(
         &json!({
             "repo_path": repo_str,
             "sources": ["osv", "epss"],
-            "timeout_ms": 150,
-            "source_urls": {
-                "osv": format!("http://{}", osv_addr),
-                "epss": format!("http://{}", epss_addr)
-            }
+            "timeout_ms": 150
         }),
+        Some(&osv_url),
+        None,
+        Some(&epss_url),
     )
     .unwrap();
 
@@ -7756,6 +7756,7 @@ fn stage4b_red_4_npm_deprecated_not_unmaintained_or_vulnerable() {
         json!({ "dataset_id_or_version": "empty-v1", "advisories": [] }).to_string(),
     )
     .unwrap();
+    let bsha = new_personal_mcp::git_util::sha256_file(&repo.join("bundle.json")).unwrap();
 
     let repo_str = repo.to_string_lossy().to_string();
     dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
@@ -7764,7 +7765,8 @@ fn stage4b_red_4_npm_deprecated_not_unmaintained_or_vulnerable() {
         &json!({
             "repo_path": repo_str,
             "sources": ["offline_bundle"],
-            "advisory_bundle_path": "bundle.json"
+            "advisory_bundle_path": "bundle.json",
+            "advisory_bundle_sha256": bsha
         }),
     )
     .unwrap();
@@ -7812,6 +7814,7 @@ fn stage4b_red_5_rustsec_unsound_not_unmaintained() {
         .to_string(),
     )
     .unwrap();
+    let bsha = new_personal_mcp::git_util::sha256_file(&repo.join("bundle.json")).unwrap();
 
     let repo_str = repo.to_string_lossy().to_string();
     dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
@@ -7820,7 +7823,8 @@ fn stage4b_red_5_rustsec_unsound_not_unmaintained() {
         &json!({
             "repo_path": repo_str,
             "sources": ["offline_bundle"],
-            "advisory_bundle_path": "bundle.json"
+            "advisory_bundle_path": "bundle.json",
+            "advisory_bundle_sha256": bsha
         }),
     )
     .unwrap();
@@ -7868,6 +7872,7 @@ fn stage4b_red_6_explicit_unmaintained_with_advisory_provenance_and_matrix() {
         .to_string(),
     )
     .unwrap();
+    let bsha = new_personal_mcp::git_util::sha256_file(&repo.join("bundle.json")).unwrap();
 
     let repo_str = repo.to_string_lossy().to_string();
     dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
@@ -7876,7 +7881,8 @@ fn stage4b_red_6_explicit_unmaintained_with_advisory_provenance_and_matrix() {
         &json!({
             "repo_path": repo_str,
             "sources": ["offline_bundle"],
-            "advisory_bundle_path": "bundle.json"
+            "advisory_bundle_path": "bundle.json",
+            "advisory_bundle_sha256": bsha
         }),
     )
     .unwrap();
@@ -7898,6 +7904,454 @@ fn stage4b_red_6_explicit_unmaintained_with_advisory_provenance_and_matrix() {
     assert!(matrix.iter().any(|m| m["layer"] == "container_base_image" && (m["status"] == "NOT_APPLICABLE" || m["status"] == "INCONCLUSIVE")));
     assert!(matrix.iter().any(|m| m["layer"] == "tree_sitter_c_grammars" && m["status"] == "INCONCLUSIVE"));
 }
+
+#[test]
+fn stage4b_adv_01_osv_missing_results_is_inconclusive() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\npkg_a = \"1.0\"\n").unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+    fs::write(repo.join("Cargo.lock"), "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"pkg_a\"]\n\n[[package]]\nname = \"pkg_a\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n").unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = listener.accept() {
+            let mut b = [0u8; 2048];
+            let _ = s.read(&mut b);
+            let body = r#"{"unexpected":true}"#;
+            let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}", body.len(), body).as_bytes());
+        }
+    });
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let osv_u = format!("http://{}", addr);
+    let out = new_personal_mcp::supply_chain_audit::handle_dependency_audit_with_urls_for_test(
+        &json!({ "repo_path": repo_str, "sources": ["osv"] }),
+        Some(&osv_u),
+        None,
+        None,
+    ).unwrap();
+    let _ = handle.join();
+
+    assert_eq!(out.data["query_status"], "INCONCLUSIVE");
+    let osv = out.data["source_results"].as_array().unwrap().iter().find(|s| s["source"] == "osv").unwrap();
+    assert_eq!(osv["source_status"], "INCONCLUSIVE");
+    let pkg = out.data["packages"].as_array().unwrap().iter().find(|p| p["name"] == "pkg_a").unwrap();
+    assert_eq!(pkg["vulnerability_status"], "UNKNOWN", "must NOT claim NO_KNOWN_ADVISORY when OSV lacks results");
+}
+
+#[test]
+fn stage4b_adv_02_osv_cardinality_mismatch_degrades() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\npkg_a = \"1.0\"\npkg_b = \"1.0\"\n").unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+    fs::write(repo.join("Cargo.lock"), "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"pkg_a\", \"pkg_b\"]\n\n[[package]]\nname = \"pkg_a\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"pkg_b\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n").unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = listener.accept() {
+            let mut b = [0u8; 2048];
+            let _ = s.read(&mut b);
+            // 2 queries sent, only 1 result returned!
+            let body = r#"{"results":[{}]}"#;
+            let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}", body.len(), body).as_bytes());
+        }
+    });
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let osv_u = format!("http://{}", addr);
+    let out = new_personal_mcp::supply_chain_audit::handle_dependency_audit_with_urls_for_test(
+        &json!({ "repo_path": repo_str, "sources": ["osv"] }),
+        Some(&osv_u),
+        None,
+        None,
+    ).unwrap();
+    let _ = handle.join();
+
+    assert_ne!(out.data["query_status"], "VERIFIED_COMPLETE");
+    let osv = out.data["source_results"].as_array().unwrap().iter().find(|s| s["source"] == "osv").unwrap();
+    assert_ne!(osv["source_status"], "VERIFIED_COMPLETE");
+}
+
+#[test]
+fn stage4b_adv_03_osv_detail_fetch_failure_preserves_partial_and_unknown_fix() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\npkg_a = \"1.0\"\n").unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+    fs::write(repo.join("Cargo.lock"), "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"pkg_a\"]\n\n[[package]]\nname = \"pkg_a\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n").unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        for _ in 0..2 {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut b = [0u8; 2048];
+                let n = s.read(&mut b).unwrap_or(0);
+                let req = String::from_utf8_lossy(&b[..n]);
+                if req.contains("/v1/querybatch") {
+                    let body = r#"{"results":[{"vulns":[{"id":"RUSTSEC-2026-1111","modified":"2026-12-01T00:00:00Z"}]}]}"#;
+                    let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}", body.len(), body).as_bytes());
+                } else {
+                    let _ = s.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\n\r\nerror");
+                }
+            }
+        }
+    });
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let osv_u = format!("http://{}", addr);
+    let out = new_personal_mcp::supply_chain_audit::handle_dependency_audit_with_urls_for_test(
+        &json!({ "repo_path": repo_str, "sources": ["osv"] }),
+        Some(&osv_u),
+        None,
+        None,
+    ).unwrap();
+    let _ = handle.join();
+
+    let osv = out.data["source_results"].as_array().unwrap().iter().find(|s| s["source"] == "osv").unwrap();
+    assert_ne!(osv["source_status"], "VERIFIED_COMPLETE", "detail fetch failure must degrade OSV status");
+    let pkg = out.data["packages"].as_array().unwrap().iter().find(|p| p["name"] == "pkg_a").unwrap();
+    assert_eq!(pkg["vulnerability_status"], "VULNERABLE");
+    assert_eq!(pkg["fix_status"], "UNKNOWN", "must NOT claim NO_PATCH_PUBLISHED when detail fetch failed");
+}
+
+#[test]
+fn stage4b_adv_04_cisa_missing_vulnerabilities_is_inconclusive() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\npkg_a = \"1.0\"\n").unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+    fs::write(repo.join("Cargo.lock"), "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"pkg_a\"]\n\n[[package]]\nname = \"pkg_a\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n").unwrap();
+
+    let osv_l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let osv_addr = osv_l.local_addr().unwrap();
+    let h1 = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = osv_l.accept() {
+            let mut b = [0u8; 2048];
+            let _ = s.read(&mut b);
+            let body = r#"{"results":[{}]}"#;
+            let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}", body.len(), body).as_bytes());
+        }
+    });
+
+    let kev_l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let kev_addr = kev_l.local_addr().unwrap();
+    let h2 = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = kev_l.accept() {
+            let mut b = [0u8; 2048];
+            let _ = s.read(&mut b);
+            // Missing vulnerabilities array!
+            let body = r#"{"catalogVersion":"2026.1"}"#;
+            let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}", body.len(), body).as_bytes());
+        }
+    });
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let osv_u = format!("http://{}", osv_addr);
+    let kev_u = format!("http://{}", kev_addr);
+    let out = new_personal_mcp::supply_chain_audit::handle_dependency_audit_with_urls_for_test(
+        &json!({ "repo_path": repo_str, "sources": ["osv", "cisa_kev"] }),
+        Some(&osv_u),
+        Some(&kev_u),
+        None,
+    ).unwrap();
+    let _ = h1.join();
+    let _ = h2.join();
+
+    let kev = out.data["source_results"].as_array().unwrap().iter().find(|s| s["source"] == "cisa_kev").unwrap();
+    assert_eq!(kev["source_status"], "INCONCLUSIVE");
+    assert_eq!(out.data["query_status"], "PARTIAL_COVERAGE");
+}
+
+#[test]
+fn stage4b_adv_05_epss_missing_data_and_invalid_scores() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\npkg_a = \"1.0\"\n").unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+    fs::write(repo.join("Cargo.lock"), "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"pkg_a\"]\n\n[[package]]\nname = \"pkg_a\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n").unwrap();
+    let bundle_path = repo.join("b.json");
+    fs::write(&bundle_path, json!({
+        "dataset_id_or_version": "b1",
+        "advisories": [{ "ecosystem": "crates.io", "package": "pkg_a", "affected_versions": ["1.0.0"], "advisory_id": "CVE-2026-1111", "advisory_kind": "vulnerability", "patched_versions": ["1.0.1"] }]
+    }).to_string()).unwrap();
+    let bsha = new_personal_mcp::git_util::sha256_file(&bundle_path).unwrap();
+
+    let epss_l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let epss_addr = epss_l.local_addr().unwrap();
+    let h = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = epss_l.accept() {
+            let mut b = [0u8; 2048];
+            let _ = s.read(&mut b);
+            let body = r#"{"status":"OK"}"#; // missing data array!
+            let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}", body.len(), body).as_bytes());
+        }
+    });
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let epss_u = format!("http://{}", epss_addr);
+    let out = new_personal_mcp::supply_chain_audit::handle_dependency_audit_with_urls_for_test(
+        &json!({
+            "repo_path": repo_str,
+            "sources": ["offline_bundle", "epss"],
+            "advisory_bundle_path": "b.json",
+            "advisory_bundle_sha256": bsha
+        }),
+        None,
+        None,
+        Some(&epss_u),
+    ).unwrap();
+    let _ = h.join();
+
+    let epss = out.data["source_results"].as_array().unwrap().iter().find(|s| s["source"] == "epss").unwrap();
+    assert_eq!(epss["source_status"], "INCONCLUSIVE");
+    assert_eq!(out.data["query_status"], "PARTIAL_COVERAGE");
+}
+
+#[test]
+fn stage4b_adv_06_epss_zero_cves_is_not_queried() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\npkg_a = \"1.0\"\n").unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+    fs::write(repo.join("Cargo.lock"), "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"pkg_a\"]\n\n[[package]]\nname = \"pkg_a\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n").unwrap();
+    let bundle_path = repo.join("b.json");
+    fs::write(&bundle_path, json!({ "dataset_id_or_version": "empty", "advisories": [] }).to_string()).unwrap();
+    let bsha = new_personal_mcp::git_util::sha256_file(&bundle_path).unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let out = dispatch_tool(
+        "dependency_audit",
+        &json!({
+            "repo_path": repo_str,
+            "sources": ["offline_bundle", "epss"],
+            "advisory_bundle_path": "b.json",
+            "advisory_bundle_sha256": bsha
+        }),
+    ).unwrap();
+
+    let epss = out.data["source_results"].as_array().unwrap().iter().find(|s| s["source"] == "epss").unwrap();
+    assert_eq!(epss["source_status"], "NOT_QUERIED", "when 0 CVEs exist, epss must be NOT_QUERIED, not VERIFIED_COMPLETE");
+    assert!(epss["checked_at"].is_null());
+}
+
+#[test]
+fn stage4b_adv_07_bundle_missing_advisories_is_inconclusive() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\npkg_a = \"1.0\"\n").unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+    fs::write(repo.join("Cargo.lock"), "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"pkg_a\"]\n\n[[package]]\nname = \"pkg_a\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n").unwrap();
+    let bundle_path = repo.join("b.json");
+    fs::write(&bundle_path, "{}").unwrap();
+    let bsha = new_personal_mcp::git_util::sha256_file(&bundle_path).unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let out = dispatch_tool(
+        "dependency_audit",
+        &json!({
+            "repo_path": repo_str,
+            "sources": ["offline_bundle"],
+            "advisory_bundle_path": "b.json",
+            "advisory_bundle_sha256": bsha
+        }),
+    ).unwrap();
+
+    let b = out.data["source_results"].as_array().unwrap().iter().find(|s| s["source"] == "offline_bundle").unwrap();
+    assert_eq!(b["source_status"], "INCONCLUSIVE");
+    assert_eq!(out.data["query_status"], "INCONCLUSIVE");
+    let pkg = out.data["packages"].as_array().unwrap().iter().find(|p| p["name"] == "pkg_a").unwrap();
+    assert_eq!(pkg["vulnerability_status"], "UNKNOWN");
+}
+
+#[test]
+fn stage4b_adv_08_bundle_sha_mismatch_or_missing_sha_rejected() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\npkg_a = \"1.0\"\n").unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+    fs::write(repo.join("Cargo.lock"), "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"pkg_a\"]\n\n[[package]]\nname = \"pkg_a\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n").unwrap();
+    fs::write(repo.join("b.json"), json!({
+        "dataset_id_or_version": "b1",
+        "advisories": [{ "ecosystem": "crates.io", "package": "pkg_a", "affected_versions": ["1.0.0"], "advisory_id": "CVE-2026-1111" }]
+    }).to_string()).unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    // 1. Missing advisory_bundle_sha256 must be rejected/inconclusive
+    let out_no_sha = dispatch_tool(
+        "dependency_audit",
+        &json!({ "repo_path": repo_str, "sources": ["offline_bundle"], "advisory_bundle_path": "b.json" }),
+    ).unwrap();
+    assert_eq!(out_no_sha.data["query_status"], "INCONCLUSIVE");
+
+    // 2. Wrong SHA-256 must reject findings
+    let out_bad_sha = dispatch_tool(
+        "dependency_audit",
+        &json!({ "repo_path": repo_str, "sources": ["offline_bundle"], "advisory_bundle_path": "b.json", "advisory_bundle_sha256": "0000000000000000000000000000000000000000000000000000000000000000" }),
+    ).unwrap();
+    assert_eq!(out_bad_sha.data["query_status"], "INCONCLUSIVE");
+    let pkg = out_bad_sha.data["packages"].as_array().unwrap().iter().find(|p| p["name"] == "pkg_a").unwrap();
+    assert_eq!(pkg["vulnerability_status"], "UNKNOWN");
+    assert!(pkg["findings"].as_array().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn stage4b_adv_09_bundle_external_symlink_rejected() {
+    use std::os::unix::fs::symlink;
+
+    let outside = TempDir::new().unwrap();
+    let outside_bundle = outside.path().join("secret.json");
+    fs::write(&outside_bundle, json!({ "dataset_id_or_version": "ext", "advisories": [] }).to_string()).unwrap();
+    let sha = new_personal_mcp::git_util::sha256_file(&outside_bundle).unwrap();
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\npkg_a = \"1.0\"\n").unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+    fs::write(repo.join("Cargo.lock"), "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"pkg_a\"]\n\n[[package]]\nname = \"pkg_a\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n").unwrap();
+    symlink(&outside_bundle, repo.join("link_bundle.json")).unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let out = dispatch_tool(
+        "dependency_audit",
+        &json!({
+            "repo_path": repo_str,
+            "sources": ["offline_bundle"],
+            "advisory_bundle_path": "link_bundle.json",
+            "advisory_bundle_sha256": sha
+        }),
+    ).unwrap();
+
+    let b = out.data["source_results"].as_array().unwrap().iter().find(|s| s["source"] == "offline_bundle").unwrap();
+    assert_eq!(b["source_status"], "INCONCLUSIVE", "external symlink bundle must be rejected");
+    assert_eq!(out.data["query_status"], "INCONCLUSIVE");
+}
+
+#[test]
+fn stage4b_adv_10_sources_duplicate_and_invalid_types_rejected() {
+    let tmp = TempDir::new().unwrap();
+    let repo_str = tmp.path().to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    let bad_type = dispatch_tool(
+        "dependency_audit",
+        &json!({ "repo_path": repo_str, "sources": ["osv", 123] }),
+    );
+    assert!(bad_type.is_err(), "non-string element in sources must be rejected");
+
+    let dup = dispatch_tool(
+        "dependency_audit",
+        &json!({ "repo_path": repo_str, "sources": ["offline_bundle", "offline_bundle"] }),
+    );
+    if let Ok(out) = dup {
+        assert_eq!(out.data["sources_requested"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn stage4b_adv_11_coverage_matrix_mixed_units_same_ecosystem() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("unit_ok/src")).unwrap();
+    fs::create_dir_all(repo.join("unit_bad/src")).unwrap();
+    fs::write(repo.join("unit_ok/Cargo.toml"), "[package]\nname = \"ok\"\nversion = \"0.1.0\"\n").unwrap();
+    fs::write(repo.join("unit_ok/src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    fs::write(repo.join("unit_ok/Cargo.lock"), "version = 3\n\n[[package]]\nname = \"ok\"\nversion = \"0.1.0\"\n").unwrap();
+    fs::write(repo.join("unit_bad/Cargo.toml"), "[package\nbroken = \n").unwrap();
+    fs::write(repo.join("unit_bad/src/lib.rs"), "pub fn bad() {}\n").unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let out = dispatch_tool(
+        "dependency_audit",
+        &json!({ "repo_path": repo_str, "sources": [] }),
+    ).unwrap();
+
+    let matrix = out.data["coverage_matrix"].as_array().unwrap();
+    let rust_entries: Vec<&serde_json::Value> = matrix.iter().filter(|m| m["layer"] == "crates.io").collect();
+    assert!(
+        rust_entries.iter().any(|m| m["status"] == "partial_manifest_only"),
+        "coverage_matrix must not hide partial_manifest_only when multiple units share ecosystem: {:?}",
+        matrix
+    );
+    assert!(
+        !rust_entries.iter().all(|m| m["status"] == "pinned_in_lockfile"),
+        "coverage_matrix must not report only pinned_in_lockfile: {:?}",
+        matrix
+    );
+}
+
+#[test]
+fn stage4b_adv_12_public_source_urls_rejected_ssrf() {
+    let tmp = TempDir::new().unwrap();
+    let repo_str = tmp.path().to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    let res = dispatch_tool(
+        "dependency_audit",
+        &json!({
+            "repo_path": repo_str,
+            "sources": ["osv"],
+            "source_urls": { "osv": "http://127.0.0.1:1" }
+        }),
+    );
+    assert!(res.is_err(), "public dependency_audit must reject arbitrary source_urls (SSRF)");
+}
+
+#[test]
+fn stage4b_adv_13_zero_network_in_offline_tools() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\npkg_a = \"1.0\"\n").unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+    fs::write(repo.join("Cargo.lock"), "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"pkg_a\"]\n\n[[package]]\nname = \"pkg_a\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n").unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    assert!(dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap().ok);
+    assert!(dispatch_tool("expand_context", &json!({ "repo_path": repo_str, "target": "src/lib.rs::f#function" })).unwrap().ok);
+    assert!(dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap().ok);
+}
+
 
 
 

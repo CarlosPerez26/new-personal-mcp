@@ -4,7 +4,7 @@ use crate::profile::load_profile_for_repo;
 use crate::supply_chain::{compute_dependency_inventory, DependencyEntry};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::Path;
@@ -99,6 +99,7 @@ fn build_ureq_agent(timeout_ms: u64) -> ureq::Agent {
         .build();
     let config = ureq::Agent::config_builder()
         .tls_config(tls)
+        .max_redirects(0)
         .timeout_connect(Some(Duration::from_millis(timeout_ms)))
         .timeout_recv_body(Some(Duration::from_millis(timeout_ms)))
         .timeout_global(Some(Duration::from_millis(timeout_ms.saturating_mul(2))))
@@ -163,6 +164,7 @@ struct RawAdvisory {
     patched_versions: Vec<String>,
     cvss_vector: Option<String>,
     cvss_score: Option<f64>,
+    patch_info_unknown: bool,
 }
 
 fn parse_osv_vuln_detail(
@@ -170,6 +172,8 @@ fn parse_osv_vuln_detail(
     pkg_name: &str,
     ecosystem: &str,
     checked_at: &str,
+    detail_failed: bool,
+    detail_err: Option<&str>,
 ) -> RawAdvisory {
     let id = vuln
         .get("id")
@@ -265,6 +269,15 @@ fn parse_osv_vuln_detail(
         .and_then(|s| s.as_str())
         .map(|s| s.to_string());
 
+    let mut limitations = Vec::new();
+    if detail_failed {
+        limitations.push(format!(
+            "Fallo al descargar detalle /v1/vulns/{}: {}",
+            id,
+            detail_err.unwrap_or("error desconocido")
+        ));
+    }
+
     RawAdvisory {
         evidence_source: "osv".to_string(),
         source: "osv".to_string(),
@@ -275,7 +288,7 @@ fn parse_osv_vuln_detail(
         source_updated_at: modified,
         checked_at: checked_at.to_string(),
         advisory_urls: urls,
-        limitations: vec![],
+        limitations,
         affected_range: if ranges_desc.is_empty() {
             None
         } else {
@@ -284,6 +297,7 @@ fn parse_osv_vuln_detail(
         patched_versions,
         cvss_vector,
         cvss_score: None,
+        patch_info_unknown: detail_failed,
     }
 }
 
@@ -300,12 +314,7 @@ fn query_osv_source(
         let Some(ref ver) = d.resolved_version else {
             continue;
         };
-        let eco = match d.ecosystem.as_str() {
-            "crates.io" => "crates.io",
-            "npm" => "npm",
-            "Go" => "Go",
-            other => other,
-        };
+        let eco = d.ecosystem.as_str();
         query_indices.push(idx);
         queries.push(json!({
             "package": { "name": d.name, "ecosystem": eco },
@@ -317,11 +326,13 @@ fn query_osv_source(
         return (
             SourceResultEntry {
                 source: "osv".to_string(),
-                source_status: "VERIFIED_COMPLETE".to_string(),
-                dataset_id_or_version: Some("osv.dev/v1".to_string()),
+                source_status: "NOT_QUERIED".to_string(),
+                dataset_id_or_version: None,
                 source_updated_at: None,
-                checked_at: Some(checked_at),
-                error_or_limitation: None,
+                checked_at: None,
+                error_or_limitation: Some(
+                    "Ninguna dependencia con resolved_version para consultar en OSV".to_string(),
+                ),
                 data_received: 0,
             },
             HashMap::new(),
@@ -347,19 +358,32 @@ fn query_osv_source(
         }
     };
 
-    let results = batch_val
-        .get("results")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let Some(results) = batch_val.get("results").and_then(|v| v.as_array()) else {
+        return (
+            SourceResultEntry {
+                source: "osv".to_string(),
+                source_status: "INCONCLUSIVE".to_string(),
+                dataset_id_or_version: Some("osv.dev/v1".to_string()),
+                source_updated_at: None,
+                checked_at: Some(checked_at),
+                error_or_limitation: Some(
+                    "Respuesta OSV /v1/querybatch sin arreglo obligatorio 'results'".to_string(),
+                ),
+                data_received: 0,
+            },
+            HashMap::new(),
+        );
+    };
 
-    let mut vuln_cache: HashMap<String, Value> = HashMap::new();
+    let cardinality_mismatch = results.len() != query_indices.len();
+    let mut vuln_cache: HashMap<String, Result<Value, String>> = HashMap::new();
     let mut advisories_by_dep: HashMap<usize, Vec<RawAdvisory>> = HashMap::new();
     let mut total_vulns = 0usize;
+    let mut detail_failures = Vec::new();
 
     for (pos, res_item) in results.iter().enumerate() {
         let Some(&dep_idx) = query_indices.get(pos) else {
-            continue;
+            break;
         };
         let dep = &deps[dep_idx];
         let Some(vulns) = res_item.get("vulns").and_then(|v| v.as_array()) else {
@@ -370,27 +394,72 @@ fn query_osv_source(
                 continue;
             };
             total_vulns += 1;
-            let detail = if let Some(cached) = vuln_cache.get(vid) {
+            let detail_res = if let Some(cached) = vuln_cache.get(vid) {
                 cached.clone()
             } else {
                 let vuln_url = format!("{}/v1/vulns/{}", base_url.trim_end_matches('/'), vid);
-                let fetched = http_get_json(agent, &vuln_url, max_bytes).unwrap_or_else(|_| vref.clone());
+                let fetched = http_get_json(agent, &vuln_url, max_bytes);
                 vuln_cache.insert(vid.to_string(), fetched.clone());
                 fetched
             };
-            let parsed = parse_osv_vuln_detail(&detail, &dep.name, &dep.ecosystem, &checked_at);
+            let parsed = match detail_res {
+                Ok(detail) => parse_osv_vuln_detail(
+                    &detail,
+                    &dep.name,
+                    &dep.ecosystem,
+                    &checked_at,
+                    false,
+                    None,
+                ),
+                Err(err) => {
+                    detail_failures.push(format!("{}: {}", vid, err));
+                    parse_osv_vuln_detail(
+                        vref,
+                        &dep.name,
+                        &dep.ecosystem,
+                        &checked_at,
+                        true,
+                        Some(&err),
+                    )
+                }
+            };
             advisories_by_dep.entry(dep_idx).or_default().push(parsed);
         }
     }
 
+    let mut errs = Vec::new();
+    if cardinality_mismatch {
+        errs.push(format!(
+            "Cardinalidad OSV inconsistente: {} consultas enviadas, {} resultados recibidos",
+            query_indices.len(),
+            results.len()
+        ));
+    }
+    if !detail_failures.is_empty() {
+        errs.push(format!(
+            "Fallos al obtener detalle de advisories: {}",
+            detail_failures.join("; ")
+        ));
+    }
+
+    let status = if errs.is_empty() {
+        "VERIFIED_COMPLETE".to_string()
+    } else {
+        "INCONCLUSIVE".to_string()
+    };
+
     (
         SourceResultEntry {
             source: "osv".to_string(),
-            source_status: "VERIFIED_COMPLETE".to_string(),
+            source_status: status,
             dataset_id_or_version: Some("osv.dev/v1".to_string()),
             source_updated_at: None,
             checked_at: Some(checked_at),
-            error_or_limitation: None,
+            error_or_limitation: if errs.is_empty() {
+                None
+            } else {
+                Some(errs.join(" | "))
+            },
             data_received: total_vulns,
         },
         advisories_by_dep,
@@ -401,9 +470,27 @@ fn query_offline_bundle(
     repo_root: &Path,
     bundle_rel: &str,
     expected_sha: Option<&str>,
+    max_bytes: usize,
     deps: &[DependencyEntry],
 ) -> (SourceResultEntry, HashMap<usize, Vec<RawAdvisory>>) {
     let checked_at = now_rfc3339();
+    let Some(exp_sha) = expected_sha.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (
+            SourceResultEntry {
+                source: "offline_bundle".to_string(),
+                source_status: "INCONCLUSIVE".to_string(),
+                dataset_id_or_version: None,
+                source_updated_at: None,
+                checked_at: Some(checked_at),
+                error_or_limitation: Some(
+                    "Falta parámetro obligatorio 'advisory_bundle_sha256' para validar integridad del bundle offline".to_string(),
+                ),
+                data_received: 0,
+            },
+            HashMap::new(),
+        );
+    };
+
     let norm = bundle_rel.replace('\\', "/");
     if norm.contains("..") || Path::new(&norm).is_absolute() {
         return (
@@ -423,8 +510,82 @@ fn query_offline_bundle(
         );
     }
 
+    let Ok(canon_repo) = fs::canonicalize(repo_root) else {
+        return (
+            SourceResultEntry {
+                source: "offline_bundle".to_string(),
+                source_status: "INCONCLUSIVE".to_string(),
+                dataset_id_or_version: None,
+                source_updated_at: None,
+                checked_at: Some(checked_at),
+                error_or_limitation: Some("No se pudo canonicalizar repo_root".to_string()),
+                data_received: 0,
+            },
+            HashMap::new(),
+        );
+    };
+
     let full_path = repo_root.join(&norm);
-    let actual_sha = match sha256_file(&full_path) {
+    let canon_bundle = match fs::canonicalize(&full_path) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                SourceResultEntry {
+                    source: "offline_bundle".to_string(),
+                    source_status: "INCONCLUSIVE".to_string(),
+                    dataset_id_or_version: None,
+                    source_updated_at: None,
+                    checked_at: Some(checked_at),
+                    error_or_limitation: Some(format!(
+                        "No se pudo resolver advisory_bundle_path '{}': {}",
+                        norm, e
+                    )),
+                    data_received: 0,
+                },
+                HashMap::new(),
+            );
+        }
+    };
+
+    if !canon_bundle.starts_with(&canon_repo) {
+        return (
+            SourceResultEntry {
+                source: "offline_bundle".to_string(),
+                source_status: "INCONCLUSIVE".to_string(),
+                dataset_id_or_version: None,
+                source_updated_at: None,
+                checked_at: Some(checked_at),
+                error_or_limitation: Some(format!(
+                    "advisory_bundle_path '{}' apunta fuera del repositorio (symlink o escape bloqueado)",
+                    bundle_rel
+                )),
+                data_received: 0,
+            },
+            HashMap::new(),
+        );
+    }
+
+    if let Ok(meta) = fs::metadata(&canon_bundle) {
+        if meta.len() > max_bytes as u64 {
+            return (
+                SourceResultEntry {
+                    source: "offline_bundle".to_string(),
+                    source_status: "INCONCLUSIVE".to_string(),
+                    dataset_id_or_version: None,
+                    source_updated_at: None,
+                    checked_at: Some(checked_at),
+                    error_or_limitation: Some(format!(
+                        "Bundle offline excede límite máximo de {} bytes",
+                        max_bytes
+                    )),
+                    data_received: 0,
+                },
+                HashMap::new(),
+            );
+        }
+    }
+
+    let actual_sha = match sha256_file(&canon_bundle) {
         Ok(s) => s,
         Err(e) => {
             return (
@@ -435,7 +596,7 @@ fn query_offline_bundle(
                     source_updated_at: None,
                     checked_at: Some(checked_at),
                     error_or_limitation: Some(format!(
-                        "No se pudo leer advisory_bundle_path '{}': {}",
+                        "No se pudo calcular SHA-256 de '{}': {}",
                         norm, e
                     )),
                     data_received: 0,
@@ -445,27 +606,25 @@ fn query_offline_bundle(
         }
     };
 
-    if let Some(exp) = expected_sha {
-        if !exp.eq_ignore_ascii_case(&actual_sha) {
-            return (
-                SourceResultEntry {
-                    source: "offline_bundle".to_string(),
-                    source_status: "INCONCLUSIVE".to_string(),
-                    dataset_id_or_version: Some(format!("sha256:{}", actual_sha)),
-                    source_updated_at: None,
-                    checked_at: Some(checked_at),
-                    error_or_limitation: Some(format!(
-                        "SHA-256 del bundle no coincide (esperado {}, observado {})",
-                        exp, actual_sha
-                    )),
-                    data_received: 0,
-                },
-                HashMap::new(),
-            );
-        }
+    if !exp_sha.eq_ignore_ascii_case(&actual_sha) {
+        return (
+            SourceResultEntry {
+                source: "offline_bundle".to_string(),
+                source_status: "INCONCLUSIVE".to_string(),
+                dataset_id_or_version: Some(format!("sha256:{}", actual_sha)),
+                source_updated_at: None,
+                checked_at: Some(checked_at),
+                error_or_limitation: Some(format!(
+                    "SHA-256 del bundle no coincide (esperado {}, observado {})",
+                    exp_sha, actual_sha
+                )),
+                data_received: 0,
+            },
+            HashMap::new(),
+        );
     }
 
-    let text = match fs::read_to_string(&full_path) {
+    let text = match fs::read_to_string(&canon_bundle) {
         Ok(t) => t,
         Err(e) => {
             return (
@@ -501,6 +660,23 @@ fn query_offline_bundle(
         }
     };
 
+    let Some(advisories) = val.get("advisories").and_then(|v| v.as_array()) else {
+        return (
+            SourceResultEntry {
+                source: "offline_bundle".to_string(),
+                source_status: "INCONCLUSIVE".to_string(),
+                dataset_id_or_version: Some(format!("sha256:{}", actual_sha)),
+                source_updated_at: None,
+                checked_at: Some(checked_at),
+                error_or_limitation: Some(
+                    "Bundle offline inválido: falta arreglo obligatorio 'advisories'".to_string(),
+                ),
+                data_received: 0,
+            },
+            HashMap::new(),
+        );
+    };
+
     let dataset_id = val
         .get("dataset_id_or_version")
         .and_then(|v| v.as_str())
@@ -510,14 +686,9 @@ fn query_offline_bundle(
         .get("source_updated_at")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
-    let advisories = val
-        .get("advisories")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
 
     let mut out: HashMap<usize, Vec<RawAdvisory>> = HashMap::new();
-    for adv in &advisories {
+    for adv in advisories {
         let eco = adv.get("ecosystem").and_then(|v| v.as_str()).unwrap_or("");
         let pkg = adv.get("package").and_then(|v| v.as_str()).unwrap_or("");
         let affected_versions: Vec<&str> = adv
@@ -574,6 +745,7 @@ fn query_offline_bundle(
                     patched_versions: patched_versions.clone(),
                     cvss_vector: None,
                     cvss_score: None,
+                    patch_info_unknown: false,
                 });
             }
         }
@@ -601,6 +773,30 @@ fn query_cisa_kev(
     let checked_at = now_rfc3339();
     match http_get_json(agent, url, max_bytes) {
         Ok(val) => {
+            let Some(vulns) = val.get("vulnerabilities").and_then(|v| v.as_array()) else {
+                return (
+                    SourceResultEntry {
+                        source: "cisa_kev".to_string(),
+                        source_status: "INCONCLUSIVE".to_string(),
+                        dataset_id_or_version: val
+                            .get("catalogVersion")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string()),
+                        source_updated_at: val
+                            .get("dateReleased")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string()),
+                        checked_at: Some(checked_at),
+                        error_or_limitation: Some(
+                            "Respuesta CISA KEV sin arreglo obligatorio 'vulnerabilities'"
+                                .to_string(),
+                        ),
+                        data_received: 0,
+                    },
+                    HashMap::new(),
+                );
+            };
+
             let version = val
                 .get("catalogVersion")
                 .and_then(|v| v.as_str())
@@ -610,26 +806,38 @@ fn query_cisa_kev(
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
             let mut map = HashMap::new();
-            let vulns = val
-                .get("vulnerabilities")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-            let count = vulns.len();
+            let mut invalid_entries = 0usize;
             for item in vulns {
-                if let Some(cve) = item.get("cveID").and_then(|v| v.as_str()) {
-                    map.insert(cve.to_string(), item);
+                if let Some(cve) = item
+                    .get("cveID")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    map.insert(cve.to_string(), item.clone());
+                } else {
+                    invalid_entries += 1;
                 }
             }
+            let (status, err) = if invalid_entries > 0 {
+                (
+                    "INCONCLUSIVE".to_string(),
+                    Some(format!(
+                        "CISA KEV contiene {} entradas sin 'cveID' válido",
+                        invalid_entries
+                    )),
+                )
+            } else {
+                ("VERIFIED_COMPLETE".to_string(), None)
+            };
             (
                 SourceResultEntry {
                     source: "cisa_kev".to_string(),
-                    source_status: "VERIFIED_COMPLETE".to_string(),
+                    source_status: status,
                     dataset_id_or_version: version,
                     source_updated_at: updated,
                     checked_at: Some(checked_at),
-                    error_or_limitation: None,
-                    data_received: count,
+                    error_or_limitation: err,
+                    data_received: vulns.len(),
                 },
                 map,
             )
@@ -649,28 +857,38 @@ fn query_cisa_kev(
     }
 }
 
+fn parse_optional_f64(val: Option<&Value>) -> Option<f64> {
+    let v = val?;
+    v.as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+}
+
+type EpssScorePair = (Option<f64>, Option<f64>);
+
 fn query_epss(
     agent: &ureq::Agent,
     base_url: &str,
     cves: &BTreeSet<String>,
     max_bytes: usize,
-) -> (SourceResultEntry, HashMap<String, (f64, f64)>) {
-    let checked_at = now_rfc3339();
+) -> (SourceResultEntry, HashMap<String, EpssScorePair>) {
     if cves.is_empty() {
         return (
             SourceResultEntry {
                 source: "epss".to_string(),
-                source_status: "VERIFIED_COMPLETE".to_string(),
-                dataset_id_or_version: Some("first.org/epss".to_string()),
+                source_status: "NOT_QUERIED".to_string(),
+                dataset_id_or_version: None,
                 source_updated_at: None,
-                checked_at: Some(checked_at),
-                error_or_limitation: None,
+                checked_at: None,
+                error_or_limitation: Some(
+                    "Sin identificadores CVE para consultar en EPSS".to_string(),
+                ),
                 data_received: 0,
             },
             HashMap::new(),
         );
     }
 
+    let checked_at = now_rfc3339();
     let cve_list: Vec<String> = cves.iter().cloned().collect();
     let mut map = HashMap::new();
     let mut total_rows = 0usize;
@@ -681,30 +899,34 @@ fn query_epss(
         let url = format!("{}{}cve={}", base_url, sep, chunk.join(","));
         match http_get_json(agent, &url, max_bytes) {
             Ok(val) => {
+                let Some(data) = val.get("data").and_then(|v| v.as_array()) else {
+                    return (
+                        SourceResultEntry {
+                            source: "epss".to_string(),
+                            source_status: "INCONCLUSIVE".to_string(),
+                            dataset_id_or_version: dataset_ver,
+                            source_updated_at: None,
+                            checked_at: Some(checked_at),
+                            error_or_limitation: Some(
+                                "Respuesta EPSS sin arreglo obligatorio 'data'".to_string(),
+                            ),
+                            data_received: total_rows,
+                        },
+                        map,
+                    );
+                };
                 if dataset_ver.is_none() {
                     dataset_ver = val
                         .get("model_version")
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_string());
                 }
-                if let Some(data) = val.get("data").and_then(|v| v.as_array()) {
-                    total_rows += data.len();
-                    for row in data {
-                        if let Some(cve) = row.get("cve").and_then(|v| v.as_str()) {
-                            let epss = row
-                                .get("epss")
-                                .and_then(|v| v.as_str())
-                                .and_then(|s| s.parse::<f64>().ok())
-                                .or_else(|| row.get("epss").and_then(|v| v.as_f64()))
-                                .unwrap_or(0.0);
-                            let pct = row
-                                .get("percentile")
-                                .and_then(|v| v.as_str())
-                                .and_then(|s| s.parse::<f64>().ok())
-                                .or_else(|| row.get("percentile").and_then(|v| v.as_f64()))
-                                .unwrap_or(0.0);
-                            map.insert(cve.to_string(), (epss, pct));
-                        }
+                total_rows += data.len();
+                for row in data {
+                    if let Some(cve) = row.get("cve").and_then(|v| v.as_str()) {
+                        let epss = parse_optional_f64(row.get("epss"));
+                        let pct = parse_optional_f64(row.get("percentile"));
+                        map.insert(cve.to_string(), (epss, pct));
                     }
                 }
             }
@@ -713,13 +935,13 @@ fn query_epss(
                     SourceResultEntry {
                         source: "epss".to_string(),
                         source_status: "INCONCLUSIVE".to_string(),
-                        dataset_id_or_version: None,
+                        dataset_id_or_version: dataset_ver,
                         source_updated_at: None,
                         checked_at: Some(checked_at),
                         error_or_limitation: Some(e),
                         data_received: total_rows,
                     },
-                    HashMap::new(),
+                    map,
                 );
             }
         }
@@ -740,6 +962,35 @@ fn query_epss(
 }
 
 pub fn handle_dependency_audit(args: &Value) -> Result<ToolEnvelope, String> {
+    if args.get("source_urls").is_some() {
+        return Err(
+            "El parámetro 'source_urls' no está permitido en la interfaz pública de dependency_audit (protección SSRF)"
+                .to_string(),
+        );
+    }
+    run_dependency_audit(args, DEFAULT_OSV_URL, DEFAULT_KEV_URL, DEFAULT_EPSS_URL)
+}
+
+pub fn handle_dependency_audit_with_urls_for_test(
+    args: &Value,
+    osv_url: Option<&str>,
+    kev_url: Option<&str>,
+    epss_url: Option<&str>,
+) -> Result<ToolEnvelope, String> {
+    run_dependency_audit(
+        args,
+        osv_url.unwrap_or(DEFAULT_OSV_URL),
+        kev_url.unwrap_or(DEFAULT_KEV_URL),
+        epss_url.unwrap_or(DEFAULT_EPSS_URL),
+    )
+}
+
+fn run_dependency_audit(
+    args: &Value,
+    osv_url: &str,
+    kev_url: &str,
+    epss_url: &str,
+) -> Result<ToolEnvelope, String> {
     let repo_path_str = args
         .get("repo_path")
         .and_then(|v| v.as_str())
@@ -761,10 +1012,27 @@ pub fn handle_dependency_audit(args: &Value) -> Result<ToolEnvelope, String> {
         .map(|n| n as usize)
         .unwrap_or(DEFAULT_MAX_RESPONSE_BYTES);
 
-    let sources_requested: Vec<String> = if let Some(arr) = args.get("sources").and_then(|v| v.as_array()) {
-        arr.iter()
-            .filter_map(|v| v.as_str().map(|s| s.to_string()))
-            .collect()
+    let sources_requested: Vec<String> = if let Some(raw_sources) = args.get("sources") {
+        let Some(arr) = raw_sources.as_array() else {
+            return Err("El parámetro 'sources' debe ser un arreglo de cadenas".to_string());
+        };
+        let mut seen = HashSet::new();
+        let mut deduped = Vec::new();
+        for item in arr {
+            let Some(s) = item.as_str() else {
+                return Err(format!(
+                    "Elemento inválido en 'sources': se esperaba string, se recibió {}",
+                    item
+                ));
+            };
+            if !matches!(s, "osv" | "cisa_kev" | "epss" | "offline_bundle") {
+                return Err(format!("Unsupported advisory source: {}", s));
+            }
+            if seen.insert(s.to_string()) {
+                deduped.push(s.to_string());
+            }
+        }
+        deduped
     } else if bundle_path.is_some() {
         vec!["offline_bundle".to_string()]
     } else {
@@ -775,36 +1043,15 @@ pub fn handle_dependency_audit(args: &Value) -> Result<ToolEnvelope, String> {
         ]
     };
 
-    for s in &sources_requested {
-        if !matches!(
-            s.as_str(),
-            "osv" | "cisa_kev" | "epss" | "offline_bundle"
-        ) {
-            return Err(format!("Unsupported advisory source: {}", s));
-        }
-    }
-
     let (inventory, mut warnings) = compute_dependency_inventory(repo_root);
     let agent = build_ureq_agent(timeout_ms);
-
-    let osv_url = args
-        .pointer("/source_urls/osv")
-        .and_then(|v| v.as_str())
-        .unwrap_or(DEFAULT_OSV_URL);
-    let kev_url = args
-        .pointer("/source_urls/cisa_kev")
-        .and_then(|v| v.as_str())
-        .unwrap_or(DEFAULT_KEV_URL);
-    let epss_url = args
-        .pointer("/source_urls/epss")
-        .and_then(|v| v.as_str())
-        .unwrap_or(DEFAULT_EPSS_URL);
 
     let mut source_results = Vec::new();
     let mut raw_by_dep: HashMap<usize, Vec<RawAdvisory>> = HashMap::new();
 
     if sources_requested.iter().any(|s| s == "osv") {
-        let (sr, found) = query_osv_source(&agent, osv_url, &inventory.dependencies, max_response_bytes);
+        let (sr, found) =
+            query_osv_source(&agent, osv_url, &inventory.dependencies, max_response_bytes);
         if let Some(ref err) = sr.error_or_limitation {
             warnings.push(format!("osv: {}", err));
         }
@@ -816,8 +1063,13 @@ pub fn handle_dependency_audit(args: &Value) -> Result<ToolEnvelope, String> {
 
     if sources_requested.iter().any(|s| s == "offline_bundle") {
         if let Some(bp) = bundle_path {
-            let (sr, found) =
-                query_offline_bundle(repo_root, bp, bundle_sha, &inventory.dependencies);
+            let (sr, found) = query_offline_bundle(
+                repo_root,
+                bp,
+                bundle_sha,
+                max_response_bytes,
+                &inventory.dependencies,
+            );
             if let Some(ref err) = sr.error_or_limitation {
                 warnings.push(format!("offline_bundle: {}", err));
             }
@@ -850,7 +1102,7 @@ pub fn handle_dependency_audit(args: &Value) -> Result<ToolEnvelope, String> {
         source_results.push(sr);
     }
 
-    let mut epss_map: HashMap<String, (f64, f64)> = HashMap::new();
+    let mut epss_map: HashMap<String, (Option<f64>, Option<f64>)> = HashMap::new();
     if sources_requested.iter().any(|s| s == "epss") {
         let mut cves = BTreeSet::new();
         for advs in raw_by_dep.values() {
@@ -903,6 +1155,7 @@ pub fn handle_dependency_audit(args: &Value) -> Result<ToolEnvelope, String> {
         let mut has_unmaintained = false;
         let mut has_deprecated = dep.deprecated.is_some();
         let mut has_patch = false;
+        let mut any_patch_unknown = false;
 
         for raw in raws {
             match raw.advisory_kind.as_str() {
@@ -915,6 +1168,8 @@ pub fn handle_dependency_audit(args: &Value) -> Result<ToolEnvelope, String> {
             }
             if !raw.patched_versions.is_empty() {
                 has_patch = true;
+            } else if raw.patch_info_unknown {
+                any_patch_unknown = true;
             }
             let cve_keys: Vec<String> = std::iter::once(raw.advisory_id.clone())
                 .chain(raw.aliases.clone())
@@ -943,8 +1198,8 @@ pub fn handle_dependency_audit(args: &Value) -> Result<ToolEnvelope, String> {
                 },
                 cvss_vector: raw.cvss_vector,
                 cvss_score: raw.cvss_score,
-                epss_score: epss.map(|(e, _)| e),
-                epss_percentile: epss.map(|(_, p)| p),
+                epss_score: epss.and_then(|(e, _)| e),
+                epss_percentile: epss.and_then(|(_, p)| p),
                 cisa_kev: in_kev,
             });
         }
@@ -969,18 +1224,14 @@ pub fn handle_dependency_audit(args: &Value) -> Result<ToolEnvelope, String> {
             "VULNERABLE" | "UNSOUND" | "POTENTIALLY_VULNERABLE" | "UNMAINTAINED" => {
                 if has_patch {
                     "PATCH_AVAILABLE"
+                } else if any_patch_unknown {
+                    "UNKNOWN"
                 } else {
                     "NO_PATCH_PUBLISHED"
                 }
             }
             "DEPRECATED" => "NOT_APPLICABLE",
-            "NO_KNOWN_ADVISORY" => {
-                if query_status == "VERIFIED_COMPLETE" {
-                    "NOT_APPLICABLE"
-                } else {
-                    "UNKNOWN"
-                }
-            }
+            "NO_KNOWN_ADVISORY" if query_status == "VERIFIED_COMPLETE" => "NOT_APPLICABLE",
             _ => "UNKNOWN",
         };
 
@@ -1005,15 +1256,22 @@ pub fn handle_dependency_audit(args: &Value) -> Result<ToolEnvelope, String> {
     }
 
     let mut coverage_matrix: Vec<CoverageMatrixEntry> = Vec::new();
-    let examined_layers: BTreeMap<String, String> = inventory
-        .manifest_units
-        .iter()
-        .map(|u| (u.ecosystem.clone(), u.lockfile_inventory_status.clone()))
-        .collect();
-    for (eco, status) in examined_layers {
+    let mut statuses_by_eco: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for u in &inventory.manifest_units {
+        statuses_by_eco
+            .entry(u.ecosystem.clone())
+            .or_default()
+            .insert(u.lockfile_inventory_status.clone());
+    }
+    for (eco, statuses) in statuses_by_eco {
+        let agg_status = if statuses.len() == 1 {
+            statuses.into_iter().next().unwrap()
+        } else {
+            "partial_manifest_only".to_string()
+        };
         coverage_matrix.push(CoverageMatrixEntry {
             layer: eco,
-            status,
+            status: agg_status,
             details: "Inventario extraído desde lockfiles/manifiestos de aplicación.".to_string(),
         });
     }
