@@ -9356,6 +9356,81 @@ fn c3_red_3_optional_timestamp_validation_and_historical_backcompat() {
     assert_eq!(res.data["db_rebuilt_from_events"], true);
 }
 
+fn json_contains_placeholder(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::String(s) => s == "...",
+        serde_json::Value::Array(arr) => arr.iter().any(json_contains_placeholder),
+        serde_json::Value::Object(obj) => obj.values().any(json_contains_placeholder),
+        _ => false,
+    }
+}
+
+fn validate_value_against_schema(
+    ctx: &str,
+    val: &serde_json::Value,
+    schema: &serde_json::Value,
+) {
+    if let Some(expected_type) = schema["type"].as_str() {
+        match expected_type {
+            "string" => assert!(val.is_string(), "{}: expected string, got {:?}", ctx, val),
+            "integer" => {
+                let n = val.as_i64().unwrap_or_else(|| panic!("{}: expected integer, got {:?}", ctx, val));
+                if let Some(min) = schema["minimum"].as_i64() {
+                    assert!(n >= min, "{}: {} < minimum {}", ctx, n, min);
+                }
+                if let Some(max) = schema["maximum"].as_i64() {
+                    assert!(n <= max, "{}: {} > maximum {}", ctx, n, max);
+                }
+            }
+            "number" => assert!(val.is_number(), "{}: expected number, got {:?}", ctx, val),
+            "boolean" => assert!(val.is_boolean(), "{}: expected boolean, got {:?}", ctx, val),
+            "array" => {
+                let arr = val.as_array().unwrap_or_else(|| panic!("{}: expected array, got {:?}", ctx, val));
+                if let Some(item_schema) = schema.get("items") {
+                    if item_schema.is_object() {
+                        for (idx, item) in arr.iter().enumerate() {
+                            validate_value_against_schema(&format!("{}[{}]", ctx, idx), item, item_schema);
+                        }
+                    }
+                }
+            }
+            "object" => {
+                let obj = val.as_object().unwrap_or_else(|| panic!("{}: expected object, got {:?}", ctx, val));
+                if let Some(reqs) = schema["required"].as_array() {
+                    for req in reqs {
+                        let k = req.as_str().unwrap();
+                        let v = obj.get(k);
+                        assert!(
+                            v.is_some() && !v.unwrap().is_null(),
+                            "{}: missing required key '{}'",
+                            ctx,
+                            k
+                        );
+                    }
+                }
+                if let Some(props) = schema["properties"].as_object() {
+                    for (k, v) in obj {
+                        let prop_schema = props.get(k).unwrap_or_else(|| {
+                            panic!("{}: unexpected unknown key '{}' in {:?}", ctx, k, obj)
+                        });
+                        validate_value_against_schema(&format!("{}.{}", ctx, k), v, prop_schema);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(allowed) = schema["enum"].as_array() {
+        assert!(
+            allowed.contains(val),
+            "{}: value {:?} not in enum {:?}",
+            ctx,
+            val,
+            allowed
+        );
+    }
+}
+
 fn assert_next_steps_satisfy_schema(env: &new_personal_mcp::models::ToolEnvelope, defs: &serde_json::Value) {
     let tools = defs.as_array().expect("tool_definitions must be array");
     for step in &env.next_steps {
@@ -9363,19 +9438,14 @@ fn assert_next_steps_satisfy_schema(env: &new_personal_mcp::models::ToolEnvelope
             .iter()
             .find(|t| t["name"].as_str() == Some(step.tool.as_str()))
             .unwrap_or_else(|| panic!("tool '{}' from {} next_steps not found in tool_definitions", step.tool, env.tool));
-        if let Some(reqs) = schema["inputSchema"]["required"].as_array() {
-            for req in reqs {
-                let key = req.as_str().unwrap();
-                let val = step.suggested_args.get(key);
-                assert!(
-                    val.is_some() && !val.unwrap().is_null(),
-                    "tool '{}' next_step -> '{}' missing required arg '{}': {:?}",
-                    env.tool,
-                    step.tool,
-                    key,
-                    step.suggested_args
-                );
-            }
+        let ctx = format!("{} -> {}", env.tool, step.tool);
+        validate_value_against_schema(&ctx, &step.suggested_args, &schema["inputSchema"]);
+
+        // Every directly executable offline suggestion (no "..." placeholders, not opt-in dependency_audit) must execute cleanly
+        if !json_contains_placeholder(&step.suggested_args) && step.tool != "dependency_audit" {
+            let exec_res = dispatch_tool(&step.tool, &step.suggested_args)
+                .unwrap_or_else(|e| panic!("{} suggested_args failed execution: {} (args: {:?})", ctx, e, step.suggested_args));
+            assert!(exec_res.ok, "{} execution returned ok=false", ctx);
         }
     }
 }
@@ -9513,6 +9583,60 @@ fn c4_red_2_panoramic_and_supply_chain_next_steps_flow_and_opt_in() {
         "must not emit expand_context without a concrete usage_site target: {:?}",
         di_no_use.next_steps
     );
+}
+
+#[test]
+fn c4_h2_h3_h4_epistemic_neutrality_and_no_fabricated_failure_mode() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nserde = \"1.0\"\n").unwrap();
+    fs::write(repo.join("Cargo.lock"), "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"serde\"]\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.200\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n").unwrap();
+    fs::write(repo.join("src/lib.rs"), "use serde::Serialize;\npub fn f() {}\n").unwrap();
+    let bp = repo.join("b.json");
+    fs::write(&bp, json!({
+        "dataset_id_or_version": "b1",
+        "advisories": [
+            { "ecosystem": "crates.io", "package": "serde", "affected_versions": ["1.0.200"], "advisory_id": "CVE-2026-9999", "advisory_kind": "vulnerability", "patched_versions": ["1.0.201"] }
+        ]
+    }).to_string()).unwrap();
+    let bsha = new_personal_mcp::git_util::sha256_file(&bp).unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    // H4: inspect_blocks template must not assume execution_model: "sync"
+    let ib = dispatch_tool("inspect_blocks", &json!({ "repo_path": repo_str, "file_path": "src/lib.rs" })).unwrap();
+    let rc_step = ib.next_steps.iter().find(|s| s.tool == "record_claim").unwrap();
+    assert_eq!(rc_step.suggested_args["block_spec"]["execution_model"], "...", "must not assume execution_model=sync");
+
+    // H3: expand_context must not preset epistemic_kind: "direct_evidence"
+    let ec = dispatch_tool("expand_context", &json!({ "repo_path": repo_str, "target": "src/lib.rs" })).unwrap();
+    assert!(
+        !ec.next_steps.iter().any(|s| s.suggested_args.get("epistemic_kind").and_then(|v| v.as_str()) == Some("direct_evidence")),
+        "expand_context must not preset direct_evidence: {:?}",
+        ec.next_steps
+    );
+    assert!(
+        ec.next_steps.iter().any(|s| s.tool == "inspect_blocks"),
+        "expand_context should suggest inspect_blocks: {:?}",
+        ec.next_steps
+    );
+
+    // H2: dependency_audit with findings must NOT fabricate spec_record failure_mode; should suggest expand_context on usage_site
+    let da = dispatch_tool("dependency_audit", &json!({
+        "repo_path": repo_str,
+        "sources": ["offline_bundle"],
+        "advisory_bundle_path": "b.json",
+        "advisory_bundle_sha256": bsha
+    })).unwrap();
+    assert!(
+        !da.next_steps.iter().any(|s| s.tool == "spec_record"),
+        "dependency_audit must not fabricate failure_mode spec_record: {:?}",
+        da.next_steps
+    );
+    let da_ec = da.next_steps.iter().find(|s| s.tool == "expand_context").expect("dependency_audit with usage_sites should suggest expand_context");
+    assert_eq!(da_ec.suggested_args["target"], "src/lib.rs");
 }
 
 

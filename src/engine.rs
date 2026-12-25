@@ -558,7 +558,7 @@ fn handle_inspect_blocks(args: &Value) -> Result<ToolEnvelope, String> {
                     "inputs": "...",
                     "outputs": "...",
                     "logic_and_invariants": "...",
-                    "execution_model": "sync",
+                    "execution_model": "...",
                     "side_effects": "...",
                     "failure_recovery": "..."
                 }
@@ -1739,18 +1739,14 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
             "unresolved_refs": unresolved_refs
         }),
         next_steps: vec![NextStep {
-            tool: "record_claim".into(),
-            reason: "Registra nuevas afirmaciones o relaciones verificadas sobre los nodos descubiertos.".into(),
+            tool: "inspect_blocks".into(),
+            reason: format!(
+                "Inspecciona los bloques concretos de '{}' para recabar evidencia directa antes de clasificar relaciones o afirmaciones.",
+                target_file_rel
+            ),
             suggested_args: json!({
                 "repo_path": profile.repo_path,
-                "dimension": "relations",
-                "statement": "...",
-                "epistemic_kind": "direct_evidence",
-                "status": "evidence_collected",
-                "evidence": [{
-                    "file_path": target_file_rel,
-                    "summary": "..."
-                }]
+                "file_path": target_file_rel
             }),
         }],
         warnings: out_warnings,
