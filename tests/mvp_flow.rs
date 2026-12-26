@@ -11113,17 +11113,29 @@ fn d2_red_11_legacy_external_profile_without_index_unified_and_corrupt_rejected(
 #[test]
 fn d2_red_12_dual_external_stores_and_unreadable_legacy_rejected() {
     struct CleanupGuard {
-        dir: std::path::PathBuf,
+        created_dir: Option<std::path::PathBuf>,
+        created_file: Option<std::path::PathBuf>,
+        chmod_dir: Option<std::path::PathBuf>,
         chmod_file: Option<std::path::PathBuf>,
     }
     impl Drop for CleanupGuard {
         fn drop(&mut self) {
             #[cfg(unix)]
-            if let Some(pf) = &self.chmod_file {
+            {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(pf, fs::Permissions::from_mode(0o644));
+                if let Some(d) = &self.chmod_dir {
+                    let _ = fs::set_permissions(d, fs::Permissions::from_mode(0o755));
+                }
+                if let Some(pf) = &self.chmod_file {
+                    let _ = fs::set_permissions(pf, fs::Permissions::from_mode(0o644));
+                }
             }
-            let _ = fs::remove_dir_all(&self.dir);
+            if let Some(pf) = &self.created_file {
+                let _ = fs::remove_file(pf);
+            }
+            if let Some(d) = &self.created_dir {
+                let _ = fs::remove_dir(d);
+            }
         }
     }
 
@@ -11168,10 +11180,17 @@ fn d2_red_12_dual_external_stores_and_unreadable_legacy_rejected() {
 
     // 2. Create a second legacy external store B at default_external_base()/<basename> for the same repo
     let legacy_dir = new_personal_mcp::profile::default_external_base().join(&basename);
+    assert!(
+        !legacy_dir.exists(),
+        "test isolation: legacy_dir {} must not pre-exist",
+        legacy_dir.display()
+    );
     fs::create_dir_all(&legacy_dir).unwrap();
     let legacy_pf = legacy_dir.join("profile.json");
     let mut guard = CleanupGuard {
-        dir: legacy_dir.clone(),
+        created_dir: Some(legacy_dir.clone()),
+        created_file: Some(legacy_pf.clone()),
+        chmod_dir: None,
         chmod_file: None,
     };
     fs::write(
@@ -11211,22 +11230,48 @@ fn d2_red_12_dual_external_stores_and_unreadable_legacy_rejected() {
         "ext_a events.jsonl must remain untouched"
     );
 
-    // 3. Unreadable legacy profile by permissions (Unix non-root) must fail in both load and init
+    // 3. Unreadable legacy profile by permissions (Unix non-root) must fail with read error
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&legacy_pf, fs::Permissions::from_mode(0o000)).unwrap();
         guard.chmod_file = Some(legacy_pf.clone());
 
-        // Only assert if OS enforces 0o000 (i.e. not running as root)
         if fs::read_to_string(&legacy_pf).is_err() {
+            let load_err = new_personal_mcp::profile::load_profile_for_repo(&repo).unwrap_err();
             assert!(
-                new_personal_mcp::profile::load_profile_for_repo(&repo).is_err(),
-                "load_profile_for_repo must fail on unreadable legacy external profile"
+                load_err.contains("Failed to read legacy external profile"),
+                "expected specific read error, got: {}",
+                load_err
             );
+            let init_err = dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap_err();
             assert!(
-                dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).is_err(),
-                "profile_init must fail on unreadable legacy external profile"
+                init_err.contains("Failed to read legacy external profile"),
+                "expected specific read error in profile_init, got: {}",
+                init_err
+            );
+        }
+
+        // Restore file perms, then make parent legacy_dir inaccessible (0o000) -> must fail with stat error, NOT NotFound
+        fs::set_permissions(&legacy_pf, fs::Permissions::from_mode(0o644)).unwrap();
+        guard.chmod_file = None;
+        fs::set_permissions(&legacy_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        guard.chmod_dir = Some(legacy_dir.clone());
+
+        if fs::symlink_metadata(&legacy_pf).is_err() {
+            let load_stat_err = new_personal_mcp::profile::load_profile_for_repo(&repo)
+                .expect_err("inaccessible legacy_dir must fail in load_profile_for_repo");
+            assert!(
+                load_stat_err.contains("Failed to stat legacy external profile"),
+                "expected stat error on inaccessible parent dir, got: {}",
+                load_stat_err
+            );
+            let init_stat_err = dispatch_tool("profile_init", &json!({ "repo_path": repo_str }))
+                .expect_err("inaccessible legacy_dir must fail in profile_init");
+            assert!(
+                init_stat_err.contains("Failed to stat legacy external profile"),
+                "expected stat error on inaccessible parent dir in profile_init, got: {}",
+                init_stat_err
             );
         }
     }

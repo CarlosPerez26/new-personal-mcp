@@ -164,8 +164,18 @@ fn inspect_legacy_external_profile(canon_repo: &Path) -> ExternalStoreState {
         .to_string();
     let legacy_dir = default_external_base().join(&project_id);
     let legacy_pf = legacy_dir.join("profile.json");
-    if !legacy_pf.exists() {
-        return ExternalStoreState::NotFound;
+    match fs::symlink_metadata(&legacy_pf) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return ExternalStoreState::NotFound;
+        }
+        Err(e) => {
+            return ExternalStoreState::Invalid(format!(
+                "Failed to stat legacy external profile {}: {}",
+                legacy_pf.display(),
+                e
+            ));
+        }
     }
 
     let raw = match fs::read_to_string(&legacy_pf) {
