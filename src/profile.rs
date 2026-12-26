@@ -23,13 +23,21 @@ pub fn detect_manifests(repo_path: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Home directory used for external storage: `HOME`, then `USERPROFILE` (Windows),
-/// else `None` (callers fall back to the OS temp dir).
-fn home_dir_env() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .filter(|v| !v.is_empty())
+/// Picks the home directory: `HOME` if non-empty, else `USERPROFILE` if non-empty, else `None`.
+pub fn resolve_home(
+    home: Option<std::ffi::OsString>,
+    userprofile: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    home.filter(|v| !v.is_empty())
+        .or_else(|| userprofile.filter(|v| !v.is_empty()))
         .map(PathBuf::from)
+}
+
+fn home_dir_env() -> Option<PathBuf> {
+    resolve_home(
+        std::env::var_os("HOME"),
+        std::env::var_os("USERPROFILE"),
+    )
 }
 
 pub fn default_external_base() -> PathBuf {

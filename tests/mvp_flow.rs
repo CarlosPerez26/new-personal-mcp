@@ -11675,3 +11675,16 @@ fn d2_red_17_sync_parent_dir_and_atomic_write_durability_contract() {
         .collect();
     assert!(leftovers.is_empty(), "temp files left: {:?}", leftovers);
 }
+
+#[test]
+fn d2_red_18_home_fallback_filters_each_variable_before_choosing() {
+    use new_personal_mcp::profile::resolve_home;
+    use std::ffi::OsString;
+    let o = |s: &str| Some(OsString::from(s));
+    assert_eq!(resolve_home(o("/h"), o("/u")), Some(std::path::PathBuf::from("/h")));
+    assert_eq!(resolve_home(o(""), o("/u")), Some(std::path::PathBuf::from("/u")));
+    assert_eq!(resolve_home(None, o("/u")), Some(std::path::PathBuf::from("/u")));
+    assert_eq!(resolve_home(o("/h"), o("")), Some(std::path::PathBuf::from("/h")));
+    assert_eq!(resolve_home(o(""), o("")), None);
+    assert_eq!(resolve_home(None, None), None);
+}
