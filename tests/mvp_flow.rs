@@ -10573,17 +10573,23 @@ fn d2_red_3_external_reinit_omitting_storage_mode_vs_explicit_in_repo() {
         "omitting storage_mode on external repo must not create .gitignore in repo"
     );
 
-    // Explicit storage_mode: "in_repo" must be distinguished from omitted and switch to in_repo
+    // Explicit storage_mode: "in_repo" must be distinguished from omitted and rejected to protect external history
     let init_explicit = dispatch_tool(
         "profile_init",
         &json!({
             "repo_path": repo_str,
             "storage_mode": "in_repo"
         }),
-    )
-    .unwrap();
-    assert_eq!(init_explicit.data["profile"]["storage_mode"], "in_repo");
-    assert!(repo.join(".personal-mcp/profile.json").exists());
+    );
+    assert!(
+        init_explicit.is_err(),
+        "explicit switch from external to in_repo must be rejected: {:?}",
+        init_explicit
+    );
+    assert!(
+        !repo.join(".personal-mcp/profile.json").exists(),
+        "rejected switch must not create .personal-mcp/profile.json"
+    );
 }
 
 #[test]
@@ -10676,6 +10682,230 @@ fn d2_red_5_two_distinct_repos_with_same_basename_never_collide_in_external_mode
         fs::canonicalize(&repo_a).unwrap()
     );
 }
+
+#[test]
+fn d2_red_6_schema_has_no_contradictory_storage_mode_default() {
+    let defs = new_personal_mcp::engine::tool_definitions();
+    let profile_init = defs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "profile_init")
+        .expect("profile_init tool definition must exist");
+    let storage_mode_schema = &profile_init["inputSchema"]["properties"]["storage_mode"];
+    assert!(
+        storage_mode_schema.get("default").is_none(),
+        "storage_mode schema must not declare default=in_repo: {}",
+        storage_mode_schema
+    );
+}
+
+#[test]
+fn d2_red_7_in_repo_rejects_switch_to_external_and_preserves_history() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let ext = tmp.path().join("ext_store");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+    let ext_str = ext.to_string_lossy().to_string();
+
+    dispatch_tool(
+        "profile_init",
+        &json!({
+            "repo_path": repo_str,
+            "storage_mode": "in_repo",
+            "project_id": "in-repo-id"
+        }),
+    )
+    .unwrap();
+
+    dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "dimension": "capabilities",
+            "statement": "in_repo claim",
+            "epistemic_kind": "direct_evidence",
+            "status": "analyzed",
+            "evidence": [{ "file_path": "src/lib.rs", "line_start": 1, "line_end": 1, "symbol": "f", "summary": "f" }]
+        }),
+    )
+    .unwrap();
+
+    let res = dispatch_tool(
+        "profile_init",
+        &json!({
+            "repo_path": repo_str,
+            "storage_mode": "external",
+            "external_dir": ext_str
+        }),
+    );
+    assert!(
+        res.is_err(),
+        "switching from in_repo to external must be rejected: {:?}",
+        res
+    );
+    assert!(
+        !ext.join("profile.json").exists(),
+        "rejected switch must not create external profile.json"
+    );
+
+    let prof = new_personal_mcp::profile::load_profile_for_repo(&repo).unwrap();
+    assert_eq!(prof.storage_mode, new_personal_mcp::models::StorageMode::InRepo);
+    assert_eq!(prof.project_id, "in-repo-id");
+}
+
+#[test]
+fn d2_red_8_corrupted_or_mismatched_external_index_fails_without_reassignment() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let other_repo = tmp.path().join("other_repo");
+    let ext = tmp.path().join("ext_store");
+    let other_ext = tmp.path().join("other_ext");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(other_repo.join("src")).unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+    fs::write(other_repo.join("src/lib.rs"), "pub fn g() {}\n").unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    let other_repo_str = other_repo.to_string_lossy().to_string();
+    let ext_str = ext.to_string_lossy().to_string();
+    let other_ext_str = other_ext.to_string_lossy().to_string();
+
+    dispatch_tool(
+        "profile_init",
+        &json!({
+            "repo_path": repo_str,
+            "storage_mode": "external",
+            "external_dir": ext_str,
+            "project_id": "repo-ext"
+        }),
+    )
+    .unwrap();
+    dispatch_tool(
+        "profile_init",
+        &json!({
+            "repo_path": other_repo_str,
+            "storage_mode": "external",
+            "external_dir": other_ext_str,
+            "project_id": "other-ext"
+        }),
+    )
+    .unwrap();
+
+    let canon_repo = fs::canonicalize(&repo).unwrap();
+    let idx_path = new_personal_mcp::profile::external_index_path(&canon_repo);
+    let original_idx = fs::read_to_string(&idx_path).unwrap();
+
+    // Case 1: Corrupted JSON in external index
+    fs::write(&idx_path, "{corrupt-json").unwrap();
+    assert!(
+        new_personal_mcp::profile::load_profile_for_repo(&repo).is_err(),
+        "load_profile_for_repo must fail on corrupted external index"
+    );
+    let reinit_omitted = dispatch_tool("profile_init", &json!({ "repo_path": repo_str }));
+    assert!(
+        reinit_omitted.is_err(),
+        "profile_init must fail rather than silently reassigning corrupted external index: {:?}",
+        reinit_omitted
+    );
+    let reinit_ext = dispatch_tool(
+        "profile_init",
+        &json!({ "repo_path": repo_str, "storage_mode": "external" }),
+    );
+    assert!(
+        reinit_ext.is_err(),
+        "profile_init(external) must fail rather than overwriting corrupted external index: {:?}",
+        reinit_ext
+    );
+    assert_eq!(
+        fs::read_to_string(&idx_path).unwrap(),
+        "{corrupt-json",
+        "corrupted index must not be silently overwritten"
+    );
+
+    // Case 2: Mismatched repo_path in referenced profile
+    let other_pf = other_ext.join("profile.json");
+    fs::write(
+        &idx_path,
+        serde_json::to_string_pretty(&json!({
+            "repo_path": canon_repo,
+            "profile_path": other_pf
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        new_personal_mcp::profile::load_profile_for_repo(&repo).is_err(),
+        "load_profile_for_repo must fail on mismatched external index"
+    );
+    assert!(
+        dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).is_err(),
+        "profile_init must fail on mismatched external index"
+    );
+
+    // Restore original index so temp cleanup / any later checks are clean
+    fs::write(&idx_path, original_idx).unwrap();
+}
+
+#[test]
+fn d2_red_9_external_dir_change_rejected_while_same_dir_is_idempotent() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let ext_a = tmp.path().join("ext_a");
+    let ext_b = tmp.path().join("ext_b");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+    let ext_a_str = ext_a.to_string_lossy().to_string();
+    let ext_b_str = ext_b.to_string_lossy().to_string();
+
+    dispatch_tool(
+        "profile_init",
+        &json!({
+            "repo_path": repo_str,
+            "storage_mode": "external",
+            "external_dir": ext_a_str,
+            "project_id": "ext-a-id"
+        }),
+    )
+    .unwrap();
+
+    // Same external_dir (even with trailing /.) must remain idempotent
+    let same_dir = format!("{}/.", ext_a_str);
+    let init_same = dispatch_tool(
+        "profile_init",
+        &json!({
+            "repo_path": repo_str,
+            "storage_mode": "external",
+            "external_dir": same_dir
+        }),
+    )
+    .unwrap();
+    assert_eq!(init_same.data["existed"], true);
+    assert_eq!(init_same.data["profile"]["project_id"], "ext-a-id");
+
+    // Different external_dir must be rejected to avoid silently splitting history
+    let init_diff = dispatch_tool(
+        "profile_init",
+        &json!({
+            "repo_path": repo_str,
+            "storage_mode": "external",
+            "external_dir": ext_b_str
+        }),
+    );
+    assert!(
+        init_diff.is_err(),
+        "changing external_dir on existing external repo must be rejected: {:?}",
+        init_diff
+    );
+    assert!(
+        !ext_b.join("profile.json").exists(),
+        "rejected external_dir change must not create new profile.json in ext_b"
+    );
+}
+
 
 
 

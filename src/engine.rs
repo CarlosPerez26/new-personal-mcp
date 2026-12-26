@@ -21,7 +21,7 @@ pub fn tool_definitions() -> Value {
                 "properties": {
                     "repo_path": { "type": "string", "description": "Ruta al repositorio objetivo" },
                     "project_id": { "type": "string", "description": "Identificador opcional del proyecto (por defecto se infiere de package.json/Cargo.toml)" },
-                    "storage_mode": { "type": "string", "enum": ["in_repo", "external"], "default": "in_repo" },
+                    "storage_mode": { "type": "string", "enum": ["in_repo", "external"], "description": "Opcional. Si se omite, preserva el almacenamiento existente (in_repo o external); en repositorios nuevos usa 'in_repo'." },
                     "external_dir": { "type": "string", "description": "Ruta externa opcional si storage_mode=external" },
                     "exclude_globs": { "type": "array", "items": { "type": "string" } },
                     "use_git_info_exclude": { "type": "boolean", "default": false },

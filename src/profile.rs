@@ -63,25 +63,90 @@ fn repo_short_hash(canon_repo: &Path) -> String {
     )
 }
 
-fn read_external_index_profile(canon_repo: &Path) -> Option<(PathBuf, ProjectProfile)> {
+enum ExternalIndexState {
+    NotFound,
+    Valid(PathBuf, ProjectProfile),
+    InvalidIndex(String),
+    ProfileMismatch(String),
+}
+
+fn inspect_external_index(canon_repo: &Path) -> ExternalIndexState {
     let idx_path = external_index_path(canon_repo);
     if !idx_path.exists() {
-        return None;
+        return ExternalIndexState::NotFound;
     }
-    let idx_raw = fs::read_to_string(&idx_path).ok()?;
-    let idx_val: serde_json::Value = serde_json::from_str(&idx_raw).ok()?;
-    let p = idx_val.get("profile_path").and_then(|v| v.as_str())?;
+    let idx_raw = match fs::read_to_string(&idx_path) {
+        Ok(s) => s,
+        Err(e) => {
+            return ExternalIndexState::InvalidIndex(format!(
+                "Failed to read external index {}: {}",
+                idx_path.display(),
+                e
+            ));
+        }
+    };
+    let idx_val: serde_json::Value = match serde_json::from_str(&idx_raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return ExternalIndexState::InvalidIndex(format!(
+                "Invalid external index JSON {}: {}",
+                idx_path.display(),
+                e
+            ));
+        }
+    };
+    let p = match idx_val.get("profile_path").and_then(|v| v.as_str()) {
+        Some(s) if !s.trim().is_empty() => s,
+        _ => {
+            return ExternalIndexState::InvalidIndex(format!(
+                "External index {} missing valid 'profile_path'",
+                idx_path.display()
+            ));
+        }
+    };
     let pf = PathBuf::from(p);
     if !pf.exists() {
-        return None;
+        return ExternalIndexState::InvalidIndex(format!(
+            "External index {} points to missing profile {}",
+            idx_path.display(),
+            pf.display()
+        ));
     }
-    let raw = fs::read_to_string(&pf).ok()?;
-    let prof: ProjectProfile = serde_json::from_str(&raw).ok()?;
+    let raw = match fs::read_to_string(&pf) {
+        Ok(s) => s,
+        Err(e) => {
+            return ExternalIndexState::InvalidIndex(format!(
+                "Failed to read external profile {}: {}",
+                pf.display(),
+                e
+            ));
+        }
+    };
+    let prof: ProjectProfile = match serde_json::from_str(&raw) {
+        Ok(p) => p,
+        Err(e) => {
+            return ExternalIndexState::InvalidIndex(format!(
+                "Invalid external profile JSON {}: {}",
+                pf.display(),
+                e
+            ));
+        }
+    };
     if !profile_matches_repo(&prof, canon_repo) {
-        return None;
+        return ExternalIndexState::ProfileMismatch(format!(
+            "External profile {} belongs to '{}' rather than '{}'",
+            pf.display(),
+            prof.repo_path,
+            canon_repo.display()
+        ));
     }
-    let storage_dir = pf.parent()?.to_path_buf();
-    Some((storage_dir, prof))
+    match pf.parent() {
+        Some(parent) => ExternalIndexState::Valid(parent.to_path_buf(), prof),
+        None => ExternalIndexState::InvalidIndex(format!(
+            "External profile path {} has no parent directory",
+            pf.display()
+        )),
+    }
 }
 
 pub fn load_profile_for_repo(repo_path: &Path) -> Result<ProjectProfile, String> {
@@ -101,24 +166,12 @@ pub fn load_profile_for_repo(repo_path: &Path) -> Result<ProjectProfile, String>
         return Ok(prof);
     }
 
-    let idx_path = external_index_path(&canon_repo);
-    if idx_path.exists() {
-        if let Ok(idx_raw) = fs::read_to_string(&idx_path) {
-            if let Ok(idx_val) = serde_json::from_str::<serde_json::Value>(&idx_raw) {
-                if let Some(p) = idx_val.get("profile_path").and_then(|v| v.as_str()) {
-                    let pf = PathBuf::from(p);
-                    if pf.exists() {
-                        let raw = fs::read_to_string(&pf)
-                            .map_err(|e| format!("Failed to read {}: {}", pf.display(), e))?;
-                        let prof: ProjectProfile = serde_json::from_str(&raw)
-                            .map_err(|e| format!("Invalid external profile JSON: {}", e))?;
-                        if profile_matches_repo(&prof, &canon_repo) {
-                            return Ok(prof);
-                        }
-                    }
-                }
-            }
+    match inspect_external_index(&canon_repo) {
+        ExternalIndexState::Valid(_, prof) => return Ok(prof),
+        ExternalIndexState::InvalidIndex(err) | ExternalIndexState::ProfileMismatch(err) => {
+            return Err(err);
         }
+        ExternalIndexState::NotFound => {}
     }
 
     let project_id = canon_repo
@@ -185,11 +238,40 @@ pub fn init_or_load_profile(
     let canon_repo = fs::canonicalize(repo_path)
         .map_err(|e| format!("Invalid repo_path {}: {}", repo_path.display(), e))?;
 
-    let existing_external = read_external_index_profile(&canon_repo);
+    let in_repo_exists = profile_path_in_repo(&canon_repo).exists();
+    let existing_external = match inspect_external_index(&canon_repo) {
+        ExternalIndexState::NotFound => None,
+        ExternalIndexState::Valid(dir, prof) => Some((dir, prof)),
+        ExternalIndexState::InvalidIndex(err) | ExternalIndexState::ProfileMismatch(err) => {
+            return Err(err);
+        }
+    };
+
+    if let Some(requested_mode) = &storage_mode {
+        match requested_mode {
+            StorageMode::InRepo if existing_external.is_some() && !in_repo_exists => {
+                let ext_dir = &existing_external.as_ref().unwrap().0;
+                return Err(format!(
+                    "Repository {} already has an external store at {}. Switching from external to in_repo is rejected to avoid splitting history.",
+                    canon_repo.display(),
+                    ext_dir.display()
+                ));
+            }
+            StorageMode::External if in_repo_exists && existing_external.is_none() => {
+                return Err(format!(
+                    "Repository {} already has an in-repo store at {}. Switching from in_repo to external is rejected to avoid splitting history.",
+                    canon_repo.display(),
+                    canon_repo.join(".personal-mcp").display()
+                ));
+            }
+            _ => {}
+        }
+    }
+
     let storage_mode: StorageMode = match storage_mode {
         Some(m) => m,
         None => {
-            if profile_path_in_repo(&canon_repo).exists() {
+            if in_repo_exists {
                 StorageMode::InRepo
             } else if existing_external.is_some() {
                 StorageMode::External
@@ -204,22 +286,41 @@ pub fn init_or_load_profile(
         StorageMode::External => {
             if let Some(dir) = external_dir {
                 let dir_path = PathBuf::from(dir);
-                let candidate_pf = dir_path.join("profile.json");
-                if candidate_pf.exists() {
-                    let raw = fs::read_to_string(&candidate_pf).map_err(|e| {
-                        format!("Failed to read {}: {}", candidate_pf.display(), e)
-                    })?;
-                    let existing: ProjectProfile = serde_json::from_str(&raw)
-                        .map_err(|e| format!("Invalid external profile JSON: {}", e))?;
-                    if !profile_matches_repo(&existing, &canon_repo) {
+                if let Some((existing_ext_dir, _)) = &existing_external {
+                    let same_dir = match (
+                        fs::canonicalize(&dir_path),
+                        fs::canonicalize(existing_ext_dir),
+                    ) {
+                        (Ok(a), Ok(b)) => a == b,
+                        _ => dir_path == *existing_ext_dir,
+                    };
+                    if !same_dir {
                         return Err(format!(
-                            "external_dir {} already belongs to another repository ({})",
-                            dir_path.display(),
-                            existing.repo_path
+                            "Repository {} already has an external store at {}. Changing external_dir to {} is rejected to avoid splitting history.",
+                            canon_repo.display(),
+                            existing_ext_dir.display(),
+                            dir_path.display()
                         ));
                     }
+                    existing_ext_dir.clone()
+                } else {
+                    let candidate_pf = dir_path.join("profile.json");
+                    if candidate_pf.exists() {
+                        let raw = fs::read_to_string(&candidate_pf).map_err(|e| {
+                            format!("Failed to read {}: {}", candidate_pf.display(), e)
+                        })?;
+                        let existing: ProjectProfile = serde_json::from_str(&raw)
+                            .map_err(|e| format!("Invalid external profile JSON: {}", e))?;
+                        if !profile_matches_repo(&existing, &canon_repo) {
+                            return Err(format!(
+                                "external_dir {} already belongs to another repository ({})",
+                                dir_path.display(),
+                                existing.repo_path
+                            ));
+                        }
+                    }
+                    dir_path
                 }
-                dir_path
             } else if let Some((ext_dir, _)) = existing_external {
                 ext_dir
             } else {
