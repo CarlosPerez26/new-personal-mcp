@@ -11393,6 +11393,134 @@ fn d2_red_13_inaccessible_index_and_in_repo_profile_fail_without_fallback() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn d2_red_14_external_index_write_failure_errors_and_preserves_existing_data() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct ChmodCleanup(Vec<(std::path::PathBuf, u32)>);
+    impl Drop for ChmodCleanup {
+        fn drop(&mut self) {
+            for (p, mode) in self.0.iter().rev() {
+                let _ = fs::set_permissions(p, fs::Permissions::from_mode(*mode));
+            }
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let mut cleanup = ChmodCleanup(Vec::new());
+
+    // Case 1: Re-init existing external store when idx_path is read-only (0o444):
+    // must return explicit error and preserve pre-existing profile.json and events.jsonl untouched.
+    let repo = tmp.path().join("repo");
+    let ext = tmp.path().join("ext_store");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+    let ext_str = ext.to_string_lossy().to_string();
+
+    dispatch_tool(
+        "profile_init",
+        &json!({
+            "repo_path": repo_str,
+            "storage_mode": "external",
+            "external_dir": ext_str,
+            "project_id": "keep-existing-id"
+        }),
+    )
+    .unwrap();
+    dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "dimension": "capabilities",
+            "statement": "existing claim",
+            "epistemic_kind": "direct_evidence",
+            "status": "analyzed",
+            "evidence": [{ "file_path": "src/lib.rs", "line_start": 1, "line_end": 1, "symbol": "f", "summary": "f" }]
+        }),
+    )
+    .unwrap();
+
+    let pf_before = fs::read(ext.join("profile.json")).unwrap();
+    let events_before = fs::read(ext.join("events.jsonl")).unwrap();
+    let canon_repo = fs::canonicalize(&repo).unwrap();
+    let idx_path = new_personal_mcp::profile::external_index_path(&canon_repo);
+
+    fs::set_permissions(&idx_path, fs::Permissions::from_mode(0o444)).unwrap();
+    cleanup.0.push((idx_path.clone(), 0o644));
+
+    if fs::write(&idx_path, "{}").is_err() {
+        let reinit_res = dispatch_tool(
+            "profile_init",
+            &json!({
+                "repo_path": repo_str,
+                "project_id": "new-id-should-not-persist"
+            }),
+        );
+        assert!(
+            reinit_res.is_err(),
+            "profile_init must fail when external index cannot be written: {:?}",
+            reinit_res
+        );
+        let err = reinit_res.unwrap_err();
+        assert!(
+            err.contains("Failed to write external index"),
+            "expected explicit external index write error, got: {}",
+            err
+        );
+        assert_eq!(
+            fs::read(ext.join("profile.json")).unwrap(),
+            pf_before,
+            "pre-existing profile.json must not be overwritten when index write fails"
+        );
+        assert_eq!(
+            fs::read(ext.join("events.jsonl")).unwrap(),
+            events_before,
+            "pre-existing events.jsonl must remain untouched"
+        );
+    }
+    fs::set_permissions(&idx_path, fs::Permissions::from_mode(0o644)).unwrap();
+    cleanup.0.pop();
+
+    // Case 2: New external store where profile.json write fails (read-only ext_dir 0o555)
+    // must not leave a dangling external index pointing to a missing profile.json.
+    let repo2 = tmp.path().join("repo2");
+    let ext2 = tmp.path().join("ext2_ro");
+    fs::create_dir_all(repo2.join("src")).unwrap();
+    fs::write(repo2.join("src/lib.rs"), "pub fn g() {}\n").unwrap();
+    fs::create_dir_all(&ext2).unwrap();
+    fs::set_permissions(&ext2, fs::Permissions::from_mode(0o555)).unwrap();
+    cleanup.0.push((ext2.clone(), 0o755));
+
+    let repo2_str = repo2.to_string_lossy().to_string();
+    let ext2_str = ext2.to_string_lossy().to_string();
+    let canon_repo2 = fs::canonicalize(&repo2).unwrap();
+    let idx_path2 = new_personal_mcp::profile::external_index_path(&canon_repo2);
+
+    if fs::write(ext2.join("probe"), "x").is_err() {
+        let init2 = dispatch_tool(
+            "profile_init",
+            &json!({
+                "repo_path": repo2_str,
+                "storage_mode": "external",
+                "external_dir": ext2_str
+            }),
+        );
+        assert!(
+            init2.is_err(),
+            "profile_init must fail when profile.json cannot be written: {:?}",
+            init2
+        );
+        assert!(
+            !idx_path2.exists(),
+            "failed new external init must not leave a dangling index at {}",
+            idx_path2.display()
+        );
+    }
+}
+
+
 
 
 

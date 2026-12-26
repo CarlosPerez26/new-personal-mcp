@@ -589,19 +589,40 @@ pub fn init_or_load_profile(
     profile.repo_path = canon_repo.to_string_lossy().to_string();
     let serialized = serde_json::to_string_pretty(&profile)
         .map_err(|e| format!("Failed to serialize profile: {}", e))?;
-    fs::write(&profile_file, serialized)
-        .map_err(|e| format!("Failed to write {}: {}", profile_file.display(), e))?;
 
     if profile.storage_mode == StorageMode::External {
         let idx_path = external_index_path(&canon_repo);
+        let idx_existed = idx_path.exists();
         if let Some(parent) = idx_path.parent() {
-            let _ = fs::create_dir_all(parent);
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "Failed to create external index dir {}: {}",
+                    parent.display(),
+                    e
+                )
+            })?;
         }
         let idx_json = serde_json::json!({
             "repo_path": profile.repo_path,
             "profile_path": profile_file.to_string_lossy()
         });
-        let _ = fs::write(&idx_path, idx_json.to_string());
+        fs::write(&idx_path, idx_json.to_string()).map_err(|e| {
+            format!(
+                "Failed to write external index {}: {}",
+                idx_path.display(),
+                e
+            )
+        })?;
+
+        if let Err(e) = fs::write(&profile_file, serialized) {
+            if !existed && !idx_existed {
+                let _ = fs::remove_file(&idx_path);
+            }
+            return Err(format!("Failed to write {}: {}", profile_file.display(), e));
+        }
+    } else {
+        fs::write(&profile_file, serialized)
+            .map_err(|e| format!("Failed to write {}: {}", profile_file.display(), e))?;
     }
 
     Ok((profile, existed))
