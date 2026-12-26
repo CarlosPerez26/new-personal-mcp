@@ -10216,6 +10216,206 @@ fn d1_red_5_workspace_glob_and_explicit_members_respect_scope_policy() {
     assert_eq!(profile_before, profile_after, "profile.json must remain untouched");
 }
 
+#[cfg(unix)]
+#[test]
+fn d1_red_6_internal_symlink_to_excluded_scope_omitted() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("crates/core/src")).unwrap();
+    fs::create_dir_all(repo.join("crates/excluded_secret/src")).unwrap();
+    fs::create_dir_all(repo.join("crates/visible_alias/src")).unwrap();
+
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/core\", \"crates/visible_alias\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("crates/core/Cargo.toml"),
+        "[package]\nname = \"core\"\nversion = \"0.1.0\"\n[dependencies]\nserde = \"1.0\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("crates/core/src/lib.rs"), "pub fn c() {}\n").unwrap();
+
+    fs::write(
+        repo.join("crates/excluded_secret/Cargo.toml"),
+        "[package]\nname = \"excluded_secret\"\nversion = \"0.1.0\"\n[dependencies]\ncanary_excluded_alias_dep = \"1.0\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("crates/excluded_secret/src/lib.rs"), "pub fn e() {}\n").unwrap();
+
+    // Symlink inside visible_alias pointing to excluded_secret/Cargo.toml
+    symlink(
+        repo.join("crates/excluded_secret/Cargo.toml"),
+        repo.join("crates/visible_alias/Cargo.toml"),
+    )
+    .unwrap();
+    fs::write(repo.join("crates/visible_alias/src/lib.rs"), "pub fn v() {}\n").unwrap();
+
+    fs::write(
+        repo.join("Cargo.lock"),
+        "version = 3\n\n[[package]]\nname = \"core\"\nversion = \"0.1.0\"\ndependencies = [\"serde\"]\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.200\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"canary_excluded_alias_dep\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool(
+        "profile_init",
+        &json!({
+            "repo_path": repo_str,
+            "exclude_globs": [".git", "target", ".personal-mcp", "Cargo.lock", "crates/excluded_secret"]
+        }),
+    )
+    .unwrap();
+
+    let inv = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+    let deps = inv.data["dependencies"].as_array().unwrap();
+    let alias_dep = deps.iter().find(|d| d["name"] == "canary_excluded_alias_dep").unwrap();
+    assert_ne!(
+        alias_dep["dependency_kind"], "direct",
+        "internal symlink to ScopePolicy-excluded target must not be read or classify dep as direct: {}",
+        alias_dep
+    );
+    assert!(
+        alias_dep["declared_in"].is_null(),
+        "internal symlink to excluded target must not leak declared_in: {}",
+        alias_dep
+    );
+    let notes = inv.data["manifest_units"][0]["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        notes.contains("excluded_by_scope"),
+        "internal symlink to excluded target must emit excluded_by_scope: {}",
+        notes
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn d1_red_7_glob_escape_and_symlink_in_glob_tree_rejected() {
+    use std::os::unix::fs::symlink;
+
+    let parent = TempDir::new().unwrap();
+    let outside = parent.path().join("outside_glob");
+    let repo = parent.path().join("repo");
+    fs::create_dir_all(outside.join("src")).unwrap();
+    fs::create_dir_all(repo.join("crates/real/src")).unwrap();
+
+    fs::write(
+        outside.join("Cargo.toml"),
+        "[package]\nname = \"outside_glob\"\nversion = \"0.1.0\"\n[dependencies]\ncanary_glob_dep = \"5.5.5\"\n",
+    )
+    .unwrap();
+    fs::write(outside.join("src/lib.rs"), "pub fn g() {}\n").unwrap();
+
+    // Symlink inside crates/* pointing outside repo_root + glob ../* in members
+    symlink(&outside, repo.join("crates/link_out")).unwrap();
+
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/*\", \"../*\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("crates/real/Cargo.toml"),
+        "[package]\nname = \"real\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("crates/real/src/lib.rs"), "pub fn r() {}\n").unwrap();
+    fs::write(
+        repo.join("Cargo.lock"),
+        "version = 3\n\n[[package]]\nname = \"real\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    let inv = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+    let inv_json = serde_json::to_string(&inv).unwrap();
+    assert!(
+        !inv_json.contains("canary_glob_dep"),
+        "glob escape or symlink inside glob tree must never read outside Cargo.toml: {}",
+        inv_json
+    );
+    assert_eq!(inv.data["lockfile_inventory_status"], "partial_manifest_only");
+    let notes = inv.data["manifest_units"][0]["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        notes.contains("rejected_outside_root"),
+        "glob ../* escape must emit rejected_outside_root: {}",
+        notes
+    );
+}
+
+#[test]
+fn d1_red_8_nested_member_path_dep_escape_propagates_rejected_and_partial() {
+    let parent = TempDir::new().unwrap();
+    let outside = parent.path().join("outside_nested_lib");
+    let repo = parent.path().join("repo");
+    fs::create_dir_all(outside.join("src")).unwrap();
+    fs::create_dir_all(repo.join("crates/level1/nested/src")).unwrap();
+
+    fs::write(
+        outside.join("Cargo.toml"),
+        "[package]\nname = \"ext_nested\"\nversion = \"0.1.0\"\n[lib]\nname = \"canary_nested_ext_lib\"\n",
+    )
+    .unwrap();
+    fs::write(outside.join("src/lib.rs"), "pub fn z() {}\n").unwrap();
+
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/level1/nested\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("crates/level1/nested/Cargo.toml"),
+        "[package]\nname = \"nested\"\nversion = \"0.1.0\"\n[dependencies]\next_nested = { path = \"../../../../outside_nested_lib\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("crates/level1/nested/src/lib.rs"),
+        "use canary_nested_ext_lib::z;\npub fn run() { z(); }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("Cargo.lock"),
+        "version = 3\n\n[[package]]\nname = \"nested\"\nversion = \"0.1.0\"\ndependencies = [\"ext_nested\"]\n\n[[package]]\nname = \"ext_nested\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    let inv = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+    let inv_json = serde_json::to_string(&inv).unwrap();
+    assert!(
+        !inv_json.contains("canary_nested_ext_lib"),
+        "nested member path dep escape must never read outside Cargo.toml: {}",
+        inv_json
+    );
+    assert_eq!(inv.data["lockfile_inventory_status"], "partial_manifest_only");
+    let warnings = inv.warnings.join("\n");
+    assert!(
+        warnings.contains("rejected_outside_root"),
+        "nested member path dep escape must propagate rejected_outside_root warning: {}",
+        warnings
+    );
+}
+
+
 
 
 

@@ -744,6 +744,10 @@ fn read_confined_file(
             if !canon_t.is_file() {
                 return ConfinedRead::Missing { rel_path: norm_rel };
             }
+            let canon_rel = normalize_rel(canon_root, &canon_t);
+            if policy.should_omit_file(&canon_rel, ScanOperation::SupplyChainManifests) {
+                return ConfinedRead::ExcludedByScope { rel_path: canon_rel };
+            }
             match fs::read(&canon_t) {
                 Ok(bytes) => ConfinedRead::Ok {
                     rel_path: norm_rel,
@@ -850,6 +854,47 @@ fn expand_cargo_workspace_members(
     for pat in members {
         let pat_clean = pat.trim_start_matches("./").trim_end_matches('/');
         if pat.contains('*') || pat.contains('?') || pat.contains('[') {
+            let pat_p = Path::new(pat.trim());
+            let mut escapes = pat_p.is_absolute();
+            if !escapes {
+                let canon_unit =
+                    fs::canonicalize(unit_dir_abs).unwrap_or_else(|_| unit_dir_abs.to_path_buf());
+                let mut depth: usize = canon_unit
+                    .strip_prefix(canon_root)
+                    .map(|r| {
+                        r.components()
+                            .filter(|c| matches!(c, std::path::Component::Normal(_)))
+                            .count()
+                    })
+                    .unwrap_or(0);
+                for comp in pat_p.components() {
+                    match comp {
+                        std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                            escapes = true;
+                            break;
+                        }
+                        std::path::Component::ParentDir => {
+                            if depth == 0 {
+                                escapes = true;
+                                break;
+                            }
+                            depth -= 1;
+                        }
+                        std::path::Component::Normal(_) => depth += 1,
+                        std::path::Component::CurDir => {}
+                    }
+                }
+            }
+            if escapes {
+                walk_failed = true;
+                let msg = format!(
+                    "rejected_outside_root: patrón glob '{}' escapa de repo_root",
+                    pat
+                );
+                notes.push(msg.clone());
+                warnings_out.push(msg);
+                continue;
+            }
             for (rel, abs) in &discovered_dirs {
                 if cargo_glob_matches(pat_clean, rel) && !is_workspace_excluded(rel, excludes) {
                     out.insert(abs.clone());
