@@ -12234,6 +12234,17 @@ fn r2_red_3_batch_commit_and_sqlite_rebuild_recovery_preserve_atomicity() {
     let repo_str = repo.to_string_lossy().to_string();
 
     assert!(dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap().ok);
+    assert!(dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "statement": "seed event so events.jsonl exists",
+            "dimension": "domain_and_capabilities",
+            "epistemic_kind": "direct_evidence",
+            "status": "analyzed",
+            "evidence": [{ "file_path": "src/a.rs", "line_start": 1, "line_end": 1, "summary": "seed" }]
+        }),
+    ).unwrap().ok);
     let profile = load_profile_for_repo(repo).unwrap();
     let db_backup = fs::read(&profile.db_path).unwrap();
 
@@ -12404,6 +12415,17 @@ fn r2_red_5_sqlite_failure_after_events_persisted_reports_explicit_persisted_err
     let repo_str = repo.to_string_lossy().to_string();
 
     assert!(dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap().ok);
+    assert!(dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "statement": "seed event so events.jsonl exists",
+            "dimension": "domain_and_capabilities",
+            "epistemic_kind": "direct_evidence",
+            "status": "analyzed",
+            "evidence": [{ "file_path": "src/a.rs", "line_start": 1, "line_end": 1, "summary": "seed" }]
+        }),
+    ).unwrap().ok);
     let profile = load_profile_for_repo(repo).unwrap();
     let (mut store, _) = KnowledgeStore::open_and_sync(&profile).unwrap();
 
@@ -12496,5 +12518,71 @@ fn r2_red_6_truncated_tail_line_fails_with_diagnostics_without_mutating_events()
         fs::read(&profile.events_path).unwrap(),
         expected_bytes,
         "C1 must never mutate events.jsonl automatically"
+    );
+}
+
+#[test]
+fn r2_red_7_post_persist_sha256_failure_triggers_resync_or_explicit_persisted_error() {
+    use new_personal_mcp::profile::load_profile_for_repo;
+    use new_personal_mcp::models::HistoryEvent;
+    use new_personal_mcp::storage::KnowledgeStore;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/a.rs"), "pub fn f() -> i32 { 1 }\n").unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    assert!(dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap().ok);
+    assert!(dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "statement": "seed event so events.jsonl exists",
+            "dimension": "domain_and_capabilities",
+            "epistemic_kind": "direct_evidence",
+            "status": "analyzed",
+            "evidence": [{ "file_path": "src/a.rs", "line_start": 1, "line_end": 1, "summary": "seed" }]
+        }),
+    ).unwrap().ok);
+    let profile = load_profile_for_repo(repo).unwrap();
+    let (mut store, _) = KnowledgeStore::open_and_sync(&profile).unwrap();
+
+    // Case 1: sha256_file fails after events.jsonl is persisted, but resync succeeds.
+    let ev = HistoryEvent {
+        schema_version: 1,
+        event_id: "ev-post-1".into(),
+        session_id: "s1".into(),
+        entity_type: "claim".into(),
+        entity_id: "clm-post-1".into(),
+        action: "upserted".into(),
+        payload: json!({
+            "dimension": "domain_and_capabilities",
+            "statement": "post persist ok",
+            "epistemic_kind": "direct_evidence",
+            "status": "analyzed",
+            "evidence_ids": []
+        }),
+        git_ref: "HEAD".into(),
+        ts: new_personal_mcp::git_util::now_utc_rfc3339(),
+    };
+    let ok_res = store.project_persisted_batch(&[ev.clone()], Some(Err("simulated sha256 read failure".into())));
+    assert!(ok_res.is_ok(), "controlled resync should recover from post-persist sha256 error: {:?}", ok_res);
+
+    // Case 2: sha256_file fails AND resync fails (simulated by trigger) -> explicit persisted error.
+    store
+        .conn
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_he_post BEFORE INSERT ON history_events
+             BEGIN SELECT RAISE(ABORT, 'simulated resync failure'); END;",
+        )
+        .unwrap();
+    let err = store
+        .project_persisted_batch(&[ev], Some(Err("simulated sha256 read failure".into())))
+        .unwrap_err();
+    assert!(
+        err.contains("events.jsonl") && err.contains("persisted") && err.contains("DO NOT blindly retry"),
+        "post-persist sha256 failure must warn events.jsonl was persisted: {}",
+        err
     );
 }

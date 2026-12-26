@@ -513,14 +513,25 @@ impl KnowledgeStore {
             return Err(format!("Failed to append event batch: {}", e));
         }
 
-        let updated_sha = sha256_file(Path::new(&self.events_path))?;
+        self.project_persisted_batch(&events, None)?;
+        Ok(events)
+    }
 
-        let sqlite_res: Result<(), String> = (|| {
+    pub fn project_persisted_batch(
+        &mut self,
+        events: &[HistoryEvent],
+        sha_override: Option<Result<String, String>>,
+    ) -> Result<(), String> {
+        let post_persist_res: Result<(), String> = (|| {
+            let updated_sha = match sha_override {
+                Some(res) => res?,
+                None => sha256_file(Path::new(&self.events_path))?,
+            };
             self.conn
                 .execute_batch("BEGIN IMMEDIATE;")
                 .map_err(|e| format!("Failed to begin batch transaction: {}", e))?;
             let tx_res: Result<(), String> = (|| {
-                for ev in &events {
+                for ev in events {
                     self.apply_event_to_db(ev)?;
                 }
                 self.conn
@@ -541,17 +552,17 @@ impl KnowledgeStore {
             Ok(())
         })();
 
-        if let Err(err) = sqlite_res {
+        if let Err(err) = post_persist_res {
             if self.sync_from_events_if_needed(true).is_ok() {
-                return Ok(events);
+                return Ok(());
             }
             return Err(format!(
-                "Events WERE persisted to events.jsonl, but SQLite projection failed ({}). SQLite requires synchronization from events.jsonl (e.g., via context_resume); DO NOT blindly retry this operation to avoid semantic duplication.",
+                "Events WERE persisted to events.jsonl, but post-persistence projection failed ({}). SQLite requires synchronization from events.jsonl (e.g., via context_resume); DO NOT blindly retry this operation to avoid semantic duplication.",
                 err
             ));
         }
 
-        Ok(events)
+        Ok(())
     }
 
     fn apply_event_to_db(&self, ev: &HistoryEvent) -> Result<(), String> {
