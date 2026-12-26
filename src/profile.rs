@@ -153,17 +153,10 @@ enum ExternalStoreState {
     NotFound,
     Valid(PathBuf, ProjectProfile),
     Invalid(String),
+    Conflicting(PathBuf, PathBuf),
 }
 
-fn inspect_external_store(canon_repo: &Path) -> ExternalStoreState {
-    match inspect_external_index(canon_repo) {
-        ExternalIndexState::Valid(dir, prof) => return ExternalStoreState::Valid(dir, prof),
-        ExternalIndexState::InvalidIndex(err) | ExternalIndexState::ProfileMismatch(err) => {
-            return ExternalStoreState::Invalid(err);
-        }
-        ExternalIndexState::NotFound => {}
-    }
-
+fn inspect_legacy_external_profile(canon_repo: &Path) -> ExternalStoreState {
     let project_id = canon_repo
         .file_name()
         .and_then(|n| n.to_str())
@@ -202,11 +195,43 @@ fn inspect_external_store(canon_repo: &Path) -> ExternalStoreState {
     }
 }
 
+fn inspect_external_store(canon_repo: &Path) -> ExternalStoreState {
+    match inspect_external_index(canon_repo) {
+        ExternalIndexState::InvalidIndex(err) | ExternalIndexState::ProfileMismatch(err) => {
+            ExternalStoreState::Invalid(err)
+        }
+        ExternalIndexState::NotFound => inspect_legacy_external_profile(canon_repo),
+        ExternalIndexState::Valid(idx_dir, idx_prof) => {
+            let project_id = canon_repo
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("project")
+                .to_string();
+            let legacy_dir = default_external_base().join(&project_id);
+            let same_dir = match (fs::canonicalize(&legacy_dir), fs::canonicalize(&idx_dir)) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => legacy_dir == idx_dir,
+            };
+            if same_dir {
+                return ExternalStoreState::Valid(idx_dir, idx_prof);
+            }
+            match inspect_legacy_external_profile(canon_repo) {
+                ExternalStoreState::NotFound => ExternalStoreState::Valid(idx_dir, idx_prof),
+                ExternalStoreState::Invalid(err) => ExternalStoreState::Invalid(err),
+                ExternalStoreState::Valid(leg_dir, _) => {
+                    ExternalStoreState::Conflicting(idx_dir, leg_dir)
+                }
+                ExternalStoreState::Conflicting(a, b) => ExternalStoreState::Conflicting(a, b),
+            }
+        }
+    }
+}
+
 enum RepoStorageState {
     None,
     InRepoOnly,
     ExternalOnly(PathBuf, ProjectProfile),
-    ConflictingStores(PathBuf),
+    ConflictingStores(String),
     InvalidExternal(String),
 }
 
@@ -215,8 +240,30 @@ fn resolve_repo_storage_state(canon_repo: &Path) -> RepoStorageState {
     let ext_state = inspect_external_store(canon_repo);
     match (in_repo_exists, ext_state) {
         (_, ExternalStoreState::Invalid(err)) => RepoStorageState::InvalidExternal(err),
+        (true, ExternalStoreState::Conflicting(dir_a, dir_b)) => {
+            RepoStorageState::ConflictingStores(format!(
+                "ConflictingStores: repository {} has an in-repo store at {} and multiple external stores at {} and {}. Reconcile or remove conflicting stores before continuing.",
+                canon_repo.display(),
+                canon_repo.join(".personal-mcp").display(),
+                dir_a.display(),
+                dir_b.display()
+            ))
+        }
+        (false, ExternalStoreState::Conflicting(dir_a, dir_b)) => {
+            RepoStorageState::ConflictingStores(format!(
+                "ConflictingStores: repository {} has multiple external stores at {} and {}. Reconcile or remove one store before continuing.",
+                canon_repo.display(),
+                dir_a.display(),
+                dir_b.display()
+            ))
+        }
         (true, ExternalStoreState::Valid(ext_dir, _)) => {
-            RepoStorageState::ConflictingStores(ext_dir)
+            RepoStorageState::ConflictingStores(format!(
+                "ConflictingStores: repository {} has both an in-repo store at {} and an external store at {}. Reconcile or remove one store before continuing.",
+                canon_repo.display(),
+                canon_repo.join(".personal-mcp").display(),
+                ext_dir.display()
+            ))
         }
         (true, ExternalStoreState::NotFound) => RepoStorageState::InRepoOnly,
         (false, ExternalStoreState::Valid(ext_dir, prof)) => {
@@ -245,13 +292,9 @@ pub fn load_profile_for_repo(repo_path: &Path) -> Result<ProjectProfile, String>
             Ok(prof)
         }
         RepoStorageState::ExternalOnly(_, prof) => Ok(prof),
-        RepoStorageState::ConflictingStores(ext_dir) => Err(format!(
-            "ConflictingStores: repository {} has both an in-repo store at {} and an external store at {}. Reconcile or remove one store before continuing.",
-            canon_repo.display(),
-            canon_repo.join(".personal-mcp").display(),
-            ext_dir.display()
-        )),
-        RepoStorageState::InvalidExternal(err) => Err(err),
+        RepoStorageState::ConflictingStores(err) | RepoStorageState::InvalidExternal(err) => {
+            Err(err)
+        }
         RepoStorageState::None => Err(format!(
             "No profile found for {}. Run profile_init first.",
             repo_path.display()
@@ -302,14 +345,8 @@ pub fn init_or_load_profile(
         .map_err(|e| format!("Invalid repo_path {}: {}", repo_path.display(), e))?;
 
     let (in_repo_exists, existing_external) = match resolve_repo_storage_state(&canon_repo) {
-        RepoStorageState::InvalidExternal(err) => return Err(err),
-        RepoStorageState::ConflictingStores(ext_dir) => {
-            return Err(format!(
-                "ConflictingStores: repository {} has both an in-repo store at {} and an external store at {}. Reconcile or remove one store before continuing.",
-                canon_repo.display(),
-                canon_repo.join(".personal-mcp").display(),
-                ext_dir.display()
-            ));
+        RepoStorageState::InvalidExternal(err) | RepoStorageState::ConflictingStores(err) => {
+            return Err(err);
         }
         RepoStorageState::InRepoOnly => (true, None),
         RepoStorageState::ExternalOnly(dir, prof) => (false, Some((dir, prof))),

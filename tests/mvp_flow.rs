@@ -11110,6 +11110,129 @@ fn d2_red_11_legacy_external_profile_without_index_unified_and_corrupt_rejected(
     );
 }
 
+#[test]
+fn d2_red_12_dual_external_stores_and_unreadable_legacy_rejected() {
+    struct CleanupGuard {
+        dir: std::path::PathBuf,
+        chmod_file: Option<std::path::PathBuf>,
+    }
+    impl Drop for CleanupGuard {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            if let Some(pf) = &self.chmod_file {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(pf, fs::Permissions::from_mode(0o644));
+            }
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().to_path_buf();
+    let ext_a = tmp.path().join("ext_a");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+    let canon_repo = fs::canonicalize(&repo).unwrap();
+    let basename = canon_repo
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap()
+        .to_string();
+    let repo_str = repo.to_string_lossy().to_string();
+    let ext_a_str = ext_a.to_string_lossy().to_string();
+
+    // 1. Initialize indexed external store A
+    dispatch_tool(
+        "profile_init",
+        &json!({
+            "repo_path": repo_str,
+            "storage_mode": "external",
+            "external_dir": ext_a_str,
+            "project_id": "ext-a-id"
+        }),
+    )
+    .unwrap();
+    dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "dimension": "capabilities",
+            "statement": "ext-a claim",
+            "epistemic_kind": "direct_evidence",
+            "status": "analyzed",
+            "evidence": [{ "file_path": "src/lib.rs", "line_start": 1, "line_end": 1, "symbol": "f", "summary": "a" }]
+        }),
+    )
+    .unwrap();
+    let ext_a_events_before = fs::read(ext_a.join("events.jsonl")).unwrap();
+
+    // 2. Create a second legacy external store B at default_external_base()/<basename> for the same repo
+    let legacy_dir = new_personal_mcp::profile::default_external_base().join(&basename);
+    fs::create_dir_all(&legacy_dir).unwrap();
+    let legacy_pf = legacy_dir.join("profile.json");
+    let mut guard = CleanupGuard {
+        dir: legacy_dir.clone(),
+        chmod_file: None,
+    };
+    fs::write(
+        &legacy_pf,
+        serde_json::to_string_pretty(&json!({
+            "project_id": "legacy-b-id",
+            "repo_path": canon_repo,
+            "storage_mode": "external",
+            "storage_dir": legacy_dir,
+            "db_path": legacy_dir.join("knowledge.db"),
+            "events_path": legacy_dir.join("events.jsonl"),
+            "detected_manifests": [],
+            "exclude_globs": [".git"],
+            "created_at": "2026-12-26T00:00:00.000000Z",
+            "updated_at": "2026-12-26T00:00:00.000000Z"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Both load_profile_for_repo and profile_init must reject dual external stores with ConflictingStores
+    let load_dual = new_personal_mcp::profile::load_profile_for_repo(&repo);
+    assert!(
+        load_dual.is_err() && load_dual.as_ref().unwrap_err().contains("ConflictingStores"),
+        "load_profile_for_repo must reject dual external stores: {:?}",
+        load_dual
+    );
+    let init_dual = dispatch_tool("profile_init", &json!({ "repo_path": repo_str }));
+    assert!(
+        init_dual.is_err() && init_dual.as_ref().unwrap_err().contains("ConflictingStores"),
+        "profile_init must reject dual external stores: {:?}",
+        init_dual
+    );
+    assert_eq!(
+        fs::read(ext_a.join("events.jsonl")).unwrap(),
+        ext_a_events_before,
+        "ext_a events.jsonl must remain untouched"
+    );
+
+    // 3. Unreadable legacy profile by permissions (Unix non-root) must fail in both load and init
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&legacy_pf, fs::Permissions::from_mode(0o000)).unwrap();
+        guard.chmod_file = Some(legacy_pf.clone());
+
+        // Only assert if OS enforces 0o000 (i.e. not running as root)
+        if fs::read_to_string(&legacy_pf).is_err() {
+            assert!(
+                new_personal_mcp::profile::load_profile_for_repo(&repo).is_err(),
+                "load_profile_for_repo must fail on unreadable legacy external profile"
+            );
+            assert!(
+                dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).is_err(),
+                "profile_init must fail on unreadable legacy external profile"
+            );
+        }
+    }
+}
+
+
 
 
 
