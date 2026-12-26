@@ -114,15 +114,9 @@ fn infer_project_id(repo_path: &Path, explicit_id: Option<&str>) -> String {
 
     let cargo = repo_path.join("Cargo.toml");
     if let Ok(raw) = fs::read_to_string(&cargo) {
-        if let Ok(val) = toml::from_str::<toml::Value>(&raw) {
-            if let Some(name) = val
-                .get("package")
-                .and_then(|p| p.get("name"))
-                .and_then(|n| n.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                return name.to_string();
+        if let Ok(parsed) = parse_shared_cargo_toml(&raw) {
+            if let Some(name) = parsed.package_name {
+                return name;
             }
         }
     }
@@ -454,4 +448,107 @@ impl ScopePolicy {
 
         false
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct SharedCargoDep {
+    pub name: String,
+    pub section: &'static str,
+    pub kind: &'static str,
+    pub spec: toml::Value,
+    pub version_summary: String,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct SharedCargoManifest {
+    pub root_table: toml::map::Map<String, toml::Value>,
+    pub package_name: Option<String>,
+    pub deps: Vec<SharedCargoDep>,
+}
+
+pub fn find_toml_dep_line(raw_text: &str, target_section: &str, dep_key: &str) -> usize {
+    let mut current_section = String::new();
+    let sub_plain = format!("{}.{}", target_section, dep_key);
+    let sub_dq = format!("{}.\"{}\"", target_section, dep_key);
+    let sub_sq = format!("{}.'{}'", target_section, dep_key);
+
+    for (idx, line) in raw_text.lines().enumerate() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if t.starts_with('[') && !t.starts_with("[[") {
+            if let Some(end) = t.find(']') {
+                let hdr = t[1..end].trim();
+                if hdr == sub_plain || hdr == sub_dq || hdr == sub_sq {
+                    return idx + 1;
+                }
+                current_section = hdr.to_string();
+            }
+            continue;
+        }
+        if current_section == target_section {
+            if let Some((lhs, _)) = t.split_once('=') {
+                let key = lhs.trim().trim_matches('"').trim_matches('\'');
+                if key == dep_key {
+                    return idx + 1;
+                }
+            }
+        }
+    }
+    1
+}
+
+pub fn parse_shared_cargo_toml(content: &str) -> Result<SharedCargoManifest, String> {
+    let val: toml::Value =
+        toml::from_str(content).map_err(|e| format!("TOML inválido en Cargo.toml: {}", e))?;
+    let root_table = val
+        .as_table()
+        .ok_or_else(|| "Cargo.toml no es una tabla TOML válida".to_string())?
+        .clone();
+
+    let package_name = root_table
+        .get("package")
+        .and_then(|p| p.get("name"))
+        .and_then(|n| n.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    let mut deps = Vec::new();
+    for (section, kind) in [
+        ("dependencies", "direct"),
+        ("dev-dependencies", "dev"),
+        ("build-dependencies", "build"),
+    ] {
+        if let Some(tbl) = root_table.get(section).and_then(|v| v.as_table()) {
+            for (name, spec) in tbl {
+                let version_summary = match spec {
+                    toml::Value::String(s) => s.clone(),
+                    toml::Value::Table(t) => t
+                        .get("version")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| spec.to_string()),
+                    other => other.to_string(),
+                };
+                let line = find_toml_dep_line(content, section, name);
+                deps.push(SharedCargoDep {
+                    name: name.clone(),
+                    section,
+                    kind,
+                    spec: spec.clone(),
+                    version_summary,
+                    line,
+                });
+            }
+        }
+    }
+
+    Ok(SharedCargoManifest {
+        root_table,
+        package_name,
+        deps,
+    })
 }

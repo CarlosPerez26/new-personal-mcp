@@ -260,74 +260,72 @@ struct CargoManifestData {
     is_workspace_root: bool,
 }
 
-fn parse_cargo_dep_table(
-    tbl: &toml::map::Map<String, toml::Value>,
+fn push_cargo_dep_spec(
+    key: &str,
+    val: &toml::Value,
     kind: &str,
+    line: usize,
     ws_deps: &HashMap<String, (Option<String>, Option<String>, Option<String>)>,
-    raw_text: &str,
     base_dir: &Path,
     manifest_file: &str,
     manifest_sha256: &str,
     out: &mut BTreeMap<String, Vec<CargoDepSpec>>,
 ) {
-    for (key, val) in tbl {
-        let line = find_key_line(raw_text, key);
-        match val {
-            toml::Value::String(ver) => {
-                let mut import_names = BTreeSet::new();
-                import_names.insert(key.replace('-', "_"));
-                out.entry(key.clone()).or_default().push(CargoDepSpec {
-                    declared_req: Some(ver.clone()),
-                    kind: kind.to_string(),
-                    import_names,
-                    local_path: None,
-                    base_dir: base_dir.to_path_buf(),
-                    manifest_file: manifest_file.to_string(),
-                    manifest_sha256: manifest_sha256.to_string(),
-                    line,
-                });
-            }
-            toml::Value::Table(t) => {
-                let is_ws = t.get("workspace").and_then(|v| v.as_bool()).unwrap_or(false);
-                let ws_info = if is_ws { ws_deps.get(key) } else { None };
-                let real_pkg = t
-                    .get("package")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-                    .or_else(|| ws_info.and_then(|w| w.1.clone()))
-                    .unwrap_or_else(|| key.clone());
-                let req = t
-                    .get("version")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-                    .or_else(|| ws_info.and_then(|w| w.0.clone()));
-                let local_path = t
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-                    .or_else(|| ws_info.and_then(|w| w.2.clone()));
-
-                let mut import_names = BTreeSet::new();
-                if t.contains_key("package") || ws_info.and_then(|w| w.1.as_ref()).is_some() {
-                    import_names.insert(key.replace('-', "_"));
-                    import_names.insert(key.clone());
-                } else {
-                    import_names.insert(real_pkg.replace('-', "_"));
-                }
-
-                out.entry(real_pkg.clone()).or_default().push(CargoDepSpec {
-                    declared_req: req,
-                    kind: kind.to_string(),
-                    import_names,
-                    local_path,
-                    base_dir: base_dir.to_path_buf(),
-                    manifest_file: manifest_file.to_string(),
-                    manifest_sha256: manifest_sha256.to_string(),
-                    line,
-                });
-            }
-            _ => {}
+    match val {
+        toml::Value::String(ver) => {
+            let mut import_names = BTreeSet::new();
+            import_names.insert(key.replace('-', "_"));
+            out.entry(key.to_string()).or_default().push(CargoDepSpec {
+                declared_req: Some(ver.clone()),
+                kind: kind.to_string(),
+                import_names,
+                local_path: None,
+                base_dir: base_dir.to_path_buf(),
+                manifest_file: manifest_file.to_string(),
+                manifest_sha256: manifest_sha256.to_string(),
+                line,
+            });
         }
+        toml::Value::Table(t) => {
+            let is_ws = t.get("workspace").and_then(|v| v.as_bool()).unwrap_or(false);
+            let ws_info = if is_ws { ws_deps.get(key) } else { None };
+            let real_pkg = t
+                .get("package")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| ws_info.and_then(|w| w.1.clone()))
+                .unwrap_or_else(|| key.to_string());
+            let req = t
+                .get("version")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| ws_info.and_then(|w| w.0.clone()));
+            let local_path = t
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| ws_info.and_then(|w| w.2.clone()));
+
+            let mut import_names = BTreeSet::new();
+            if t.contains_key("package") || ws_info.and_then(|w| w.1.as_ref()).is_some() {
+                import_names.insert(key.replace('-', "_"));
+                import_names.insert(key.to_string());
+            } else {
+                import_names.insert(real_pkg.replace('-', "_"));
+            }
+
+            out.entry(real_pkg.clone()).or_default().push(CargoDepSpec {
+                declared_req: req,
+                kind: kind.to_string(),
+                import_names,
+                local_path,
+                base_dir: base_dir.to_path_buf(),
+                manifest_file: manifest_file.to_string(),
+                manifest_sha256: manifest_sha256.to_string(),
+                line,
+            });
+        }
+        _ => {}
     }
 }
 
@@ -339,11 +337,8 @@ fn parse_cargo_toml(
     inherited_ws_deps: Option<&HashMap<String, (Option<String>, Option<String>, Option<String>)>>,
     inherited_ws_pkg_version: Option<&str>,
 ) -> Result<CargoManifestData, String> {
-    let val: toml::Value =
-        toml::from_str(content).map_err(|e| format!("TOML inválido en Cargo.toml: {}", e))?;
-    let root = val
-        .as_table()
-        .ok_or_else(|| "Cargo.toml no es una tabla TOML válida".to_string())?;
+    let shared = crate::profile::parse_shared_cargo_toml(content)?;
+    let root = &shared.root_table;
 
     let mut data = CargoManifestData::default();
     if let Some(ws) = root.get("workspace").and_then(|v| v.as_table()) {
@@ -387,8 +382,8 @@ fn parse_cargo_toml(
     }
 
     let ws_pkg_ver = inherited_ws_pkg_version.or(data.workspace_package_version.as_deref());
+    data.package_name = shared.package_name;
     if let Some(pkg) = root.get("package").and_then(|v| v.as_table()) {
-        data.package_name = pkg.get("name").and_then(|v| v.as_str()).map(|s| s.to_string());
         data.package_version = match pkg.get("version") {
             Some(toml::Value::String(s)) => Some(s.clone()),
             Some(toml::Value::Table(t))
@@ -410,36 +405,13 @@ fn parse_cargo_toml(
     }
 
     let ws_ref = inherited_ws_deps.unwrap_or(&data.workspace_deps);
-    if let Some(t) = root.get("dependencies").and_then(|v| v.as_table()) {
-        parse_cargo_dep_table(
-            t,
-            "direct",
+    for dep in &shared.deps {
+        push_cargo_dep_spec(
+            &dep.name,
+            &dep.spec,
+            dep.kind,
+            dep.line,
             ws_ref,
-            content,
-            base_dir,
-            manifest_file,
-            manifest_sha256,
-            &mut data.deps,
-        );
-    }
-    if let Some(t) = root.get("dev-dependencies").and_then(|v| v.as_table()) {
-        parse_cargo_dep_table(
-            t,
-            "dev",
-            ws_ref,
-            content,
-            base_dir,
-            manifest_file,
-            manifest_sha256,
-            &mut data.deps,
-        );
-    }
-    if let Some(t) = root.get("build-dependencies").and_then(|v| v.as_table()) {
-        parse_cargo_dep_table(
-            t,
-            "build",
-            ws_ref,
-            content,
             base_dir,
             manifest_file,
             manifest_sha256,

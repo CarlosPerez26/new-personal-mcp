@@ -9701,6 +9701,99 @@ fn c5b_shared_manifest_parsing_handles_toml_sections_and_subtables() {
     assert!(runtime_deps.contains(&"tempfile"), "must detect tempfile in dev-dependencies: {:?}", runtime_deps);
 }
 
+#[test]
+fn c5c_shared_cargo_toml_and_section_aware_line_lookup() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+
+    // Line 1: comment mentioning serde
+    // Line 2-4: [package] + [package.metadata] with repeated key `serde`
+    // Line 7-10: [dependencies] with commented serde, real serde on L10, subtable on L12
+    // Line 15-16: [dev-dependencies] with serde on L16
+    // Line 18-19: [build-dependencies] with cc on L19
+    let cargo_toml = "\
+# serde = \"0.0.1\"
+[package]
+name = \"c5c_app\"
+version = \"0.1.0\"
+
+[package.metadata]
+serde = \"ignored-metadata\"
+
+[dependencies]
+# serde = \"0.0.2\"
+serde = \"1.0\"
+
+[dependencies.tokio_lite]
+version = \"0.2\"
+
+[dev-dependencies]
+serde = \"1.0-dev\"
+
+[build-dependencies]
+cc = \"1.0\"
+";
+    fs::write(repo.join("Cargo.toml"), cargo_toml).unwrap();
+    fs::write(
+        repo.join("Cargo.lock"),
+        "version = 3\n\n[[package]]\nname = \"c5c_app\"\nversion = \"0.1.0\"\ndependencies = [\"serde\", \"tokio_lite\", \"cc\"]\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.200\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"tokio_lite\"\nversion = \"0.2.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"cc\"\nversion = \"1.0.90\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    let init = dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    assert_eq!(init.data["profile"]["project_id"], "c5c_app");
+
+    let scan = dispatch_tool("panoramic_scan", &json!({ "repo_path": repo_str })).unwrap();
+    let obs = scan.data["system_surface"]["observations"].as_array().unwrap();
+
+    let serde_dep = obs
+        .iter()
+        .find(|o| {
+            o["kind"] == "runtime_dependency"
+                && o["symbol_or_value"] == "serde"
+                && o["detail"].as_str().unwrap_or("").contains("(dependencies)")
+        })
+        .expect("must detect serde in [dependencies]");
+    assert_eq!(serde_dep["line"], 11, "serde in [dependencies] must point to L11, not comment L1 or metadata L7: {}", serde_dep);
+
+    let tokio_dep = obs
+        .iter()
+        .find(|o| o["kind"] == "runtime_dependency" && o["symbol_or_value"] == "tokio_lite")
+        .expect("must detect [dependencies.tokio_lite]");
+    assert_eq!(tokio_dep["line"], 13, "subtable tokio_lite must point to L13: {}", tokio_dep);
+
+    let serde_dev = obs
+        .iter()
+        .find(|o| {
+            o["kind"] == "runtime_dependency"
+                && o["symbol_or_value"] == "serde"
+                && o["detail"].as_str().unwrap_or("").contains("(dev-dependencies)")
+        })
+        .expect("must detect serde in [dev-dependencies]");
+    assert_eq!(serde_dev["line"], 17, "serde in [dev-dependencies] must point to L17: {}", serde_dev);
+
+    let cc_build = obs
+        .iter()
+        .find(|o| {
+            o["kind"] == "runtime_dependency"
+                && o["symbol_or_value"] == "cc"
+                && o["detail"].as_str().unwrap_or("").contains("(build-dependencies)")
+        })
+        .expect("must detect cc in [build-dependencies]");
+    assert_eq!(cc_build["line"], 20, "cc in [build-dependencies] must point to L20: {}", cc_build);
+
+    // dependency_inventory must share the exact same Cargo.toml interpretation
+    let inv = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+    let deps = inv.data["dependencies"].as_array().unwrap();
+    let inv_cc = deps.iter().find(|d| d["name"] == "cc").unwrap();
+    assert_eq!(inv_cc["dependency_kind"], "build");
+    assert_eq!(inv_cc["declared_in"], "Cargo.toml");
+    assert_eq!(inv_cc["declared_line"], 20);
+}
+
 
 
 

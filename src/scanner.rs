@@ -434,28 +434,15 @@ pub fn extract_system_surface(repo_root: &Path, report: &PanoramicReport) -> Sys
                 }
             }
         } else if file_name == "Cargo.toml" {
-            if let Ok(val) = toml::from_str::<toml::Value>(&content) {
-                for section in ["dependencies", "dev-dependencies"] {
-                    if let Some(tbl) = val.get(section).and_then(|v| v.as_table()) {
-                        for (dep, spec) in tbl {
-                            let ver_str = match spec {
-                                toml::Value::String(s) => s.clone(),
-                                toml::Value::Table(t) => t
-                                    .get("version")
-                                    .and_then(|v| v.as_str())
-                                    .map(|s| s.to_string())
-                                    .unwrap_or_else(|| spec.to_string()),
-                                other => other.to_string(),
-                            };
-                            observations.push(SystemSurfaceObservation {
-                                kind: "runtime_dependency".into(),
-                                file_path: f.path.clone(),
-                                line: find_line_for_key(&content, dep),
-                                symbol_or_value: dep.clone(),
-                                detail: format!("{} ({})", ver_str, section),
-                            });
-                        }
-                    }
+            if let Ok(parsed) = crate::profile::parse_shared_cargo_toml(&content) {
+                for dep in parsed.deps {
+                    observations.push(SystemSurfaceObservation {
+                        kind: "runtime_dependency".into(),
+                        file_path: f.path.clone(),
+                        line: dep.line,
+                        symbol_or_value: dep.name,
+                        detail: format!("{} ({})", dep.version_summary, dep.section),
+                    });
                 }
             }
         } else if file_name == "go.mod" {
