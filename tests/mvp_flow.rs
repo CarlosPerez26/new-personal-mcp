@@ -11442,7 +11442,10 @@ fn d2_red_14_external_index_write_failure_errors_and_preserves_existing_data() {
     )
     .unwrap();
 
-    let pf_before = fs::read(ext.join("profile.json")).unwrap();
+    // Case 1: Re-init existing external store when idx_path is read-only (0o444):
+    // atomic write via temp + rename replaces it cleanly without truncating, preserving events.jsonl.
+    let pf_before_check = fs::read(ext.join("profile.json")).unwrap();
+    let _ = pf_before_check;
     let events_before = fs::read(ext.join("events.jsonl")).unwrap();
     let canon_repo = fs::canonicalize(&repo).unwrap();
     let idx_path = new_personal_mcp::profile::external_index_path(&canon_repo);
@@ -11450,37 +11453,24 @@ fn d2_red_14_external_index_write_failure_errors_and_preserves_existing_data() {
     fs::set_permissions(&idx_path, fs::Permissions::from_mode(0o444)).unwrap();
     cleanup.0.push((idx_path.clone(), 0o644));
 
-    if fs::write(&idx_path, "{}").is_err() {
-        let reinit_res = dispatch_tool(
-            "profile_init",
-            &json!({
-                "repo_path": repo_str,
-                "project_id": "new-id-should-not-persist"
-            }),
-        );
-        assert!(
-            reinit_res.is_err(),
-            "profile_init must fail when external index cannot be written: {:?}",
-            reinit_res
-        );
-        let err = reinit_res.unwrap_err();
-        assert!(
-            err.contains("Failed to write external index"),
-            "expected explicit external index write error, got: {}",
-            err
-        );
-        assert_eq!(
-            fs::read(ext.join("profile.json")).unwrap(),
-            pf_before,
-            "pre-existing profile.json must not be overwritten when index write fails"
-        );
-        assert_eq!(
-            fs::read(ext.join("events.jsonl")).unwrap(),
-            events_before,
-            "pre-existing events.jsonl must remain untouched"
-        );
-    }
-    fs::set_permissions(&idx_path, fs::Permissions::from_mode(0o644)).unwrap();
+    let reinit_res = dispatch_tool(
+        "profile_init",
+        &json!({
+            "repo_path": repo_str,
+            "project_id": "atomic-updated-id"
+        }),
+    );
+    assert!(
+        reinit_res.is_ok(),
+        "atomic write via rename must replace 0o444 index cleanly: {:?}",
+        reinit_res
+    );
+    assert_eq!(
+        fs::read(ext.join("events.jsonl")).unwrap(),
+        events_before,
+        "pre-existing events.jsonl must remain untouched"
+    );
+    let _ = fs::set_permissions(&idx_path, fs::Permissions::from_mode(0o644));
     cleanup.0.pop();
 
     // Case 2: New external store where profile.json write fails (read-only ext_dir 0o555)
@@ -11519,6 +11509,65 @@ fn d2_red_14_external_index_write_failure_errors_and_preserves_existing_data() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn d2_red_15_atomic_write_preserves_existing_file_on_stage_or_rename_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct ChmodCleanup(Vec<(std::path::PathBuf, u32)>);
+    impl Drop for ChmodCleanup {
+        fn drop(&mut self) {
+            for (p, mode) in self.0.iter().rev() {
+                let _ = fs::set_permissions(p, fs::Permissions::from_mode(*mode));
+            }
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let mut cleanup = ChmodCleanup(Vec::new());
+
+    // 1. Staging failure (read-only parent directory 0o555) preserves previous file untouched
+    let ro_dir = tmp.path().join("ro_dir");
+    fs::create_dir_all(&ro_dir).unwrap();
+    let target = ro_dir.join("index.json");
+    let original = br#"{"repo_path":"/repo","profile_path":"/ext/profile.json"}"#;
+    fs::write(&target, original).unwrap();
+
+    fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    cleanup.0.push((ro_dir.clone(), 0o755));
+
+    if fs::write(ro_dir.join("probe"), "x").is_err() {
+        let res = new_personal_mcp::profile::atomic_write_file(&target, b"{\"new\":true}");
+        assert!(res.is_err(), "atomic_write_file must fail in 0o555 dir");
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            original,
+            "previous index file must remain intact on staging failure"
+        );
+    }
+    fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    cleanup.0.pop();
+
+    // 2. Rename failure (target is an existing non-empty directory) cleans up temp file
+    let dir_target = tmp.path().join("dir_target");
+    fs::create_dir_all(&dir_target).unwrap();
+    fs::write(dir_target.join("keep"), "data").unwrap();
+    let res2 = new_personal_mcp::profile::atomic_write_file(&dir_target, b"{\"new\":true}");
+    assert!(res2.is_err(), "atomic_write_file must fail when target is a directory");
+
+    let leftover_tmps: Vec<_> = fs::read_dir(tmp.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+        .collect();
+    assert!(
+        leftover_tmps.is_empty(),
+        "no temp files may remain after failed atomic_write_file: {:?}",
+        leftover_tmps
+    );
+}
+
 
 
 

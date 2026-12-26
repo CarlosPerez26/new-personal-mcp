@@ -606,7 +606,7 @@ pub fn init_or_load_profile(
             "repo_path": profile.repo_path,
             "profile_path": profile_file.to_string_lossy()
         });
-        fs::write(&idx_path, idx_json.to_string()).map_err(|e| {
+        atomic_write_file(&idx_path, idx_json.to_string().as_bytes()).map_err(|e| {
             format!(
                 "Failed to write external index {}: {}",
                 idx_path.display(),
@@ -614,18 +614,81 @@ pub fn init_or_load_profile(
             )
         })?;
 
-        if let Err(e) = fs::write(&profile_file, serialized) {
+        if let Err(e) = atomic_write_file(&profile_file, serialized.as_bytes()) {
             if !existed && !idx_existed {
                 let _ = fs::remove_file(&idx_path);
             }
             return Err(format!("Failed to write {}: {}", profile_file.display(), e));
         }
     } else {
-        fs::write(&profile_file, serialized)
+        atomic_write_file(&profile_file, serialized.as_bytes())
             .map_err(|e| format!("Failed to write {}: {}", profile_file.display(), e))?;
     }
 
     Ok((profile, existed))
+}
+
+pub fn atomic_write_file(target: &Path, content: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let parent = target.parent().ok_or_else(|| {
+        format!(
+            "Target path {} has no parent directory for atomic write",
+            target.display()
+        )
+    })?;
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp_path = parent.join(format!(
+        ".{}.tmp.{}.{}",
+        file_name,
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        f.write_all(content)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Failed to stage atomic write {}: {}",
+            tmp_path.display(),
+            e
+        ));
+    }
+
+    #[cfg(windows)]
+    if target.exists() {
+        if let Err(e) = fs::remove_file(target) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Failed to replace existing {}: {}",
+                target.display(),
+                e
+            ));
+        }
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Failed to atomically rename {} -> {}: {}",
+            tmp_path.display(),
+            target.display(),
+            e
+        ));
+    }
+
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
