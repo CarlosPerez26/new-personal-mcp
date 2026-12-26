@@ -11652,3 +11652,26 @@ fn d2_red_16_cross_platform_atomic_replace_and_rename_failure() {
 
 
 
+
+#[test]
+fn d2_red_17_sync_parent_dir_and_atomic_write_durability_contract() {
+    use new_personal_mcp::profile::{atomic_write_file, sync_parent_dir};
+    let tmp = tempfile::tempdir().unwrap();
+    // Existing directory: sync succeeds (no-op on non-Unix).
+    assert!(sync_parent_dir(tmp.path()).is_ok());
+    // Missing directory: on Unix the fsync error is surfaced by the helper itself.
+    #[cfg(unix)]
+    assert!(sync_parent_dir(&tmp.path().join("missing")).is_err());
+    // atomic_write_file replaces content and leaves no temp files behind.
+    let target = tmp.path().join("f.json");
+    atomic_write_file(&target, b"old").unwrap();
+    atomic_write_file(&target, b"new").unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"new");
+    let leftovers: Vec<_> = fs::read_dir(tmp.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.contains(".tmp."))
+        .collect();
+    assert!(leftovers.is_empty(), "temp files left: {:?}", leftovers);
+}

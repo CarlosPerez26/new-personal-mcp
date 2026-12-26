@@ -23,11 +23,20 @@ pub fn detect_manifests(repo_path: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Home directory used for external storage: `HOME`, then `USERPROFILE` (Windows),
+/// else `None` (callers fall back to the OS temp dir).
+fn home_dir_env() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
 pub fn default_external_base() -> PathBuf {
-    if let Ok(home) = std::env::var("HOME") {
-        PathBuf::from(home).join(".personal-mcp").join("projects")
+    if let Some(home) = home_dir_env() {
+        home.join(".personal-mcp").join("projects")
     } else {
-        PathBuf::from("/tmp").join("personal-mcp").join("projects")
+        std::env::temp_dir().join("personal-mcp").join("projects")
     }
 }
 
@@ -37,10 +46,10 @@ pub fn profile_path_in_repo(repo_path: &Path) -> PathBuf {
 
 pub fn external_index_path(canon_repo: &Path) -> PathBuf {
     let key = crate::git_util::sha256_bytes(canon_repo.to_string_lossy().as_bytes());
-    let base = if let Ok(home) = std::env::var("HOME") {
-        PathBuf::from(home).join(".personal-mcp").join("index")
+    let base = if let Some(home) = home_dir_env() {
+        home.join(".personal-mcp").join("index")
     } else {
-        PathBuf::from("/tmp").join("personal-mcp").join("index")
+        std::env::temp_dir().join("personal-mcp").join("index")
     };
     base.join(format!("{}.json", key))
 }
@@ -628,6 +637,10 @@ pub fn init_or_load_profile(
     Ok((profile, existed))
 }
 
+/// Replaces `target` by writing a temp file in the same directory (`create_new`, `sync_all`)
+/// and `fs::rename`-ing it over the target, without pre-deleting the original.
+/// Guarantees: on Unix the replacement is atomic and the directory is fsynced best-effort.
+/// On Windows atomicity depends on the OS version/filesystem; durability is not guaranteed.
 pub fn atomic_write_file(target: &Path, content: &[u8]) -> Result<(), String> {
     use std::io::Write;
     let parent = target.parent().ok_or_else(|| {
@@ -678,7 +691,26 @@ pub fn atomic_write_file(target: &Path, content: &[u8]) -> Result<(), String> {
         ));
     }
 
+    // Best effort: the replacement is already installed, so a failure to fsync the parent
+    // directory must not be reported as a failed write (nor rolled back).
+    let _ = sync_parent_dir(parent);
+
     Ok(())
+}
+
+/// Persists directory entries (the rename) on Unix via fsync of the directory.
+/// No-op on Windows, where directories cannot be opened/synced this way; durability
+/// there depends on the OS and filesystem and is not guaranteed by this function.
+pub fn sync_parent_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::File::open(dir)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
