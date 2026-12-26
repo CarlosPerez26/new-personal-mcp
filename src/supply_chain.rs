@@ -243,7 +243,7 @@ struct CargoDepSpec {
     base_dir: PathBuf,
     manifest_file: String,
     manifest_sha256: String,
-    line: usize,
+    line: Option<usize>,
 }
 
 #[derive(Default)]
@@ -264,7 +264,7 @@ fn push_cargo_dep_spec(
     key: &str,
     val: &toml::Value,
     kind: &str,
-    line: usize,
+    line: Option<usize>,
     ws_deps: &HashMap<String, (Option<String>, Option<String>, Option<String>)>,
     base_dir: &Path,
     manifest_file: &str,
@@ -410,7 +410,7 @@ fn parse_cargo_toml(
             &dep.name,
             &dep.spec,
             dep.kind,
-            dep.line.unwrap_or(0),
+            dep.line,
             ws_ref,
             base_dir,
             manifest_file,
@@ -919,11 +919,11 @@ fn process_rust_unit(
                     source: None,
                     install_path: None,
                     declared_in: Some(src_file.clone()),
-                    declared_line: Some(spec.line),
+                    declared_line: spec.line,
                     dependency_kind: spec.kind,
                     source_file: src_file,
-                    line_start: spec.line,
-                    line_end: spec.line,
+                    line_start: spec.line.unwrap_or(0),
+                    line_end: spec.line.unwrap_or(0),
                     file_sha256: src_sha,
                     lockfile_inventory_status: unit_status.clone(),
                     usage_reachability_status: reach.to_string(),
@@ -1086,7 +1086,7 @@ fn process_rust_unit(
                     } else {
                         Some(spec.manifest_file)
                     },
-                    declared_line: if spec.line == 0 { None } else { Some(spec.line) },
+                    declared_line: spec.line,
                     dependency_kind: spec.kind,
                     source_file: lock_rel.clone(),
                     line_start: p.line_start,

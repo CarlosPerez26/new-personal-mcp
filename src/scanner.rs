@@ -319,6 +319,8 @@ pub struct SystemSurfaceObservation {
     pub kind: String,
     pub file_path: String,
     pub line: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location_status: Option<&'static str>,
     pub symbol_or_value: String,
     pub detail: String,
 }
@@ -426,6 +428,7 @@ pub fn extract_system_surface(repo_root: &Path, report: &PanoramicReport) -> Sys
                                 kind: "runtime_dependency".into(),
                                 file_path: f.path.clone(),
                                 line: find_line_for_key(&content, dep),
+                                location_status: None,
                                 symbol_or_value: dep.clone(),
                                 detail: format!("{} ({})", ver_str, section),
                             });
@@ -440,6 +443,11 @@ pub fn extract_system_surface(repo_root: &Path, report: &PanoramicReport) -> Sys
                         kind: "runtime_dependency".into(),
                         file_path: f.path.clone(),
                         line: dep.line.unwrap_or(0),
+                        location_status: if dep.line.is_none() {
+                            Some("unlocated")
+                        } else {
+                            None
+                        },
                         symbol_or_value: dep.name,
                         detail: format!("{} ({})", dep.version_summary, dep.section),
                     });
@@ -465,6 +473,7 @@ pub fn extract_system_surface(repo_root: &Path, report: &PanoramicReport) -> Sys
                             kind: "runtime_dependency".into(),
                             file_path: f.path.clone(),
                             line: idx + 1,
+                            location_status: None,
                             symbol_or_value: parts[0].to_string(),
                             detail: parts[1].to_string(),
                         });
@@ -507,6 +516,7 @@ pub fn extract_system_surface(repo_root: &Path, report: &PanoramicReport) -> Sys
                         kind: "env_var".into(),
                         file_path: f.path.clone(),
                         line: line_no,
+                        location_status: None,
                         symbol_or_value: ident.to_string(),
                         detail: trimmed.to_string(),
                     });
@@ -529,6 +539,7 @@ pub fn extract_system_surface(repo_root: &Path, report: &PanoramicReport) -> Sys
                         kind: "http_endpoint".into(),
                         file_path: f.path.clone(),
                         line: line_no,
+                        location_status: None,
                         symbol_or_value: route_path,
                         detail: trimmed.to_string(),
                     });
@@ -548,6 +559,7 @@ pub fn extract_system_surface(repo_root: &Path, report: &PanoramicReport) -> Sys
                         kind: "persistence_target".into(),
                         file_path: f.path.clone(),
                         line: line_no,
+                        location_status: None,
                         symbol_or_value: p_marker.trim_end_matches('(').to_string(),
                         detail: trimmed.to_string(),
                     });
@@ -575,6 +587,7 @@ pub fn extract_system_surface(repo_root: &Path, report: &PanoramicReport) -> Sys
                         kind: "io_boundary".into(),
                         file_path: f.path.clone(),
                         line: line_no,
+                        location_status: None,
                         symbol_or_value: io_marker.trim_end_matches('(').to_string(),
                         detail: trimmed.to_string(),
                     });
