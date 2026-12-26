@@ -457,7 +457,7 @@ pub struct SharedCargoDep {
     pub kind: &'static str,
     pub spec: toml::Value,
     pub version_summary: String,
-    pub line: usize,
+    pub line: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -467,11 +467,31 @@ pub struct SharedCargoManifest {
     pub deps: Vec<SharedCargoDep>,
 }
 
-pub fn find_toml_dep_line(raw_text: &str, target_section: &str, dep_key: &str) -> usize {
+fn extract_toml_key_segment(s: &str) -> Option<(&str, &str)> {
+    let s = s.trim_start();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix('"') {
+        let end = rest.find('"')?;
+        return Some((&rest[..end], &rest[end + 1..]));
+    }
+    if let Some(rest) = s.strip_prefix('\'') {
+        let end = rest.find('\'')?;
+        return Some((&rest[..end], &rest[end + 1..]));
+    }
+    let end = s
+        .find(|c: char| c == '.' || c.is_whitespace())
+        .unwrap_or(s.len());
+    if end == 0 {
+        None
+    } else {
+        Some((&s[..end], &s[end..]))
+    }
+}
+
+pub fn find_toml_dep_line(raw_text: &str, target_section: &str, dep_key: &str) -> Option<usize> {
     let mut current_section = String::new();
-    let sub_plain = format!("{}.{}", target_section, dep_key);
-    let sub_dq = format!("{}.\"{}\"", target_section, dep_key);
-    let sub_sq = format!("{}.'{}'", target_section, dep_key);
 
     for (idx, line) in raw_text.lines().enumerate() {
         let t = line.trim();
@@ -481,23 +501,45 @@ pub fn find_toml_dep_line(raw_text: &str, target_section: &str, dep_key: &str) -
         if t.starts_with('[') && !t.starts_with("[[") {
             if let Some(end) = t.find(']') {
                 let hdr = t[1..end].trim();
-                if hdr == sub_plain || hdr == sub_dq || hdr == sub_sq {
-                    return idx + 1;
+                if let Some((sec, rest)) = extract_toml_key_segment(hdr) {
+                    let rest = rest.trim_start();
+                    if sec == target_section {
+                        if let Some(after_dot) = rest.strip_prefix('.') {
+                            if let Some((sub_key, _)) = extract_toml_key_segment(after_dot) {
+                                if sub_key == dep_key {
+                                    return Some(idx + 1);
+                                }
+                            }
+                        }
+                    }
                 }
                 current_section = hdr.to_string();
             }
             continue;
         }
-        if current_section == target_section {
-            if let Some((lhs, _)) = t.split_once('=') {
-                let key = lhs.trim().trim_matches('"').trim_matches('\'');
-                if key == dep_key {
-                    return idx + 1;
+        if let Some((lhs, _)) = t.split_once('=') {
+            if current_section == target_section {
+                if let Some((key, _)) = extract_toml_key_segment(lhs) {
+                    if key == dep_key {
+                        return Some(idx + 1);
+                    }
+                }
+            } else if current_section.is_empty() {
+                if let Some((sec, rest)) = extract_toml_key_segment(lhs) {
+                    if sec == target_section {
+                        if let Some(after_dot) = rest.trim_start().strip_prefix('.') {
+                            if let Some((key, _)) = extract_toml_key_segment(after_dot) {
+                                if key == dep_key {
+                                    return Some(idx + 1);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
     }
-    1
+    None
 }
 
 pub fn parse_shared_cargo_toml(content: &str) -> Result<SharedCargoManifest, String> {

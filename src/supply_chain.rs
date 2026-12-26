@@ -410,7 +410,7 @@ fn parse_cargo_toml(
             &dep.name,
             &dep.spec,
             dep.kind,
-            dep.line,
+            dep.line.unwrap_or(0),
             ws_ref,
             base_dir,
             manifest_file,

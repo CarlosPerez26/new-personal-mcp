@@ -439,7 +439,7 @@ pub fn extract_system_surface(repo_root: &Path, report: &PanoramicReport) -> Sys
                     observations.push(SystemSurfaceObservation {
                         kind: "runtime_dependency".into(),
                         file_path: f.path.clone(),
-                        line: dep.line,
+                        line: dep.line.unwrap_or(0),
                         symbol_or_value: dep.name,
                         detail: format!("{} ({})", dep.version_summary, dep.section),
                     });

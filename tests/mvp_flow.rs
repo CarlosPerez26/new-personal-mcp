@@ -9794,6 +9794,62 @@ cc = \"1.0\"
     assert_eq!(inv_cc["declared_line"], 20);
 }
 
+#[test]
+fn c5c_dotted_toml_keys_and_unlocated_line_returns_none() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+
+    // L1: root-level dotted key
+    // L2-4: [package]
+    // L5-6: [dependencies] with dotted key serde.version
+    let cargo_toml = "\
+dev-dependencies.tokio_lite.version = \"0.2\"
+[package]
+name = \"c5c_dotted\"
+version = \"0.1.0\"
+[dependencies]
+serde.version = \"1.0\"
+";
+    fs::write(repo.join("Cargo.toml"), cargo_toml).unwrap();
+    fs::write(
+        repo.join("Cargo.lock"),
+        "version = 3\n\n[[package]]\nname = \"c5c_dotted\"\nversion = \"0.1.0\"\ndependencies = [\"serde\", \"tokio_lite\"]\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.200\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"tokio_lite\"\nversion = \"0.2.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+
+    // Unlocated key must return None rather than a misleading line 1
+    assert_eq!(
+        new_personal_mcp::profile::find_toml_dep_line(cargo_toml, "dependencies", "nonexistent"),
+        None
+    );
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+    let scan = dispatch_tool("panoramic_scan", &json!({ "repo_path": repo_str })).unwrap();
+    let obs = scan.data["system_surface"]["observations"].as_array().unwrap();
+
+    let serde_obs = obs
+        .iter()
+        .find(|o| o["kind"] == "runtime_dependency" && o["symbol_or_value"] == "serde")
+        .expect("must detect dotted serde.version");
+    assert_eq!(serde_obs["line"], 6, "serde.version must point to L6: {}", serde_obs);
+
+    let tokio_obs = obs
+        .iter()
+        .find(|o| o["kind"] == "runtime_dependency" && o["symbol_or_value"] == "tokio_lite")
+        .expect("must detect root-level dependencies.tokio_lite.version");
+    assert_eq!(tokio_obs["line"], 1, "dependencies.tokio_lite.version must point to L1: {}", tokio_obs);
+
+    let inv = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+    let deps = inv.data["dependencies"].as_array().unwrap();
+    let inv_serde = deps.iter().find(|d| d["name"] == "serde").unwrap();
+    assert_eq!(inv_serde["declared_line"], 6);
+    let inv_tokio = deps.iter().find(|d| d["name"] == "tokio_lite").unwrap();
+    assert_eq!(inv_tokio["declared_line"], 1);
+}
+
 
 
 
