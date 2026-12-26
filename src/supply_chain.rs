@@ -2179,6 +2179,281 @@ fn aggregate_repo_status(units: &[ManifestUnitReport]) -> String {
     "partial_manifest_only".to_string()
 }
 
+
+fn parse_pep508_name_and_req(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.split('#').next().unwrap_or("").trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let name_part = trimmed
+        .split(['[', '=', '<', '>', '!', '~', ';', ' ', '\t'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if name_part.is_empty() {
+        return None;
+    }
+    Some((name_part.to_string(), trimmed.to_string()))
+}
+
+fn find_substring_line(text: &str, needle: &str) -> usize {
+    for (idx, line) in text.lines().enumerate() {
+        if line.contains(needle) {
+            return idx + 1;
+        }
+    }
+    1
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_python_unit(
+    canon_root: &Path,
+    dir_abs: &Path,
+    dir_rel: &str,
+    policy: &ScopePolicy,
+    manifest_units: &mut Vec<ManifestUnitReport>,
+    dependencies: &mut Vec<DependencyEntry>,
+    warnings_out: &mut Vec<String>,
+) {
+    let pyproj_read = read_confined_file(canon_root, dir_abs, "pyproject.toml", policy);
+    let poetry_read = read_confined_file(canon_root, dir_abs, "poetry.lock", policy);
+    let uv_read = read_confined_file(canon_root, dir_abs, "uv.lock", policy);
+    let req_read = read_confined_file(canon_root, dir_abs, "requirements.txt", policy);
+
+    let any_present = [&pyproj_read, &poetry_read, &uv_read, &req_read]
+        .iter()
+        .any(|r| !matches!(r, ConfinedRead::Missing { .. }));
+    if !any_present {
+        return;
+    }
+
+    let mut notes = Vec::new();
+    let mut lockfiles_detected = Vec::new();
+    let mut unsupported_lockfiles = Vec::new();
+    let mut confinement_or_read_err = false;
+
+    for (fname, r) in [
+        ("poetry.lock", &poetry_read),
+        ("uv.lock", &uv_read),
+    ] {
+        match r {
+            ConfinedRead::Ok { rel_path, .. } => {
+                lockfiles_detected.push(rel_path.clone());
+                unsupported_lockfiles.push(rel_path.clone());
+            }
+            ConfinedRead::RejectedOutsideRoot { detail } => {
+                confinement_or_read_err = true;
+                notes.push(detail.clone());
+                warnings_out.push(detail.clone());
+            }
+            ConfinedRead::ExcludedByScope { rel_path } => {
+                notes.push(format!("excluded_by_scope: '{}' omitido por ScopePolicy", rel_path));
+            }
+            ConfinedRead::ReadError { detail, .. } => {
+                confinement_or_read_err = true;
+                notes.push(detail.clone());
+                warnings_out.push(detail.clone());
+            }
+            ConfinedRead::Missing { .. } => {
+                let _ = fname;
+            }
+        }
+    }
+
+    let mut manifest_file: Option<String> = None;
+    let mut pyproject_parse_err = false;
+    let mut direct_deps: Vec<(String, String, String, usize, String)> = Vec::new(); // (name, req, source_file, line, file_sha)
+
+    match pyproj_read {
+        ConfinedRead::Ok { rel_path, bytes } => {
+            manifest_file = Some(rel_path.clone());
+            let fsha = sha256_bytes(&bytes);
+            let text = String::from_utf8_lossy(&bytes).to_string();
+            match text.parse::<toml::Value>() {
+                Ok(doc) => {
+                    if let Some(deps_arr) = doc
+                        .get("project")
+                        .and_then(|p| p.get("dependencies"))
+                        .and_then(|d| d.as_array())
+                    {
+                        for item in deps_arr {
+                            if let Some(raw) = item.as_str() {
+                                if let Some((name, req)) = parse_pep508_name_and_req(raw) {
+                                    let ln = find_substring_line(&text, raw);
+                                    direct_deps.push((name, req, rel_path.clone(), ln, fsha.clone()));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(opt_tbl) = doc
+                        .get("project")
+                        .and_then(|p| p.get("optional-dependencies"))
+                        .and_then(|d| d.as_table())
+                    {
+                        for (_grp, arr_val) in opt_tbl {
+                            if let Some(arr) = arr_val.as_array() {
+                                for item in arr {
+                                    if let Some(raw) = item.as_str() {
+                                        if let Some((name, req)) = parse_pep508_name_and_req(raw) {
+                                            let ln = find_substring_line(&text, raw);
+                                            direct_deps.push((name, req, rel_path.clone(), ln, fsha.clone()));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(poetry_deps) = doc
+                        .get("tool")
+                        .and_then(|t| t.get("poetry"))
+                        .and_then(|p| p.get("dependencies"))
+                        .and_then(|d| d.as_table())
+                    {
+                        for (k, v) in poetry_deps {
+                            if k.eq_ignore_ascii_case("python") {
+                                continue;
+                            }
+                            let req = v
+                                .as_str()
+                                .map(|s| s.to_string())
+                                .or_else(|| {
+                                    v.as_table()
+                                        .and_then(|t| t.get("version"))
+                                        .and_then(|vs| vs.as_str())
+                                        .map(|s| s.to_string())
+                                })
+                                .unwrap_or_else(|| "*".to_string());
+                            let ln = find_key_line(&text, k);
+                            direct_deps.push((k.clone(), req, rel_path.clone(), ln, fsha.clone()));
+                        }
+                    }
+                }
+                Err(e) => {
+                    pyproject_parse_err = true;
+                    let msg = format!("TOML inválido en {}: {}", rel_path, e);
+                    notes.push(msg.clone());
+                    warnings_out.push(msg);
+                }
+            }
+        }
+        ConfinedRead::RejectedOutsideRoot { detail } => {
+            confinement_or_read_err = true;
+            notes.push(detail.clone());
+            warnings_out.push(detail);
+        }
+        ConfinedRead::ExcludedByScope { rel_path } => {
+            notes.push(format!("excluded_by_scope: '{}' omitido por ScopePolicy", rel_path));
+        }
+        ConfinedRead::ReadError { detail, .. } => {
+            confinement_or_read_err = true;
+            notes.push(detail.clone());
+            warnings_out.push(detail);
+        }
+        ConfinedRead::Missing { .. } => {}
+    }
+
+    let mut has_req_txt = false;
+    match req_read {
+        ConfinedRead::Ok { rel_path, bytes } => {
+            has_req_txt = true;
+            if manifest_file.is_none() {
+                manifest_file = Some(rel_path.clone());
+            }
+            let fsha = sha256_bytes(&bytes);
+            let text = String::from_utf8_lossy(&bytes);
+            for (idx, line) in text.lines().enumerate() {
+                let code = line.split('#').next().unwrap_or("").trim();
+                if code.is_empty() || code.starts_with('-') {
+                    continue;
+                }
+                if let Some((name, req)) = parse_pep508_name_and_req(code) {
+                    if !direct_deps.iter().any(|(n, _, _, _, _)| n.eq_ignore_ascii_case(&name)) {
+                        direct_deps.push((name, req, rel_path.clone(), idx + 1, fsha.clone()));
+                    }
+                }
+            }
+            notes.push(format!(
+                "{} tratado como manifiesto parcial (partial_manifest_only), nunca como lockfile completo.",
+                rel_path
+            ));
+        }
+        ConfinedRead::RejectedOutsideRoot { detail } => {
+            confinement_or_read_err = true;
+            notes.push(detail.clone());
+            warnings_out.push(detail);
+        }
+        ConfinedRead::ExcludedByScope { rel_path } => {
+            notes.push(format!("excluded_by_scope: '{}' omitido por ScopePolicy", rel_path));
+        }
+        ConfinedRead::ReadError { detail, .. } => {
+            confinement_or_read_err = true;
+            notes.push(detail.clone());
+            warnings_out.push(detail);
+        }
+        ConfinedRead::Missing { .. } => {}
+    }
+
+    if manifest_file.is_none() && lockfiles_detected.is_empty() && !confinement_or_read_err {
+        return;
+    }
+
+    let unit_status = if lockfiles_detected.len() > 1 {
+        notes.push(format!(
+            "Lockfiles PyPI competidores detectados ({}); señal de ambigüedad sin asumir cuál gobierna.",
+            lockfiles_detected.join(", ")
+        ));
+        "ambiguous_multiple_lockfiles".to_string()
+    } else if lockfiles_detected.len() == 1 {
+        notes.push(format!(
+            "Lockfile '{}' fuera de 4A v1; se reporta unsupported_lockfile_format conservando dependencias directas legibles con resolved_version=null.",
+            lockfiles_detected[0]
+        ));
+        "unsupported_lockfile_format".to_string()
+    } else if has_req_txt || pyproject_parse_err || confinement_or_read_err {
+        "partial_manifest_only".to_string()
+    } else {
+        "manifest_only_unpinned".to_string()
+    };
+
+    notes.push("Python (.py) no cuenta con adaptador Tree-sitter; usage_reachability_status se mantiene en 'unknown'.".to_string());
+
+    for (name, req, src_file, ln, fsha) in direct_deps {
+        dependencies.push(DependencyEntry {
+            ecosystem: "PyPI".to_string(),
+            name,
+            declared_requirement: Some(req),
+            checksum_observed: None,
+            checksum_details: Vec::new(),
+            resolved_version: None,
+            source: None,
+            install_path: None,
+            declared_in: Some(src_file.clone()),
+            declared_line: Some(ln),
+            dependency_kind: "direct".to_string(),
+            source_file: src_file,
+            line_start: ln,
+            line_end: ln,
+            file_sha256: fsha,
+            lockfile_inventory_status: unit_status.clone(),
+            usage_reachability_status: "unknown".to_string(),
+            usage_sites: Vec::new(),
+            dependency_edges: Vec::new(),
+            directives: Vec::new(),
+            deprecated: None,
+        });
+    }
+
+    manifest_units.push(ManifestUnitReport {
+        unit_dir: dir_rel.to_string(),
+        ecosystem: "PyPI".to_string(),
+        manifest_file,
+        lockfiles_detected,
+        lockfile_inventory_status: unit_status,
+        unsupported_lockfiles_detected: unsupported_lockfiles,
+        notes,
+    });
+}
+
 pub fn handle_dependency_inventory(args: &Value) -> Result<ToolEnvelope, String> {
     let repo_path_str = args
         .get("repo_path")
@@ -2290,6 +2565,10 @@ pub fn compute_dependency_inventory_with_profile(
                 | "pnpm-lock.yaml"
                 | "go.mod"
                 | "go.sum"
+                | "pyproject.toml"
+                | "poetry.lock"
+                | "uv.lock"
+                | "requirements.txt"
         ) {
             if let Some(parent) = entry.path().parent() {
                 unit_dirs.insert(parent.to_path_buf());
@@ -2351,6 +2630,15 @@ pub fn compute_dependency_inventory_with_profile(
             has_go_work,
             &policy,
             &imports,
+            &mut manifest_units,
+            &mut dependencies,
+            &mut warnings,
+        );
+        process_python_unit(
+            &canon_root,
+            &dir_abs,
+            &dir_rel,
+            &policy,
             &mut manifest_units,
             &mut dependencies,
             &mut warnings,

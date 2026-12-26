@@ -12586,3 +12586,91 @@ fn r2_red_7_post_persist_sha256_failure_triggers_resync_or_explicit_persisted_er
         err
     );
 }
+
+#[test]
+fn r5_red_1_pyproject_with_uv_lock_reports_unsupported_lockfile_and_direct_deps() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("pyproject.toml"),
+        r#"[project]
+name = "py-demo"
+version = "0.1.0"
+dependencies = [
+  "requests>=2.31,<3.0",
+  "pydantic==2.8.2"
+]
+"#,
+    )
+    .unwrap();
+    fs::write(repo.join("uv.lock"), "version = 1\n").unwrap();
+    fs::write(repo.join("src/main.py"), "import requests\n").unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    assert!(dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap().ok);
+    let scan = dispatch_tool("panoramic_scan", &json!({ "repo_path": repo_str })).unwrap();
+    assert!(scan.ok);
+    assert!(
+        scan.next_steps.iter().any(|s| s.tool == "dependency_inventory"),
+        "panoramic_scan suggests dependency_inventory"
+    );
+
+    let inv = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+    assert!(inv.ok);
+    assert_eq!(
+        inv.data["lockfile_inventory_status"], "unsupported_lockfile_format",
+        "pyproject.toml + uv.lock must report unsupported_lockfile_format, not no_manifests_detected: {}",
+        inv.data
+    );
+    let deps = inv.data["dependencies"].as_array().unwrap();
+    let reqs = deps.iter().find(|d| d["name"] == "requests").expect("requests must be extracted");
+    assert_eq!(reqs["ecosystem"], "PyPI");
+    assert!(reqs["resolved_version"].is_null());
+    assert_eq!(
+        reqs["usage_reachability_status"], "unknown",
+        "Python deps must report unknown (never no_static_import_observed) while .py has no AST adapter"
+    );
+}
+
+#[test]
+fn r5_red_2_pyproject_with_competing_poetry_and_uv_lock_reports_ambiguous() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    fs::write(
+        repo.join("pyproject.toml"),
+        "[tool.poetry]\nname = \"p\"\n[tool.poetry.dependencies]\npython = \"^3.11\"\nhttpx = \"^0.27.0\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("poetry.lock"), "# poetry\n").unwrap();
+    fs::write(repo.join("uv.lock"), "version = 1\n").unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    assert!(dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap().ok);
+    let inv = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+    assert!(inv.ok);
+    assert_eq!(inv.data["lockfile_inventory_status"], "ambiguous_multiple_lockfiles");
+    let deps = inv.data["dependencies"].as_array().unwrap();
+    assert!(deps.iter().any(|d| d["name"] == "httpx"));
+    assert!(!deps.iter().any(|d| d["name"] == "python"));
+}
+
+#[test]
+fn r5_red_3_requirements_txt_only_reports_partial_manifest_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    fs::write(
+        repo.join("requirements.txt"),
+        "# runtime\nfastapi==0.115.0\nuvicorn[standard]>=0.30.0\n",
+    )
+    .unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    assert!(dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap().ok);
+    let inv = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+    assert!(inv.ok);
+    assert_eq!(inv.data["lockfile_inventory_status"], "partial_manifest_only");
+    let deps = inv.data["dependencies"].as_array().unwrap();
+    assert!(deps.iter().any(|d| d["name"] == "fastapi" && d["resolved_version"].is_null()));
+    assert!(deps.iter().any(|d| d["name"] == "uvicorn"));
+}

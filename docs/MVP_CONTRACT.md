@@ -97,3 +97,9 @@ El código del motor nunca guarda datos de proyectos analizados. Cada proyecto o
 1. El binario Rust compila con `cargo build` y pasa tests de integración (flujo completo, seguridad de rutas, deriva `stale`, reconstrucción desde `events.jsonl`, extracción de bloques y sesiones HTTP/SSE).
 2. `Dockerfile` construye una imagen ejecutable en `stdio`, `http` y `cli --json`.
 3. Validado de extremo a extremo sobre un segundo repositorio real (`CarlosPerez26/visual-data-studio`).
+
+---
+
+## 6. Regla de alcance (`ScopePolicy`) en modo lote vs acceso puntual (M3)
+* **Escaneos en lote** (`panoramic_scan`, `expand_context`, `inspect_blocks` sin `file_path`, `twin_sync(sync_all=true)`, `dependency_inventory`): aplican `ScopePolicy` (`ALWAYS_EXCLUDED_DIRS` + `exclude_globs`).
+* **Acceso puntual con ruta explícita** (`inspect_blocks(file_path)`, `record_claim`, `spec_record`, `twin_sync(target_file)`): exigen confinamiento estricto dentro de `repo_root` (`resolve_safe_read_path` / `resolve_safe_write_path`), permitiendo deliberadamente inspeccionar bajo demanda un archivo excluido del barrido general.
