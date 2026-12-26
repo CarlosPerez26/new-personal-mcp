@@ -12738,7 +12738,7 @@ fn r5_red_5_requirements_follows_confined_includes_and_pep508_variants() {
         "-c constraints.txt\nhttpx>=0.27 \\\n  ; python_version >= '3.10'\n",
     )
     .unwrap();
-    fs::write(repo.join("reqs/constraints.txt"), "anyio==4.4.0\n").unwrap();
+    fs::write(repo.join("reqs/constraints.txt"), "anyio==4.4.0\nhttpx<1.0\n").unwrap();
     let repo_str = repo.to_string_lossy().to_string();
 
     assert!(dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap().ok);
@@ -12747,6 +12747,16 @@ fn r5_red_5_requirements_follows_confined_includes_and_pep508_variants() {
     assert_eq!(inv.data["lockfile_inventory_status"], "partial_manifest_only");
     let deps = inv.data["dependencies"].as_array().unwrap();
     assert!(deps.iter().any(|d| d["name"] == "my-lib"), "PEP 508 URL '@' dep missing: {:?}", deps);
-    assert!(deps.iter().any(|d| d["name"] == "httpx"), "included -r dep missing: {:?}", deps);
-    assert!(deps.iter().any(|d| d["name"] == "anyio"), "included -c dep missing: {:?}", deps);
+    let httpx = deps.iter().find(|d| d["name"] == "httpx").expect("included -r dep missing");
+    let dirs = httpx["directives"].as_array().expect("httpx must carry constraint in directives");
+    assert!(
+        dirs.iter().any(|x| x.as_str().unwrap_or("").contains("httpx<1.0")),
+        "httpx directives must include constraint from -c: {:?}",
+        dirs
+    );
+    assert!(
+        !deps.iter().any(|d| d["name"] == "anyio"),
+        "-c constraint-only package 'anyio' must NOT be listed as a declared dependency: {:?}",
+        deps
+    );
 }

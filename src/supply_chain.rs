@@ -2242,20 +2242,25 @@ fn push_py_dep_dedup(
     }
 }
 
-fn parse_req_include_target(code: &str) -> Option<&str> {
-    for prefix in ["-r ", "--requirement ", "-c ", "--constraint "] {
-        if let Some(rest) = code.strip_prefix(prefix) {
-            let target = rest.trim();
-            if !target.is_empty() {
-                return Some(target);
-            }
-        }
-    }
-    for prefix in ["--requirement=", "--constraint=", "-r", "-c"] {
+enum ReqInclude<'a> {
+    Requirements(&'a str),
+    Constraint(&'a str),
+}
+
+fn parse_req_include_target(code: &str) -> Option<ReqInclude<'_>> {
+    for prefix in ["-r ", "--requirement ", "--requirement=", "-r"] {
         if let Some(rest) = code.strip_prefix(prefix) {
             let target = rest.trim();
             if !target.is_empty() && !target.starts_with('-') {
-                return Some(target);
+                return Some(ReqInclude::Requirements(target));
+            }
+        }
+    }
+    for prefix in ["-c ", "--constraint ", "--constraint=", "-c"] {
+        if let Some(rest) = code.strip_prefix(prefix) {
+            let target = rest.trim();
+            if !target.is_empty() && !target.starts_with('-') {
+                return Some(ReqInclude::Constraint(target));
             }
         }
     }
@@ -2293,10 +2298,12 @@ fn parse_requirements_recursive(
     canon_root: &Path,
     base_dir: &Path,
     rel_name: &str,
+    is_constraint_file: bool,
     policy: &ScopePolicy,
     visited: &mut HashSet<PathBuf>,
     direct_deps: &mut Vec<PyDirectDep>,
     seen_canon: &mut HashSet<String>,
+    constraints_by_canon: &mut HashMap<String, Vec<String>>,
     notes: &mut Vec<String>,
     warnings_out: &mut Vec<String>,
     confinement_or_read_err: &mut bool,
@@ -2310,9 +2317,11 @@ fn parse_requirements_recursive(
             if !visited.insert(abs_key.clone()) {
                 return;
             }
-            *has_req_txt = true;
-            if manifest_file.is_none() {
-                *manifest_file = Some(rel_path.clone());
+            if !is_constraint_file {
+                *has_req_txt = true;
+                if manifest_file.is_none() {
+                    *manifest_file = Some(rel_path.clone());
+                }
             }
             let fsha = sha256_bytes(&bytes);
             let text = String::from_utf8_lossy(&bytes);
@@ -2323,14 +2332,20 @@ fn parse_requirements_recursive(
                     continue;
                 }
                 if let Some(inc) = parse_req_include_target(code) {
+                    let (inc_path, inc_is_constraint) = match inc {
+                        ReqInclude::Requirements(p) => (p, is_constraint_file),
+                        ReqInclude::Constraint(p) => (p, true),
+                    };
                     parse_requirements_recursive(
                         canon_root,
                         current_dir,
-                        inc,
+                        inc_path,
+                        inc_is_constraint,
                         policy,
                         visited,
                         direct_deps,
                         seen_canon,
+                        constraints_by_canon,
                         notes,
                         warnings_out,
                         confinement_or_read_err,
@@ -2347,24 +2362,38 @@ fn parse_requirements_recursive(
                     continue;
                 }
                 if let Some((name, req)) = parse_pep508_name_and_req(code) {
-                    push_py_dep_dedup(
-                        direct_deps,
-                        seen_canon,
-                        PyDirectDep {
-                            name,
-                            req,
-                            kind: "direct".to_string(),
-                            source_file: rel_path.clone(),
-                            line: lno,
-                            file_sha: fsha.clone(),
-                        },
-                    );
+                    if is_constraint_file {
+                        constraints_by_canon
+                            .entry(canonical_pep503_name(&name))
+                            .or_default()
+                            .push(format!("constraint ({}:{}): {}", rel_path, lno, req));
+                    } else {
+                        push_py_dep_dedup(
+                            direct_deps,
+                            seen_canon,
+                            PyDirectDep {
+                                name,
+                                req,
+                                kind: "direct".to_string(),
+                                source_file: rel_path.clone(),
+                                line: lno,
+                                file_sha: fsha.clone(),
+                            },
+                        );
+                    }
                 }
             }
-            notes.push(format!(
-                "{} tratado como manifiesto parcial (partial_manifest_only), nunca como lockfile completo.",
-                rel_path
-            ));
+            if is_constraint_file {
+                notes.push(format!(
+                    "{} leído como archivo de restricciones (-c/--constraint); sus entradas no se contabilizan como dependencias declaradas.",
+                    rel_path
+                ));
+            } else {
+                notes.push(format!(
+                    "{} tratado como manifiesto parcial (partial_manifest_only), nunca como lockfile completo.",
+                    rel_path
+                ));
+            }
         }
         ConfinedRead::RejectedOutsideRoot { detail } => {
             *confinement_or_read_err = true;
@@ -2594,14 +2623,17 @@ fn process_python_unit(
 
     let mut has_req_txt = false;
     let mut visited_reqs: HashSet<PathBuf> = HashSet::new();
+    let mut constraints_by_canon: HashMap<String, Vec<String>> = HashMap::new();
     parse_requirements_recursive(
         canon_root,
         dir_abs,
         "requirements.txt",
+        false,
         policy,
         &mut visited_reqs,
         &mut direct_deps,
         &mut seen_canon,
+        &mut constraints_by_canon,
         &mut notes,
         warnings_out,
         &mut confinement_or_read_err,
@@ -2634,6 +2666,9 @@ fn process_python_unit(
     notes.push("Python (.py) no cuenta con adaptador Tree-sitter; usage_reachability_status se mantiene en 'unknown'.".to_string());
 
     for dep in direct_deps {
+        let directives = constraints_by_canon
+            .remove(&canonical_pep503_name(&dep.name))
+            .unwrap_or_default();
         dependencies.push(DependencyEntry {
             ecosystem: "PyPI".to_string(),
             name: dep.name,
@@ -2654,7 +2689,7 @@ fn process_python_unit(
             usage_reachability_status: "unknown".to_string(),
             usage_sites: Vec::new(),
             dependency_edges: Vec::new(),
-            directives: Vec::new(),
+            directives,
             deprecated: None,
         });
     }
