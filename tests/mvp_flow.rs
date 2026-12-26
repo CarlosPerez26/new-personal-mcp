@@ -10906,6 +10906,123 @@ fn d2_red_9_external_dir_change_rejected_while_same_dir_is_idempotent() {
     );
 }
 
+#[test]
+fn d2_red_10_conflicting_in_repo_and_external_stores_rejected() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let ext = tmp.path().join("ext_store");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+    let ext_str = ext.to_string_lossy().to_string();
+
+    // 1. Initialize external store and record a claim in external history
+    dispatch_tool(
+        "profile_init",
+        &json!({
+            "repo_path": repo_str,
+            "storage_mode": "external",
+            "external_dir": ext_str,
+            "project_id": "ext-history-id"
+        }),
+    )
+    .unwrap();
+    dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "dimension": "capabilities",
+            "statement": "external-only claim",
+            "epistemic_kind": "direct_evidence",
+            "status": "analyzed",
+            "evidence": [{ "file_path": "src/lib.rs", "line_start": 1, "line_end": 1, "symbol": "f", "summary": "ext" }]
+        }),
+    )
+    .unwrap();
+    let ext_events_before = fs::read(ext.join("events.jsonl")).unwrap();
+
+    // 2. Simulate legacy/manual coexistence by creating an independent in_repo store
+    //    (temporarily moving the external index aside, initializing in_repo, then restoring the index)
+    let canon_repo = fs::canonicalize(&repo).unwrap();
+    let idx_path = new_personal_mcp::profile::external_index_path(&canon_repo);
+    let idx_backup = fs::read_to_string(&idx_path).unwrap();
+    fs::remove_file(&idx_path).unwrap();
+
+    dispatch_tool(
+        "profile_init",
+        &json!({
+            "repo_path": repo_str,
+            "storage_mode": "in_repo",
+            "project_id": "in-repo-history-id"
+        }),
+    )
+    .unwrap();
+    dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "dimension": "capabilities",
+            "statement": "in-repo-only claim",
+            "epistemic_kind": "direct_evidence",
+            "status": "analyzed",
+            "evidence": [{ "file_path": "src/lib.rs", "line_start": 1, "line_end": 1, "symbol": "f", "summary": "in_repo" }]
+        }),
+    )
+    .unwrap();
+    let in_repo_events_before = fs::read(repo.join(".personal-mcp/events.jsonl")).unwrap();
+
+    // Restore external index so both stores now coexist for the same repo
+    fs::write(&idx_path, idx_backup).unwrap();
+
+    // 3. Neither load_profile_for_repo nor profile_init (omitted, in_repo, external) may silently pick one
+    let load_res = new_personal_mcp::profile::load_profile_for_repo(&repo);
+    assert!(
+        load_res.is_err(),
+        "load_profile_for_repo must reject ConflictingStores: {:?}",
+        load_res
+    );
+    let load_err = load_res.unwrap_err();
+    assert!(
+        load_err.contains("ConflictingStores"),
+        "expected ConflictingStores error, got: {}",
+        load_err
+    );
+
+    for args in [
+        json!({ "repo_path": repo_str }),
+        json!({ "repo_path": repo_str, "storage_mode": "in_repo" }),
+        json!({ "repo_path": repo_str, "storage_mode": "external" }),
+        json!({ "repo_path": repo_str, "storage_mode": "external", "external_dir": ext_str }),
+    ] {
+        let res = dispatch_tool("profile_init", &args);
+        assert!(
+            res.is_err(),
+            "profile_init({}) must reject ConflictingStores: {:?}",
+            args,
+            res
+        );
+        let err = res.unwrap_err();
+        assert!(
+            err.contains("ConflictingStores"),
+            "expected ConflictingStores error for {}, got: {}",
+            args,
+            err
+        );
+    }
+
+    assert_eq!(
+        fs::read(ext.join("events.jsonl")).unwrap(),
+        ext_events_before,
+        "external events.jsonl must remain untouched"
+    );
+    assert_eq!(
+        fs::read(repo.join(".personal-mcp/events.jsonl")).unwrap(),
+        in_repo_events_before,
+        "in_repo events.jsonl must remain untouched"
+    );
+}
+
+
 
 
 
