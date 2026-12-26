@@ -102,7 +102,7 @@ El servidor soporta transporte `stdio`, `Streamable HTTP` (`tiny_http`) y ejecuc
 | `panoramic_scan` | 3B + C2 + C5 | **Implementado / Parcial** | Reconocimiento panorámico bajo `ScopePolicy`: inventario de archivos, manifiestos, puntos de entrada, `system_surface` y `test_gaps` (heurístico). |
 | `inspect_blocks` | 2 + C1 | **Implementado** | Extrae bloques y `block_sha256` usando la caché AST en memoria (`AstMemCache`). |
 | `record_claim` | 1–2 | **Implementado** | Registra afirmaciones canónicas con procedencia, evidencia y nivel epistémico en `events.jsonl` + SQLite. |
-| `twin_sync` | 2–3A | **Implementado** | Proyecta entidades 2B y verifica vigencia de gemelos `.md` separando los 3 ejes ortogonales (integridad física, vigencia semántica y verificación). |
+| `twin_sync` | 2–3A | **Implementado** | Proyecta entidades 2B y verifica vigencia de gemelos `.md` separando los 3 ejes ortogonales: `knowledge_validity` (`fresh`, `stale`, `invalidated`), `investigation_coverage` (`not_investigated`, `partially_investigated`, `investigated`) y `extraction_capability` (`supported`, `with_unresolved_references`, `partially_supported`, `unsupported`). |
 | `expand_context` | 2–3 + C1 + C2 | **Implementado** | Expande vecindad por `static_references` (Tree-sitter), filtrando semillas y candidatos mediante `ScopePolicy`. |
 | `resolve_discrepancy` | 2B + C3 | **Implementado** | Resuelve discrepancias registradas capturando un único instante temporal (`resolved_at`) compartido con el evento. |
 | `spec_record` | 2B + C1 | **Implementado** | Registra especificaciones lógicas (`logic_specs`), *failure modes* y máquinas de estados (`state_machines`), reutilizando `extract_file_blocks_cached`. |
