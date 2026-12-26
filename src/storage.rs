@@ -308,15 +308,35 @@ impl KnowledgeStore {
         let file = fs::File::open(events_file)
             .map_err(|e| format!("Failed to open {}: {}", events_file.display(), e))?;
         let reader = BufReader::new(file);
+        let raw_lines: Vec<String> = reader
+            .lines()
+            .enumerate()
+            .map(|(idx, res)| {
+                res.map_err(|e| format!("Error reading events.jsonl line {}: {}", idx + 1, e))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let last_non_empty_idx = raw_lines.iter().rposition(|l| !l.trim().is_empty());
+
         let mut events = Vec::new();
-        for (idx, line) in reader.lines().enumerate() {
-            let line = line.map_err(|e| format!("Error reading events.jsonl line {}: {}", idx + 1, e))?;
+        for (idx, line) in raw_lines.iter().enumerate() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            let ev: HistoryEvent = serde_json::from_str(trimmed)
-                .map_err(|e| format!("Invalid event JSON on line {}: {}", idx + 1, e))?;
+            let ev: HistoryEvent = serde_json::from_str(trimmed).map_err(|e| {
+                let pos_note = if Some(idx) == last_non_empty_idx {
+                    "last non-empty line"
+                } else {
+                    "mid-file line"
+                };
+                format!(
+                    "Invalid event JSON on line {} ({} in {}): {}. The log was NOT modified automatically; inspect and manually recover/back up the corrupted tail before running context_resume.",
+                    idx + 1,
+                    pos_note,
+                    self.events_path,
+                    e
+                )
+            })?;
             if ev.schema_version != 1 {
                 return Err(format!(
                     "Unsupported event schema_version {} on line {}: only schema_version 1 is supported",
@@ -495,28 +515,41 @@ impl KnowledgeStore {
 
         let updated_sha = sha256_file(Path::new(&self.events_path))?;
 
-        self.conn
-            .execute_batch("BEGIN IMMEDIATE;")
-            .map_err(|e| format!("Failed to begin batch transaction: {}", e))?;
-        let tx_res: Result<(), String> = (|| {
-            for ev in &events {
-                self.apply_event_to_db(ev)?;
+        let sqlite_res: Result<(), String> = (|| {
+            self.conn
+                .execute_batch("BEGIN IMMEDIATE;")
+                .map_err(|e| format!("Failed to begin batch transaction: {}", e))?;
+            let tx_res: Result<(), String> = (|| {
+                for ev in &events {
+                    self.apply_event_to_db(ev)?;
+                }
+                self.conn
+                    .execute(
+                        "INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('events_sha256', ?1)",
+                        params![updated_sha],
+                    )
+                    .map_err(|e| format!("Failed to update sync_meta after batch append: {}", e))?;
+                Ok(())
+            })();
+            if let Err(err) = tx_res {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                return Err(err);
             }
             self.conn
-                .execute(
-                    "INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('events_sha256', ?1)",
-                    params![updated_sha],
-                )
-                .map_err(|e| format!("Failed to update sync_meta after batch append: {}", e))?;
+                .execute_batch("COMMIT;")
+                .map_err(|e| format!("Failed to commit batch transaction: {}", e))?;
             Ok(())
         })();
-        if let Err(err) = tx_res {
-            let _ = self.conn.execute_batch("ROLLBACK;");
-            return Err(err);
+
+        if let Err(err) = sqlite_res {
+            if self.sync_from_events_if_needed(true).is_ok() {
+                return Ok(events);
+            }
+            return Err(format!(
+                "Events WERE persisted to events.jsonl, but SQLite projection failed ({}). SQLite requires synchronization from events.jsonl (e.g., via context_resume); DO NOT blindly retry this operation to avoid semantic duplication.",
+                err
+            ));
         }
-        self.conn
-            .execute_batch("COMMIT;")
-            .map_err(|e| format!("Failed to commit batch transaction: {}", e))?;
 
         Ok(events)
     }

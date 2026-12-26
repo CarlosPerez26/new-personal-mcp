@@ -12289,3 +12289,212 @@ fn r2_red_3_batch_commit_and_sqlite_rebuild_recovery_preserve_atomicity() {
         .expect("SQLite must recover batch claim from events.jsonl");
     assert_eq!(stmt, "batch claim");
 }
+
+#[test]
+fn r2_red_4_multiprocess_resolve_discrepancy_is_exclusive_and_consistent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/a.rs"), "pub fn f() -> i32 { 1 }\n").unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    assert!(dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap().ok);
+    let rc = dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "statement": "f returns 1",
+            "dimension": "domain_and_capabilities",
+            "epistemic_kind": "direct_evidence",
+            "status": "analyzed",
+            "evidence": [{ "file_path": "src/a.rs", "line_start": 1, "line_end": 1, "summary": "f impl" }],
+            "discrepancy": { "kind": "contradiction", "description": "docs vs code" }
+        }),
+    )
+    .unwrap();
+    assert!(rc.ok);
+
+    let sq = dispatch_tool(
+        "spec_query",
+        &json!({ "repo_path": repo_str, "entity_type": "discrepancy" }),
+    )
+    .unwrap();
+    let disc_id = sq.data["discrepancies"][0]["id"].as_str().unwrap().to_string();
+
+    let bin = env!("CARGO_BIN_EXE_new-personal-mcp");
+    let n_procs = 3usize;
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(n_procs));
+    let mut handles = Vec::new();
+    for i in 0..n_procs {
+        let r = repo_str.clone();
+        let d = disc_id.clone();
+        let b = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            let args_json = json!({
+                "repo_path": r,
+                "discrepancy_id": d,
+                "resolution_status": "resolved",
+                "resolution_kind": "code_fixed",
+                "rationale": format!("proc {}", i),
+                "evidence": {
+                    "file_path": "src/a.rs",
+                    "line_start": 1,
+                    "line_end": 1,
+                    "summary": format!("proc resolving evidence {}", i)
+                }
+            })
+            .to_string();
+            b.wait();
+            std::process::Command::new(bin)
+                .args(["call", "resolve_discrepancy", &args_json])
+                .output()
+                .expect("spawn binary")
+        }));
+    }
+
+    let mut oks = 0usize;
+    let mut already_resolved_errs = 0usize;
+    for h in handles {
+        let out = h.join().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if out.status.success() {
+            let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+            if parsed["ok"] == json!(true) {
+                oks += 1;
+            }
+        } else if stderr.contains("already 'resolved'") || stdout.contains("already 'resolved'") {
+            already_resolved_errs += 1;
+        } else {
+            panic!("unexpected failure: status={:?} stdout={} stderr={}", out.status, stdout, stderr);
+        }
+    }
+    assert_eq!(oks, 1, "exactly 1 independent process must resolve the discrepancy");
+    assert_eq!(already_resolved_errs, n_procs - 1);
+
+    let events_raw = fs::read_to_string(repo.join(".personal-mcp/events.jsonl")).unwrap();
+    let resolved_events = events_raw
+        .lines()
+        .filter(|l| l.contains("\"entity_type\":\"discrepancy\"") && l.contains("\"action\":\"resolved\""))
+        .count();
+    let resolving_ev_events = events_raw
+        .lines()
+        .filter(|l| l.contains("proc resolving evidence"))
+        .count();
+    assert_eq!(resolved_events, 1, "must record exactly 1 discrepancy resolution");
+    assert_eq!(resolving_ev_events, 1, "must NOT leave orphan evidence from losing processes");
+
+    let sq_after = dispatch_tool(
+        "spec_query",
+        &json!({ "repo_path": repo_str, "entity_type": "discrepancy" }),
+    )
+    .unwrap();
+    assert_eq!(sq_after.data["discrepancies"][0]["status"], "resolved");
+}
+
+#[test]
+fn r2_red_5_sqlite_failure_after_events_persisted_reports_explicit_persisted_error() {
+    use new_personal_mcp::profile::load_profile_for_repo;
+    use new_personal_mcp::storage::{BatchEventSpec, KnowledgeStore};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/a.rs"), "pub fn f() -> i32 { 1 }\n").unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    assert!(dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap().ok);
+    let profile = load_profile_for_repo(repo).unwrap();
+    let (mut store, _) = KnowledgeStore::open_and_sync(&profile).unwrap();
+
+    // Force SQLite projection failure AFTER events.jsonl is written and synced.
+    store
+        .conn
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_he_insert BEFORE INSERT ON history_events
+             BEGIN SELECT RAISE(ABORT, 'simulated sqlite failure'); END;",
+        )
+        .unwrap();
+
+    let err = store
+        .record_events_batch(vec![BatchEventSpec {
+            session_id: "s1".into(),
+            entity_type: "claim".into(),
+            entity_id: "clm-sqlite-fail".into(),
+            action: "upserted".into(),
+            payload: json!({
+                "dimension": "domain_and_capabilities",
+                "statement": "persisted despite sqlite failure",
+                "epistemic_kind": "direct_evidence",
+                "status": "analyzed",
+                "evidence_ids": []
+            }),
+            git_ref: "HEAD".into(),
+            explicit_ts: None,
+        }])
+        .unwrap_err();
+
+    assert!(
+        err.contains("events.jsonl") && err.contains("persisted") && err.contains("retry"),
+        "error must clearly state events.jsonl was persisted and warn against blind retry: {}",
+        err
+    );
+    drop(store);
+
+    // Next open_and_sync without trigger rebuilds SQLite cleanly from events.jsonl.
+    let (rebuilt_store, rebuilt) = KnowledgeStore::open_and_sync(&profile).unwrap();
+    assert!(rebuilt);
+    let stmt: String = rebuilt_store
+        .conn
+        .query_row("SELECT statement FROM claims WHERE id = 'clm-sqlite-fail'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(stmt, "persisted despite sqlite failure");
+}
+
+#[test]
+fn r2_red_6_truncated_tail_line_fails_with_diagnostics_without_mutating_events() {
+    use new_personal_mcp::profile::load_profile_for_repo;
+    use new_personal_mcp::storage::KnowledgeStore;
+    use std::io::Write;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/a.rs"), "pub fn f() -> i32 { 1 }\n").unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    assert!(dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap().ok);
+    assert!(dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "statement": "valid claim",
+            "dimension": "domain_and_capabilities",
+            "epistemic_kind": "direct_evidence",
+            "status": "analyzed",
+            "evidence": [{ "file_path": "src/a.rs", "line_start": 1, "line_end": 1, "summary": "ok" }]
+        }),
+    ).unwrap().ok);
+
+    let profile = load_profile_for_repo(repo).unwrap();
+    let mut f = fs::OpenOptions::new().append(true).open(&profile.events_path).unwrap();
+    f.write_all(br#"{"schema_version":1,"event_id":"truncated"#).unwrap();
+    f.flush().unwrap();
+    let expected_bytes = fs::read(&profile.events_path).unwrap();
+
+    let err = match KnowledgeStore::open_and_sync(&profile) {
+        Ok(_) => panic!("truncated tail line must be rejected (C1)"),
+        Err(e) => e,
+    };
+    assert!(err.contains("line 3"), "must report exact line number: {}", err);
+    assert!(
+        err.contains("last line") || err.contains("manual"),
+        "must identify last line / manual recovery guidance: {}",
+        err
+    );
+    assert_eq!(
+        fs::read(&profile.events_path).unwrap(),
+        expected_bytes,
+        "C1 must never mutate events.jsonl automatically"
+    );
+}

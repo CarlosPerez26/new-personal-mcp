@@ -155,3 +155,11 @@ Al ejecutar `context_resume`:
 2. **Ciclo de vida y alcance de `verified`:** `spec_record` rechaza `status: "verified"` sin `verification_basis`/`verification_scope`, soporta `partial_aspect`, permite re-verificar una entidad `stale` conservando historial, y distingue `invalidated` como estado terminal.
 3. **Trazabilidad en `spec_evidence` y deriva por bloque:** cada evidencia vincula su `symbol_identity` y `covers_aspect`; modificar cualquiera de los bloques vinculados invalida (`stale`) las especificaciones dependientes; modificar comentarios externos preserva su vigencia.
 4. **Transportes y cero regresiones:** todas las herramientas de Etapa 2B operan vía `stdio`, `Streamable HTTP` y `CLI call`, manteniendo en verde las 25 pruebas de integración previas.
+
+---
+
+## 8. Concurrencia multiproceso (R2) y recuperación manual ante registros inválidos (C1)
+
+1. **Lotes atómicos bajo `FileLock` (`record_events_batch_with`):** las operaciones compuestas (`resolve_discrepancy`, `record_claim`, `spec_record`, `panoramic_scan`, `detect_and_mark_stale`) adquieren `.personal-mcp/.lock` una sola vez, sincronizan SQLite, validan precondiciones dentro del bloqueo (ej. `discrepancy.status == "open"`), escriben y sincronizan el lote en `events.jsonl` y proyectan en una única transacción `BEGIN IMMEDIATE ... COMMIT`.
+2. **Fallo SQLite tras persistir `events.jsonl`:** si la proyección SQLite falla después de `sync_data()` en `events.jsonl`, el motor intenta resincronizar desde `events.jsonl`. Si la resincronización también falla, devuelve un error explícito indicando que los eventos **ya quedaron persistidos en `events.jsonl`** y que **no debe reintentarse ciegamente** la operación antes de ejecutar `context_resume` (para evitar duplicaciones semánticas).
+3. **Política C1 ante líneas JSON inválidas o truncadas en `events.jsonl`:** `sync_from_events_if_needed` rechaza cualquier línea JSON inválida sin modificar automáticamente `events.jsonl`, reportando el número de línea, si corresponde a la última línea no vacía o a una línea intermedia, y el motivo de parseo. **Recuperación manual:** (a) crear copia de respaldo de `events.jsonl`, (b) inspeccionar y reparar o extraer la cola dañada en el número de línea reportado, y (c) ejecutar `context_resume` para reconstruir `knowledge.db`.
