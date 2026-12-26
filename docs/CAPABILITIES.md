@@ -84,3 +84,61 @@ La granularidad de sus fichas reconoce que las unidades de análisis no siempre 
 El control de modificaciones separa explícitamente tres planos: **integridad física**, **identidad estructural** y **vigencia semántica**. El motor registra el `sha256` completo del archivo fuente junto con el `sha256_bloque` y el rango de líneas (`L_inicio-L_fin`) de cada unidad para verificar la integridad física; si el archivo cambia sin regenerar su proyección, el sistema marca las unidades afectadas como **`stale`** (pendientes de reevaluación). Un estado `stale` no equivale automáticamente a conocimiento incorrecto —una afirmación puede seguir siendo semánticamente válida—, pero impide presentar las afirmaciones afectadas como `verified` respecto a la nueva versión hasta reevaluar estructura, contexto y dependencias. Del mismo modo, que el *hash* físico coincida confirma que el gemelo corresponde físicamente al código actual, pero no valida por sí solo una nueva interpretación, la cual sigue sujeta a procedencia y criterios de verificación.
 
 Cada gemelo `.md` utiliza la misma terminología de este modelo y separa la reconstrucción objetiva de las señales de auditoría: en su cabecera registra ruta, `ref` de Git, `sha256` físico, estado de vigencia, rol estructural del módulo y alertas de superficie o código muerto; y en cada ficha de bloque expone primero la **descripción objetiva** (qué resuelve dentro de su capacidad de dominio, datos, contrato, invariantes, relaciones con su eje epistémico y semántico, modelo `sync`/`async`, efectos secundarios, transiciones de estado y recuperación implementada ante fallos) y aparte las **señales de auditoría** (posible duplicación o reutilización frente al repositorio o la biblioteca estándar, exceso estructural o resultado del *deletion test*, discrepancias entre lo que el código afirma hacer y lo que ejecuta, procedencia y estado de verificación).
+
+---
+
+## 9. Estado Real de Implementación en el Binario (Etapas 1–4B y Consolidación C1–C5)
+
+Las secciones 1–8 definen el modelo conceptual objetivo de la plataforma. Esta sección documenta el **estado real verificado en el binario** (`src/`) tras las Etapas 1–4B y la consolidación arquitectónica C1–C5, separando explícitamente lo **implementado**, lo **parcial**, lo **interpretativo/heurístico** y lo **pendiente**.
+
+### 9.1 Herramientas MCP Registradas (12 herramientas)
+
+El servidor soporta transporte `stdio` y `Streamable HTTP` (`tiny_http`), con persistencia canónica *append-only* en `.personal-mcp/events.jsonl` y proyección SQLite (`rusqlite 0.44` *bundled*). Todos los *timestamps* generados usan UTC RFC 3339 con 6 dígitos decimales (`now_utc_rfc3339`), manteniendo compatibilidad retroactiva al reconstruir desde eventos históricos sin fracción decimal.
+
+| Herramienta | Etapa | Estado | Alcance real |
+| --- | --- | --- | --- |
+| `profile_init` | 1 | **Implementado** | Inicializa perfil en `.personal-mcp/profile.json`; infiere `project_id` desde `Cargo.toml` (`[package].name` vía parser TOML compartido), `package.json` o `go.mod`. |
+| `context_resume` | 1–2 | **Implementado** | Reanuda estado vigente desde SQLite/eventos; expone discrepancias abiertas y `next_steps` alineados con los esquemas. |
+| `panoramic_scan` | 3B + C2 + C5 | **Implementado / Parcial** | Reconocimiento panorámico bajo `ScopePolicy`: inventario de archivos, `system_surface`, `test_gaps` (heurístico), `git_archaeology` y `reproducibility`. |
+| `inspect_blocks` | 2 + C1 | **Implementado** | Extrae bloques y `block_sha256` usando la caché AST en memoria (`AstMemCache`). |
+| `record_claim` | 1–2 | **Implementado** | Registra afirmaciones canónicas con procedencia, evidencia y nivel epistémico en `events.jsonl` + SQLite. |
+| `twin_sync` | 2 | **Implementado** | Verifica vigencia física/estructural de gemelos `.md` y detecta unidades `stale`. |
+| `expand_context` | 2–3 + C1 + C2 | **Implementado** | Expande vecindad por `static_references` (Tree-sitter), filtrando semillas y candidatos mediante `ScopePolicy`. |
+| `resolve_discrepancy` | 2B | **Implementado** | Resuelve discrepancias registradas capturando un único instante temporal (`resolved_at`) compartido con el evento. |
+| `spec_record` | 2B + C1 | **Implementado** | Registra especificaciones lógicas (`logic_specs`) y *failure modes*, reutilizando `extract_file_blocks_cached`. |
+| `spec_query` | 2B | **Implementado** | Consulta especificaciones y estados vigentes desde la proyección SQLite. |
+| `dependency_inventory` | 4A + C2 + C5 | **Implementado (100% offline)** | Inventario determinista de dependencias sin tráfico de red para Cargo, npm y Go v1, con alcance de uso AST. |
+| `dependency_audit` | 4B | **Implementado (opt-in)** | Auditoría explícita contra OSV.dev, CISA KEV, FIRST EPSS o *bundle* local *offline* mediante cliente HTTPS síncrono. |
+
+### 9.2 Clasificación de Capacidades por Nivel de Madurez
+
+#### A. Implementado (verificado en código y pruebas)
+
+- **Extracción sintáctica Tree-sitter y referencias estáticas (`src/ast.rs`, `src/blocks.rs`):** soporte completo (`symbol_identity`, jerarquías y `static_references` para `expand_context`) en **Rust** (`tree-sitter-rust`), **TypeScript/TSX** (`tree-sitter-typescript`), **JavaScript/JSX** (`tree-sitter-javascript`) y **Go** (`tree-sitter-go`).
+- **Caché AST en memoria (`AstMemCache` en `src/blocks.rs`, C1):** acotada a `2.048` entradas y `32 MiB` estimados, validación SHA-256 sobre lectura única (`extract_file_blocks_from_bytes`), compactación LRU y compartida por `inspect_blocks`, `expand_context`, `stage2b` (`spec_record` / `find_ast_block`) y `supply_chain` (4A).
+- **Política unificada de alcance y exclusiones (`ScopePolicy` en `src/profile.rs`, C2):** compartida por `panoramic_scan`, índice AST (`scanner.rs`) y `dependency_inventory` (`supply_chain.rs`). Excluye directorios de entorno (`target`, `.git`, `node_modules`, etc.), aplica globs personalizados y protege *lockfiles* frente a comodines amplios salvo exclusión de su directorio contenedor.
+- **Parser TOML compartido para `Cargo.toml` (`parse_shared_cargo_toml` en `src/profile.rs`, C5):** consumido por `profile_init`, `system_surface` (`panoramic_scan`) y `dependency_inventory`. Cubre `[package]`, `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`, subtablas, claves punteadas (en sección y en raíz) y búsqueda de líneas consciente de sección (`find_toml_dep_line`). Cuando la línea no puede localizarse, `dependency_inventory` preserva `declared_line: null` (`None`) y `system_surface` marca `location_status: "unlocated"`.
+- **Inventario offline de cadena de suministro (`dependency_inventory`, 4A):**
+  - **Rust (Cargo):** `Cargo.toml` + `Cargo.lock`, expansión glob de `workspace.members`, `workspace.exclude`, herencia `workspace.package.version`, miembros `path` implícitos e identidad compuesta `(nombre, versión, fuente)`.
+  - **npm:** `package.json` + `package-lock.json`, rutas anidadas (`install_path`) y detección explícita de *lockfiles* incompatibles simultáneos (`ambiguous_multiple_lockfiles`).
+  - **Go:** `go.mod` + `go.sum` modelados como requisitos declarados (`declared_requirement`) y *checksums* observados (`checksum_observed`), conservando directivas `replace` y `exclude`.
+- **Auditoría opt-in (`dependency_audit`, 4B):** cliente HTTPS síncrono (`ureq 3` + `rustls` + `ring`, sin Tokio ni OpenSSL), sin redirecciones HTTP, protección SSRF, límite máximo de `60s` de *timeout* y `64 MiB` de respuesta. Aísla resultados por fuente (`source_results`) y separa tres ejes independientes: `vulnerability_status`, `fix_status` y `query_status`. El *bundle offline* valida SHA-256 en lectura única acotada, fechas RFC 3339 y sintaxis SemVer.
+
+#### B. Parcial (alcance acotado o cobertura incompleta)
+
+- **Lenguajes sin adaptador Tree-sitter (`block_extractor_v1` en `src/blocks.rs`):** **Python (`.py`)**, **Svelte (`.svelte`)** y otros archivos no cubiertos extraen bloques y rangos de líneas con `block_sha256`, pero devuelven `static_references: []` y `reference_extraction_status: "not_supported_for_references"`. Como consecuencia, `usage_reachability_status` en 4A y la expansión de grafo en `expand_context` quedan ciegos ante imports dentro de `.py` y `.svelte`.
+- **Modelo Go en 4A:** `go.mod` + `go.sum` no se consideran equivalentes a un *lockfile* completo de MVS sin ejecutar comandos del repositorio; `go.work` en subdirectorios tiene cobertura acotada.
+- **Dependencias condicionales por plataforma en `Cargo.toml`:** `[target.'cfg(...)'.dependencies]` emite advertencia diagnóstica en `dependency_inventory`, sin inventariarse como dependencias incondicionales.
+- **Presupuesto de memoria de `AstMemCache`:** el límite de `32 MiB` usa `estimate_report_bytes()` como estimación estructural (no contabiliza capacidad reservada ociosa de `Vec` ni sobrecarga de asignador).
+
+#### C. Interpretativo / Heurístico (señales de investigación, no hechos deterministas)
+
+- **`test_gaps` (`compute_test_gaps` en `src/scanner.rs`):** utiliza coincidencia heurística conservadora sobre imports de una línea (conforme al contrato de Etapa 3B), no resolución inter-archivo AST completa.
+- **`next_steps` y `suggested_args` (C4):** las sugerencias de flujo validan sus argumentos recursivamente contra los esquemas de herramientas y mantienen neutralidad epistémica (no fabrican entidades `failure_mode` desde *advisories* ni promueven `direct_evidence` automáticamente desde `expand_context`); deben interpretarse como guías de investigación para el agente, no como decisiones automáticas.
+- **Señales de `git_archaeology` y *hotspots*:** orientan dónde investigar complejidad o cambios frecuentes; no demuestran defectos funcionales por sí mismas.
+
+#### D. Pendiente (presente en el modelo conceptual, aún no implementado en el binario)
+
+- Adaptadores Tree-sitter para **Python (`.py`)** y **Svelte (`.svelte`)** que habiliten `static_references` y *reachability* real en 4A.
+- Inventario 4A completo para ecosistemas adicionales más allá de Cargo, npm y Go v1 (p. ej. PyPI / `requirements.txt` / `uv` / `poetry`, `pnpm` / Yarn Berry).
+- Evidencia en tiempo de ejecución (`runtime_observed`) e integración automatizada de pruebas de mutación.
