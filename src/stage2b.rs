@@ -170,25 +170,7 @@ pub fn handle_resolve_discrepancy(args: &Value) -> Result<ToolEnvelope, String> 
     let repo_root = Path::new(&profile.repo_path);
     let git_ref = current_git_ref(repo_root);
 
-    let exists: Option<String> = store
-        .conn
-        .query_row(
-            "SELECT status FROM discrepancies WHERE id = ?1",
-            params![discrepancy_id],
-            |r| r.get(0),
-        )
-        .ok();
-    match exists.as_deref() {
-        None => return Err(format!("Discrepancy '{}' not found", discrepancy_id)),
-        Some("open") => {}
-        Some(other) => {
-            return Err(format!(
-                "Discrepancy '{}' is already '{}' and cannot be resolved again",
-                discrepancy_id, other
-            ));
-        }
-    }
-
+    let mut batch: Vec<crate::storage::BatchEventSpec> = Vec::new();
     let mut resolving_evidence_id: Option<String> = None;
     if let Some(ev_val) = args.get("evidence") {
         if !ev_val.is_null() {
@@ -204,12 +186,12 @@ pub fn handle_resolve_discrepancy(args: &Value) -> Result<ToolEnvelope, String> 
                 _ => None,
             };
             let ev_id = format!("ev-{}", Uuid::new_v4());
-            store.record_event(
-                session_id,
-                "evidence",
-                &ev_id,
-                "created",
-                json!({
+            batch.push(crate::storage::BatchEventSpec {
+                session_id: session_id.to_string(),
+                entity_type: "evidence".to_string(),
+                entity_id: ev_id.clone(),
+                action: "created".to_string(),
+                payload: json!({
                     "file_path": ev.file_path,
                     "symbol": ev.symbol,
                     "symbol_identity": ev.symbol_identity,
@@ -220,28 +202,52 @@ pub fn handle_resolve_discrepancy(args: &Value) -> Result<ToolEnvelope, String> 
                     "analyzer": ev.analyzer.unwrap_or_else(|| "agent_reading".into()),
                     "summary": ev.summary
                 }),
-                &git_ref,
-            )?;
+                git_ref: git_ref.clone(),
+                explicit_ts: None,
+            });
             resolving_evidence_id = Some(ev_id);
         }
     }
 
     let resolved_at = crate::git_util::now_utc_rfc3339();
-    let ev = store.record_event_with_ts(
-        session_id,
-        "discrepancy",
-        discrepancy_id,
-        resolution_status,
-        json!({
+    batch.push(crate::storage::BatchEventSpec {
+        session_id: session_id.to_string(),
+        entity_type: "discrepancy".to_string(),
+        entity_id: discrepancy_id.to_string(),
+        action: resolution_status.to_string(),
+        payload: json!({
             "status": resolution_status,
             "resolution_kind": resolution_kind,
             "resolution_rationale": rationale,
             "resolving_evidence_id": resolving_evidence_id,
             "resolved_at": resolved_at
         }),
-        &git_ref,
-        Some(&resolved_at),
+        git_ref: git_ref.clone(),
+        explicit_ts: Some(resolved_at.clone()),
+    });
+
+    let disc_id_owned = discrepancy_id.to_string();
+    let mut events = store.record_events_batch_with(
+        |conn| {
+            let exists: Option<String> = conn
+                .query_row(
+                    "SELECT status FROM discrepancies WHERE id = ?1",
+                    params![disc_id_owned],
+                    |r| r.get(0),
+                )
+                .ok();
+            match exists.as_deref() {
+                None => Err(format!("Discrepancy '{}' not found", disc_id_owned)),
+                Some("open") => Ok(()),
+                Some(other) => Err(format!(
+                    "Discrepancy '{}' is already '{}' and cannot be resolved again",
+                    disc_id_owned, other
+                )),
+            }
+        },
+        batch,
     )?;
+    let ev = events.pop().ok_or_else(|| "Missing discrepancy event".to_string())?;
 
     Ok(ToolEnvelope {
         ok: true,
@@ -807,16 +813,17 @@ pub fn handle_spec_record(args: &Value) -> Result<ToolEnvelope, String> {
         }
     }
 
-    // Record evidences & build evidence_links
+    // Record evidences & build evidence_links atomically in a single batch
     let mut evidence_links = Vec::new();
+    let mut batch = Vec::with_capacity(prepared_evidences.len() + 1);
     for pe in &prepared_evidences {
         let ev_id = format!("ev-{}", Uuid::new_v4());
-        store.record_event(
-            session_id,
-            "evidence",
-            &ev_id,
-            "created",
-            json!({
+        batch.push(crate::storage::BatchEventSpec {
+            session_id: session_id.to_string(),
+            entity_type: "evidence".to_string(),
+            entity_id: ev_id.clone(),
+            action: "created".to_string(),
+            payload: json!({
                 "file_path": pe.file_path,
                 "symbol": pe.symbol,
                 "symbol_identity": pe.resolved_sym_id,
@@ -828,8 +835,9 @@ pub fn handle_spec_record(args: &Value) -> Result<ToolEnvelope, String> {
                 "analyzer": pe.analyzer,
                 "summary": pe.summary
             }),
-            &git_ref,
-        )?;
+            git_ref: git_ref.clone(),
+            explicit_ts: None,
+        });
 
         evidence_links.push(json!({
             "evidence_id": ev_id,
@@ -859,7 +867,16 @@ pub fn handle_spec_record(args: &Value) -> Result<ToolEnvelope, String> {
         obj.insert("evidence_links".into(), json!(evidence_links));
     }
 
-    store.record_event(session_id, spec_type, &spec_id, action, type_payload, &git_ref)?;
+    batch.push(crate::storage::BatchEventSpec {
+        session_id: session_id.to_string(),
+        entity_type: spec_type.to_string(),
+        entity_id: spec_id.clone(),
+        action: action.to_string(),
+        payload: type_payload,
+        git_ref: git_ref.clone(),
+        explicit_ts: None,
+    });
+    store.record_events_batch(batch)?;
 
     Ok(ToolEnvelope {
         ok: true,

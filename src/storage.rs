@@ -61,6 +61,17 @@ impl Drop for FileLock {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct BatchEventSpec {
+    pub session_id: String,
+    pub entity_type: String,
+    pub entity_id: String,
+    pub action: String,
+    pub payload: Value,
+    pub git_ref: String,
+    pub explicit_ts: Option<String>,
+}
+
 pub struct KnowledgeStore {
     pub conn: Connection,
     pub events_path: String,
@@ -397,54 +408,106 @@ impl KnowledgeStore {
         git_ref: &str,
         explicit_ts: Option<&str>,
     ) -> Result<HistoryEvent, String> {
-        let _lock = FileLock::acquire(&self.events_path)?;
-        self.sync_from_events_if_needed(false)?;
-
-        let ts = match explicit_ts {
-            Some(raw) => crate::git_util::validate_rfc3339_timestamp(raw)?,
-            None => crate::git_util::now_utc_rfc3339(),
-        };
-
-        let ev = HistoryEvent {
-            schema_version: 1,
-            event_id: Uuid::new_v4().to_string(),
+        let mut out = self.record_events_batch(vec![BatchEventSpec {
             session_id: session_id.to_string(),
             entity_type: entity_type.to_string(),
             entity_id: entity_id.to_string(),
             action: action.to_string(),
             payload,
             git_ref: git_ref.to_string(),
-            ts,
-        };
+            explicit_ts: explicit_ts.map(|s| s.to_string()),
+        }])?;
+        Ok(out.remove(0))
+    }
 
-        let line = serde_json::to_string(&ev)
-            .map_err(|e| format!("Failed to serialize event: {}", e))?;
+    pub fn record_events_batch(
+        &mut self,
+        specs: Vec<BatchEventSpec>,
+    ) -> Result<Vec<HistoryEvent>, String> {
+        self.record_events_batch_with(|_| Ok(()), specs)
+    }
+
+    /// Atomically validates preconditions, appends all events in `specs` to `events.jsonl`
+    /// under a single `FileLock`, and applies them in a single `BEGIN IMMEDIATE ... COMMIT`
+    /// SQLite transaction. `events.jsonl` remains the source of truth.
+    pub fn record_events_batch_with<F>(
+        &mut self,
+        precondition: F,
+        specs: Vec<BatchEventSpec>,
+    ) -> Result<Vec<HistoryEvent>, String>
+    where
+        F: FnOnce(&Connection) -> Result<(), String>,
+    {
+        let _lock = FileLock::acquire(&self.events_path)?;
+        self.sync_from_events_if_needed(false)?;
+        precondition(&self.conn)?;
+
+        if specs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut events = Vec::with_capacity(specs.len());
+        let mut batch_buf = String::new();
+        for spec in specs {
+            let ts = match spec.explicit_ts.as_deref() {
+                Some(raw) => crate::git_util::validate_rfc3339_timestamp(raw)?,
+                None => crate::git_util::now_utc_rfc3339(),
+            };
+            let ev = HistoryEvent {
+                schema_version: 1,
+                event_id: Uuid::new_v4().to_string(),
+                session_id: spec.session_id,
+                entity_type: spec.entity_type,
+                entity_id: spec.entity_id,
+                action: spec.action,
+                payload: spec.payload,
+                git_ref: spec.git_ref,
+                ts,
+            };
+            let line = serde_json::to_string(&ev)
+                .map_err(|e| format!("Failed to serialize event: {}", e))?;
+            batch_buf.push_str(&line);
+            batch_buf.push('\n');
+            events.push(ev);
+        }
 
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.events_path)
             .map_err(|e| format!("Failed to open {} for append: {}", self.events_path, e))?;
-        writeln!(file, "{}", line)
-            .map_err(|e| format!("Failed to append event: {}", e))?;
-        file.flush()
-            .map_err(|e| format!("Failed to flush event: {}", e))?;
-        file.sync_data()
-            .map_err(|e| format!("Failed to sync event to disk: {}", e))?;
+        let prev_len = file
+            .metadata()
+            .map_err(|e| format!("Failed to stat {}: {}", self.events_path, e))?
+            .len();
+
+        let write_res = (|| -> std::io::Result<()> {
+            file.write_all(batch_buf.as_bytes())?;
+            file.flush()?;
+            file.sync_data()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = file.set_len(prev_len);
+            let _ = file.sync_data();
+            return Err(format!("Failed to append event batch: {}", e));
+        }
 
         let updated_sha = sha256_file(Path::new(&self.events_path))?;
 
         self.conn
             .execute_batch("BEGIN IMMEDIATE;")
-            .map_err(|e| format!("Failed to begin event transaction: {}", e))?;
+            .map_err(|e| format!("Failed to begin batch transaction: {}", e))?;
         let tx_res: Result<(), String> = (|| {
-            self.apply_event_to_db(&ev)?;
+            for ev in &events {
+                self.apply_event_to_db(ev)?;
+            }
             self.conn
                 .execute(
                     "INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('events_sha256', ?1)",
                     params![updated_sha],
                 )
-                .map_err(|e| format!("Failed to update sync_meta after append: {}", e))?;
+                .map_err(|e| format!("Failed to update sync_meta after batch append: {}", e))?;
             Ok(())
         })();
         if let Err(err) = tx_res {
@@ -453,9 +516,9 @@ impl KnowledgeStore {
         }
         self.conn
             .execute_batch("COMMIT;")
-            .map_err(|e| format!("Failed to commit event transaction: {}", e))?;
+            .map_err(|e| format!("Failed to commit batch transaction: {}", e))?;
 
-        Ok(ev)
+        Ok(events)
     }
 
     fn apply_event_to_db(&self, ev: &HistoryEvent) -> Result<(), String> {
@@ -1012,6 +1075,7 @@ impl KnowledgeStore {
     ) -> Result<Vec<String>, String> {
         let repo_root = Path::new(&profile.repo_path);
         let mut newly_stale = Vec::new();
+        let mut stale_batch: Vec<BatchEventSpec> = Vec::new();
 
         // 1. Check claims backed by evidence files/blocks
         let mut stmt = self
@@ -1161,12 +1225,12 @@ impl KnowledgeStore {
             if !block_unchanged {
                 marked_claims.insert(claim_id.clone(), true);
                 newly_stale.push(format!("claim:{} (file {} changed)", claim_id, file_path));
-                self.record_event(
-                    "system-drift-check",
-                    "claim",
-                    &claim_id,
-                    "status_changed",
-                    json!({
+                stale_batch.push(BatchEventSpec {
+                    session_id: "system-drift-check".into(),
+                    entity_type: "claim".into(),
+                    entity_id: claim_id.clone(),
+                    action: "status_changed".into(),
+                    payload: json!({
                         "dimension": dim,
                         "statement": statement,
                         "epistemic_kind": ekind,
@@ -1174,8 +1238,9 @@ impl KnowledgeStore {
                         "confidence": conf,
                         "reason": format!("Source block/file {} hash changed", file_path)
                     }),
-                    git_ref,
-                )?;
+                    git_ref: git_ref.to_string(),
+                    explicit_ts: None,
+                });
             }
         }
 
@@ -1201,19 +1266,20 @@ impl KnowledgeStore {
             if current_sha != recorded_sha {
                 newly_stale.push(format!("twin:{} (source {} changed)", twin_path, src));
                 let units: Value = serde_json::from_str(&units_json).unwrap_or(json!([]));
-                self.record_event(
-                    "system-drift-check",
-                    "twin_projection",
-                    &src,
-                    "status_changed",
-                    json!({
+                stale_batch.push(BatchEventSpec {
+                    session_id: "system-drift-check".into(),
+                    entity_type: "twin_projection".into(),
+                    entity_id: src.clone(),
+                    action: "status_changed".into(),
+                    payload: json!({
                         "twin_path": twin_path,
                         "file_sha256": recorded_sha,
                         "units": units,
                         "validity": "stale"
                     }),
-                    git_ref,
-                )?;
+                    git_ref: git_ref.to_string(),
+                    explicit_ts: None,
+                });
             }
         }
 
@@ -1350,19 +1416,24 @@ impl KnowledgeStore {
 
                 if let Some(reason) = drift_reason {
                     newly_stale.push(format!("{}:{} ({})", entity_type, spec_id, reason));
-                    self.record_event(
-                        "system-drift-check",
-                        entity_type,
-                        &spec_id,
-                        "status_changed",
-                        json!({
+                    stale_batch.push(BatchEventSpec {
+                        session_id: "system-drift-check".into(),
+                        entity_type: entity_type.to_string(),
+                        entity_id: spec_id.clone(),
+                        action: "status_changed".into(),
+                        payload: json!({
                             "status": "stale",
                             "reason": reason
                         }),
-                        git_ref,
-                    )?;
+                        git_ref: git_ref.to_string(),
+                        explicit_ts: None,
+                    });
                 }
             }
+        }
+
+        if !stale_batch.is_empty() {
+            self.record_events_batch(stale_batch)?;
         }
 
         Ok(newly_stale)

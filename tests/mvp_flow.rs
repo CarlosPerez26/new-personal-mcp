@@ -12102,3 +12102,190 @@ fn svelte_red_5_test_gaps_links_ts_test_importing_svelte() {
         widget_gap
     );
 }
+
+#[test]
+fn r2_red_1_concurrent_resolve_discrepancy_prevents_toctou_and_orphan_evidence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/a.rs"), "pub fn f() -> i32 { 1 }\n").unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    assert!(dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap().ok);
+    let rc = dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "statement": "f returns 1",
+            "dimension": "domain_and_capabilities",
+            "epistemic_kind": "direct_evidence",
+            "status": "analyzed",
+            "evidence": [{ "file_path": "src/a.rs", "line_start": 1, "line_end": 1, "summary": "f impl" }],
+            "discrepancy": { "kind": "contradiction", "description": "docs vs code" }
+        }),
+    )
+    .unwrap();
+    assert!(rc.ok);
+
+    let sq = dispatch_tool(
+        "spec_query",
+        &json!({ "repo_path": repo_str, "entity_type": "discrepancy" }),
+    )
+    .unwrap();
+    let disc_id = sq.data["discrepancies"][0]["id"].as_str().unwrap().to_string();
+
+    let n_threads = 4usize;
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(n_threads));
+    let mut handles = Vec::new();
+    for i in 0..n_threads {
+        let r = repo_str.clone();
+        let d = disc_id.clone();
+        let b = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            dispatch_tool(
+                "resolve_discrepancy",
+                &json!({
+                    "repo_path": r,
+                    "discrepancy_id": d,
+                    "resolution_status": "resolved",
+                    "resolution_kind": "code_fixed",
+                    "rationale": format!("thread {}", i),
+                    "evidence": {
+                        "file_path": "src/a.rs",
+                        "line_start": 1,
+                        "line_end": 1,
+                        "summary": format!("resolving evidence {}", i)
+                    }
+                }),
+            )
+        }));
+    }
+
+    let mut oks = 0usize;
+    let mut errs = 0usize;
+    for h in handles {
+        match h.join().unwrap() {
+            Ok(_) => oks += 1,
+            Err(_) => errs += 1,
+        }
+    }
+    assert_eq!(oks, 1, "exactly 1 concurrent resolve_discrepancy must succeed (oks={}, errs={})", oks, errs);
+    assert_eq!(errs, n_threads - 1);
+
+    let events_raw = fs::read_to_string(repo.join(".personal-mcp/events.jsonl")).unwrap();
+    let resolved_events = events_raw
+        .lines()
+        .filter(|l| l.contains("\"entity_type\":\"discrepancy\"") && l.contains("\"action\":\"resolved\""))
+        .count();
+    let resolving_ev_events = events_raw
+        .lines()
+        .filter(|l| l.contains("resolving evidence"))
+        .count();
+    assert_eq!(resolved_events, 1, "must record exactly 1 discrepancy resolution event");
+    assert_eq!(resolving_ev_events, 1, "must NOT leave orphan resolving evidence from losing callers");
+}
+
+#[test]
+fn r2_red_2_failed_record_claim_writes_zero_orphan_events() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/a.rs"), "pub fn f() -> i32 { 1 }\n").unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    assert!(dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap().ok);
+    let before_lines = fs::read_to_string(repo.join(".personal-mcp/events.jsonl"))
+        .map(|c| c.lines().count())
+        .unwrap_or(0);
+
+    let err = dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "statement": "f returns 1",
+            "dimension": "domain_and_capabilities",
+            "epistemic_kind": "direct_evidence",
+            "status": "analyzed",
+            "evidence": [{ "file_path": "src/a.rs", "line_start": 1, "line_end": 1, "summary": "f impl" }],
+            "relations": [{ "from_ref": "src/a.rs::f", "to_ref": "src/b.rs::g", "epistemic_origin": "bogus_origin", "semantic_type": "calls" }]
+        }),
+    );
+    assert!(err.is_err(), "invalid relation epistemic_origin must fail");
+
+    let after_lines = fs::read_to_string(repo.join(".personal-mcp/events.jsonl"))
+        .map(|c| c.lines().count())
+        .unwrap_or(0);
+    assert_eq!(
+        before_lines, after_lines,
+        "failed record_claim must not leave orphan evidence or claim in events.jsonl"
+    );
+}
+
+#[test]
+fn r2_red_3_batch_commit_and_sqlite_rebuild_recovery_preserve_atomicity() {
+    use new_personal_mcp::profile::load_profile_for_repo;
+    use new_personal_mcp::storage::{BatchEventSpec, KnowledgeStore};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/a.rs"), "pub fn f() -> i32 { 1 }\n").unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    assert!(dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap().ok);
+    let profile = load_profile_for_repo(repo).unwrap();
+    let db_backup = fs::read(&profile.db_path).unwrap();
+
+    let (mut store, _) = KnowledgeStore::open_and_sync(&profile).unwrap();
+    // Precondition failure must not write anything.
+    let err = store.record_events_batch_with(
+        |_conn| Err("simulated precondition failure".to_string()),
+        vec![BatchEventSpec {
+            session_id: "s1".into(),
+            entity_type: "evidence".into(),
+            entity_id: "ev-should-not-exist".into(),
+            action: "created".into(),
+            payload: json!({ "file_path": "src/a.rs", "file_sha256": "0", "analyzer": "t", "summary": "x" }),
+            git_ref: "HEAD".into(),
+            explicit_ts: None,
+        }],
+    );
+    assert!(err.is_err());
+    assert!(!fs::read_to_string(&profile.events_path).unwrap_or_default().contains("ev-should-not-exist"));
+
+    // Successful batch writes events.jsonl; even if DB lags (simulated by restoring pre-batch DB),
+    // open_and_sync rebuilds SQLite cleanly from events.jsonl.
+    let evs = store
+        .record_events_batch_with(
+            |_conn| Ok(()),
+            vec![BatchEventSpec {
+                session_id: "s1".into(),
+                entity_type: "claim".into(),
+                entity_id: "clm-batch-1".into(),
+                action: "upserted".into(),
+                payload: json!({
+                    "dimension": "domain_and_capabilities",
+                    "statement": "batch claim",
+                    "epistemic_kind": "direct_evidence",
+                    "status": "analyzed",
+                    "evidence_ids": []
+                }),
+                git_ref: "HEAD".into(),
+                explicit_ts: None,
+            }],
+        )
+        .unwrap();
+    assert_eq!(evs.len(), 1);
+    drop(store);
+
+    // Simulate crash before SQLite COMMIT by restoring pre-batch SQLite file.
+    fs::write(&profile.db_path, &db_backup).unwrap();
+    let (rebuilt_store, rebuilt) = KnowledgeStore::open_and_sync(&profile).unwrap();
+    assert!(rebuilt, "open_and_sync must rebuild SQLite from events.jsonl when DB lags");
+    let stmt: String = rebuilt_store
+        .conn
+        .query_row("SELECT statement FROM claims WHERE id = 'clm-batch-1'", [], |r| r.get(0))
+        .expect("SQLite must recover batch claim from events.jsonl");
+    assert_eq!(stmt, "batch claim");
+}

@@ -427,29 +427,32 @@ fn handle_panoramic_scan(args: &Value) -> Result<ToolEnvelope, String> {
         });
     }
 
-    store.record_event(
-        &session_id,
-        "session",
-        &session_id,
-        "created",
-        json!({
-            "mode": "panoramic",
-            "goal": "Reconocimiento panorámico inicial",
-            "success_criteria": "Identificar manifiestos, puntos de entrada y pruebas",
-            "status": "completed",
-            "next_steps": next_steps
-        }),
-        &git_ref,
-    )?;
-
-    store.record_event(
-        &session_id,
-        "system_surface",
-        "latest",
-        "scanned",
-        serde_json::to_value(&system_surface).unwrap_or(json!({})),
-        &git_ref,
-    )?;
+    store.record_events_batch(vec![
+        crate::storage::BatchEventSpec {
+            session_id: session_id.clone(),
+            entity_type: "session".into(),
+            entity_id: session_id.clone(),
+            action: "created".into(),
+            payload: json!({
+                "mode": "panoramic",
+                "goal": "Reconocimiento panorámico inicial",
+                "success_criteria": "Identificar manifiestos, puntos de entrada y pruebas",
+                "status": "completed",
+                "next_steps": next_steps
+            }),
+            git_ref: git_ref.clone(),
+            explicit_ts: None,
+        },
+        crate::storage::BatchEventSpec {
+            session_id,
+            entity_type: "system_surface".into(),
+            entity_id: "latest".into(),
+            action: "scanned".into(),
+            payload: serde_json::to_value(&system_surface).unwrap_or(json!({})),
+            git_ref: git_ref.clone(),
+            explicit_ts: None,
+        },
+    ])?;
 
     let mut data_val = serde_json::to_value(&report).unwrap_or(json!({}));
     if let Some(obj) = data_val.as_object_mut() {
@@ -655,6 +658,7 @@ fn handle_record_claim(args: &Value) -> Result<ToolEnvelope, String> {
     }
 
     let mut evidence_ids = Vec::new();
+    let mut batch: Vec<crate::storage::BatchEventSpec> = Vec::new();
     let mut primary_file = String::new();
     for ev in &evidences {
         if primary_file.is_empty() {
@@ -682,12 +686,12 @@ fn handle_record_claim(args: &Value) -> Result<ToolEnvelope, String> {
             }
         }
         let ev_id = format!("ev-{}", Uuid::new_v4());
-        store.record_event(
-            session_id,
-            "evidence",
-            &ev_id,
-            "created",
-            json!({
+        batch.push(crate::storage::BatchEventSpec {
+            session_id: session_id.to_string(),
+            entity_type: "evidence".into(),
+            entity_id: ev_id.clone(),
+            action: "created".into(),
+            payload: json!({
                 "file_path": ev.file_path,
                 "symbol": ev.symbol,
                 "symbol_identity": resolved_symbol_identity,
@@ -698,8 +702,9 @@ fn handle_record_claim(args: &Value) -> Result<ToolEnvelope, String> {
                 "analyzer": ev.analyzer.clone().unwrap_or_else(|| "agent_reading".into()),
                 "summary": ev.summary
             }),
-            &git_ref,
-        )?;
+            git_ref: git_ref.clone(),
+            explicit_ts: None,
+        });
         evidence_ids.push(ev_id);
     }
 
@@ -717,12 +722,12 @@ fn handle_record_claim(args: &Value) -> Result<ToolEnvelope, String> {
         .map(|s| s.to_string())
         .unwrap_or_else(|| format!("clm-{}", Uuid::new_v4()));
 
-    store.record_event(
-        session_id,
-        "claim",
-        &claim_id,
-        "upserted",
-        json!({
+    batch.push(crate::storage::BatchEventSpec {
+        session_id: session_id.to_string(),
+        entity_type: "claim".into(),
+        entity_id: claim_id.clone(),
+        action: "upserted".into(),
+        payload: json!({
             "dimension": dimension,
             "statement": statement,
             "epistemic_kind": epistemic_kind,
@@ -731,8 +736,9 @@ fn handle_record_claim(args: &Value) -> Result<ToolEnvelope, String> {
             "evidence_ids": evidence_ids,
             "block_spec": block_spec
         }),
-        &git_ref,
-    )?;
+        git_ref: git_ref.clone(),
+        explicit_ts: None,
+    });
 
     if let Some(rels_val) = args.get("relations") {
         if !rels_val.is_null() {
@@ -749,20 +755,21 @@ fn handle_record_claim(args: &Value) -> Result<ToolEnvelope, String> {
                     ));
                 }
                 let rel_id = format!("rel-{}", Uuid::new_v4());
-                store.record_event(
-                    session_id,
-                    "relation",
-                    &rel_id,
-                    "created",
-                    json!({
+                batch.push(crate::storage::BatchEventSpec {
+                    session_id: session_id.to_string(),
+                    entity_type: "relation".into(),
+                    entity_id: rel_id,
+                    action: "created".into(),
+                    payload: json!({
                         "from_ref": r.from_ref,
                         "to_ref": r.to_ref,
                         "epistemic_origin": r.epistemic_origin,
                         "semantic_type": r.semantic_type,
                         "evidence_id": evidence_ids.first()
                     }),
-                    &git_ref,
-                )?;
+                    git_ref: git_ref.clone(),
+                    explicit_ts: None,
+                });
             }
         }
     }
@@ -778,22 +785,25 @@ fn handle_record_claim(args: &Value) -> Result<ToolEnvelope, String> {
                 return Err(format!("Invalid discrepancy kind '{}'", disc.kind));
             }
             let disc_id = format!("disc-{}", Uuid::new_v4());
-            store.record_event(
-                session_id,
-                "discrepancy",
-                &disc_id,
-                "created",
-                json!({
+            batch.push(crate::storage::BatchEventSpec {
+                session_id: session_id.to_string(),
+                entity_type: "discrepancy".into(),
+                entity_id: disc_id,
+                action: "created".into(),
+                payload: json!({
                     "kind": disc.kind,
                     "claim_a_id": claim_id,
                     "claim_b_id": disc.claim_b_id,
                     "description": disc.description,
                     "status": "open"
                 }),
-                &git_ref,
-            )?;
+                git_ref: git_ref.clone(),
+                explicit_ts: None,
+            });
         }
     }
+
+    store.record_events_batch(batch)?;
 
     let next_steps = vec![NextStep {
         tool: "twin_sync".into(),
