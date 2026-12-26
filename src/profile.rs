@@ -149,66 +149,17 @@ fn inspect_external_index(canon_repo: &Path) -> ExternalIndexState {
     }
 }
 
-pub fn load_profile_for_repo(repo_path: &Path) -> Result<ProjectProfile, String> {
-    let canon_repo = fs::canonicalize(repo_path)
-        .map_err(|e| format!("Invalid repo_path {}: {}", repo_path.display(), e))?;
-    let in_repo_profile = profile_path_in_repo(&canon_repo);
-    let ext_state = inspect_external_index(&canon_repo);
+enum ExternalStoreState {
+    NotFound,
+    Valid(PathBuf, ProjectProfile),
+    Invalid(String),
+}
 
-    if in_repo_profile.exists() {
-        match &ext_state {
-            ExternalIndexState::Valid(ext_dir, _) => {
-                return Err(format!(
-                    "ConflictingStores: repository {} has both an in-repo store at {} and an external store at {}. Reconcile or remove one store before continuing.",
-                    canon_repo.display(),
-                    canon_repo.join(".personal-mcp").display(),
-                    ext_dir.display()
-                ));
-            }
-            ExternalIndexState::InvalidIndex(err) | ExternalIndexState::ProfileMismatch(err) => {
-                return Err(err.clone());
-            }
-            ExternalIndexState::NotFound => {
-                let project_id = canon_repo
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("project")
-                    .to_string();
-                let ext_dir = default_external_base().join(&project_id);
-                let ext_profile = ext_dir.join("profile.json");
-                if ext_profile.exists() {
-                    if let Ok(raw) = fs::read_to_string(&ext_profile) {
-                        if let Ok(ext_prof) = serde_json::from_str::<ProjectProfile>(&raw) {
-                            if profile_matches_repo(&ext_prof, &canon_repo) {
-                                return Err(format!(
-                                    "ConflictingStores: repository {} has both an in-repo store at {} and an external store at {}. Reconcile or remove one store before continuing.",
-                                    canon_repo.display(),
-                                    canon_repo.join(".personal-mcp").display(),
-                                    ext_dir.display()
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let raw = fs::read_to_string(&in_repo_profile)
-            .map_err(|e| format!("Failed to read {}: {}", in_repo_profile.display(), e))?;
-        let mut prof: ProjectProfile = serde_json::from_str(&raw)
-            .map_err(|e| format!("Invalid profile JSON: {}", e))?;
-        let storage_dir = canon_repo.join(".personal-mcp");
-        prof.repo_path = canon_repo.to_string_lossy().to_string();
-        prof.storage_dir = storage_dir.to_string_lossy().to_string();
-        prof.db_path = storage_dir.join("knowledge.db").to_string_lossy().to_string();
-        prof.events_path = storage_dir.join("events.jsonl").to_string_lossy().to_string();
-        return Ok(prof);
-    }
-
-    match ext_state {
-        ExternalIndexState::Valid(_, prof) => return Ok(prof),
+fn inspect_external_store(canon_repo: &Path) -> ExternalStoreState {
+    match inspect_external_index(canon_repo) {
+        ExternalIndexState::Valid(dir, prof) => return ExternalStoreState::Valid(dir, prof),
         ExternalIndexState::InvalidIndex(err) | ExternalIndexState::ProfileMismatch(err) => {
-            return Err(err);
+            return ExternalStoreState::Invalid(err);
         }
         ExternalIndexState::NotFound => {}
     }
@@ -218,21 +169,94 @@ pub fn load_profile_for_repo(repo_path: &Path) -> Result<ProjectProfile, String>
         .and_then(|n| n.to_str())
         .unwrap_or("project")
         .to_string();
-    let ext_profile = default_external_base().join(&project_id).join("profile.json");
-    if ext_profile.exists() {
-        let raw = fs::read_to_string(&ext_profile)
-            .map_err(|e| format!("Failed to read {}: {}", ext_profile.display(), e))?;
-        let prof: ProjectProfile = serde_json::from_str(&raw)
-            .map_err(|e| format!("Invalid external profile JSON: {}", e))?;
-        if profile_matches_repo(&prof, &canon_repo) {
-            return Ok(prof);
-        }
+    let legacy_dir = default_external_base().join(&project_id);
+    let legacy_pf = legacy_dir.join("profile.json");
+    if !legacy_pf.exists() {
+        return ExternalStoreState::NotFound;
     }
 
-    Err(format!(
-        "No profile found for {}. Run profile_init first.",
-        repo_path.display()
-    ))
+    let raw = match fs::read_to_string(&legacy_pf) {
+        Ok(s) => s,
+        Err(e) => {
+            return ExternalStoreState::Invalid(format!(
+                "Failed to read legacy external profile {}: {}",
+                legacy_pf.display(),
+                e
+            ));
+        }
+    };
+    let prof: ProjectProfile = match serde_json::from_str(&raw) {
+        Ok(p) => p,
+        Err(e) => {
+            return ExternalStoreState::Invalid(format!(
+                "Invalid legacy external profile JSON {}: {}",
+                legacy_pf.display(),
+                e
+            ));
+        }
+    };
+    if profile_matches_repo(&prof, canon_repo) {
+        ExternalStoreState::Valid(legacy_dir, prof)
+    } else {
+        ExternalStoreState::NotFound
+    }
+}
+
+enum RepoStorageState {
+    None,
+    InRepoOnly,
+    ExternalOnly(PathBuf, ProjectProfile),
+    ConflictingStores(PathBuf),
+    InvalidExternal(String),
+}
+
+fn resolve_repo_storage_state(canon_repo: &Path) -> RepoStorageState {
+    let in_repo_exists = profile_path_in_repo(canon_repo).exists();
+    let ext_state = inspect_external_store(canon_repo);
+    match (in_repo_exists, ext_state) {
+        (_, ExternalStoreState::Invalid(err)) => RepoStorageState::InvalidExternal(err),
+        (true, ExternalStoreState::Valid(ext_dir, _)) => {
+            RepoStorageState::ConflictingStores(ext_dir)
+        }
+        (true, ExternalStoreState::NotFound) => RepoStorageState::InRepoOnly,
+        (false, ExternalStoreState::Valid(ext_dir, prof)) => {
+            RepoStorageState::ExternalOnly(ext_dir, prof)
+        }
+        (false, ExternalStoreState::NotFound) => RepoStorageState::None,
+    }
+}
+
+pub fn load_profile_for_repo(repo_path: &Path) -> Result<ProjectProfile, String> {
+    let canon_repo = fs::canonicalize(repo_path)
+        .map_err(|e| format!("Invalid repo_path {}: {}", repo_path.display(), e))?;
+
+    match resolve_repo_storage_state(&canon_repo) {
+        RepoStorageState::InRepoOnly => {
+            let in_repo_profile = profile_path_in_repo(&canon_repo);
+            let raw = fs::read_to_string(&in_repo_profile)
+                .map_err(|e| format!("Failed to read {}: {}", in_repo_profile.display(), e))?;
+            let mut prof: ProjectProfile = serde_json::from_str(&raw)
+                .map_err(|e| format!("Invalid profile JSON: {}", e))?;
+            let storage_dir = canon_repo.join(".personal-mcp");
+            prof.repo_path = canon_repo.to_string_lossy().to_string();
+            prof.storage_dir = storage_dir.to_string_lossy().to_string();
+            prof.db_path = storage_dir.join("knowledge.db").to_string_lossy().to_string();
+            prof.events_path = storage_dir.join("events.jsonl").to_string_lossy().to_string();
+            Ok(prof)
+        }
+        RepoStorageState::ExternalOnly(_, prof) => Ok(prof),
+        RepoStorageState::ConflictingStores(ext_dir) => Err(format!(
+            "ConflictingStores: repository {} has both an in-repo store at {} and an external store at {}. Reconcile or remove one store before continuing.",
+            canon_repo.display(),
+            canon_repo.join(".personal-mcp").display(),
+            ext_dir.display()
+        )),
+        RepoStorageState::InvalidExternal(err) => Err(err),
+        RepoStorageState::None => Err(format!(
+            "No profile found for {}. Run profile_init first.",
+            repo_path.display()
+        )),
+    }
 }
 
 fn infer_project_id(repo_path: &Path, explicit_id: Option<&str>) -> String {
@@ -277,17 +301,9 @@ pub fn init_or_load_profile(
     let canon_repo = fs::canonicalize(repo_path)
         .map_err(|e| format!("Invalid repo_path {}: {}", repo_path.display(), e))?;
 
-    let in_repo_exists = profile_path_in_repo(&canon_repo).exists();
-    let existing_external = match inspect_external_index(&canon_repo) {
-        ExternalIndexState::NotFound => None,
-        ExternalIndexState::Valid(dir, prof) => Some((dir, prof)),
-        ExternalIndexState::InvalidIndex(err) | ExternalIndexState::ProfileMismatch(err) => {
-            return Err(err);
-        }
-    };
-
-    if in_repo_exists {
-        if let Some((ext_dir, _)) = &existing_external {
+    let (in_repo_exists, existing_external) = match resolve_repo_storage_state(&canon_repo) {
+        RepoStorageState::InvalidExternal(err) => return Err(err),
+        RepoStorageState::ConflictingStores(ext_dir) => {
             return Err(format!(
                 "ConflictingStores: repository {} has both an in-repo store at {} and an external store at {}. Reconcile or remove one store before continuing.",
                 canon_repo.display(),
@@ -295,7 +311,10 @@ pub fn init_or_load_profile(
                 ext_dir.display()
             ));
         }
-    }
+        RepoStorageState::InRepoOnly => (true, None),
+        RepoStorageState::ExternalOnly(dir, prof) => (false, Some((dir, prof))),
+        RepoStorageState::None => (false, None),
+    };
 
     if let Some(requested_mode) = &storage_mode {
         match requested_mode {

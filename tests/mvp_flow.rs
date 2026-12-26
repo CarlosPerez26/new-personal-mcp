@@ -11022,6 +11022,95 @@ fn d2_red_10_conflicting_in_repo_and_external_stores_rejected() {
     );
 }
 
+#[test]
+fn d2_red_11_legacy_external_profile_without_index_unified_and_corrupt_rejected() {
+    struct CleanupDir(std::path::PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    // Use unique tempdir basename so parallel tests never collide in default_external_base()
+    let repo = tmp.path().to_path_buf();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+    let canon_repo = fs::canonicalize(&repo).unwrap();
+    let basename = canon_repo
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap()
+        .to_string();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    // Initialize in_repo store first
+    dispatch_tool(
+        "profile_init",
+        &json!({
+            "repo_path": repo_str,
+            "storage_mode": "in_repo",
+            "project_id": "in-repo-id"
+        }),
+    )
+    .unwrap();
+
+    // Simulate legacy external profile at default_external_base()/<basename>/profile.json WITHOUT an index file
+    let legacy_ext_dir = new_personal_mcp::profile::default_external_base().join(&basename);
+    let _cleanup = CleanupDir(legacy_ext_dir.clone());
+    fs::create_dir_all(&legacy_ext_dir).unwrap();
+    let legacy_pf = legacy_ext_dir.join("profile.json");
+
+    // Case 1: Legacy external profile belongs to same repo and coexists with in_repo -> ConflictingStores
+    fs::write(
+        &legacy_pf,
+        serde_json::to_string_pretty(&json!({
+            "project_id": "legacy-ext-id",
+            "repo_path": canon_repo,
+            "storage_mode": "external",
+            "storage_dir": legacy_ext_dir,
+            "db_path": legacy_ext_dir.join("knowledge.db"),
+            "events_path": legacy_ext_dir.join("events.jsonl"),
+            "detected_manifests": [],
+            "exclude_globs": [".git"],
+            "created_at": "2026-12-26T00:00:00.000000Z",
+            "updated_at": "2026-12-26T00:00:00.000000Z"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let load_conflict = new_personal_mcp::profile::load_profile_for_repo(&repo);
+    assert!(
+        load_conflict.is_err() && load_conflict.as_ref().unwrap_err().contains("ConflictingStores"),
+        "load_profile_for_repo must reject ConflictingStores with legacy external profile: {:?}",
+        load_conflict
+    );
+    let init_conflict = dispatch_tool("profile_init", &json!({ "repo_path": repo_str }));
+    assert!(
+        init_conflict.is_err() && init_conflict.as_ref().unwrap_err().contains("ConflictingStores"),
+        "profile_init must reject ConflictingStores with legacy external profile: {:?}",
+        init_conflict
+    );
+
+    // Case 2: Legacy external profile has corrupt JSON -> must fail in both load and init even if in_repo exists
+    fs::write(&legacy_pf, "{corrupt-legacy-json").unwrap();
+    assert!(
+        new_personal_mcp::profile::load_profile_for_repo(&repo).is_err(),
+        "load_profile_for_repo must fail on corrupt legacy external profile"
+    );
+    assert!(
+        dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).is_err(),
+        "profile_init must fail on corrupt legacy external profile"
+    );
+    assert_eq!(
+        fs::read_to_string(&legacy_pf).unwrap(),
+        "{corrupt-legacy-json",
+        "corrupt legacy external profile must not be overwritten"
+    );
+}
+
+
 
 
 
