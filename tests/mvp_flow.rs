@@ -11568,6 +11568,42 @@ fn d2_red_15_atomic_write_preserves_existing_file_on_stage_or_rename_failure() {
     );
 }
 
+#[test]
+fn d2_red_16_cross_platform_atomic_replace_and_rename_failure() {
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().join("index.json");
+    let v1 = br#"{"version":1}"#;
+    let v2 = br#"{"version":2}"#;
+
+    new_personal_mcp::profile::atomic_write_file(&target, v1).unwrap();
+    assert_eq!(fs::read(&target).unwrap(), v1);
+
+    // Replacing an existing target must succeed without pre-deleting or leaving .tmp. files
+    new_personal_mcp::profile::atomic_write_file(&target, v2).unwrap();
+    assert_eq!(fs::read(&target).unwrap(), v2);
+
+    // Failed rename (directory target) must return Err and leave no .tmp. files behind
+    let dir_target = tmp.path().join("dir_target");
+    fs::create_dir_all(&dir_target).unwrap();
+    fs::write(dir_target.join("keep"), "data").unwrap();
+    assert!(
+        new_personal_mcp::profile::atomic_write_file(&dir_target, v1).is_err(),
+        "atomic_write_file must fail when target is a directory"
+    );
+
+    let leftover_tmps: Vec<_> = fs::read_dir(tmp.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+        .collect();
+    assert!(
+        leftover_tmps.is_empty(),
+        "no temp files may remain after atomic_write_file: {:?}",
+        leftover_tmps
+    );
+}
+
+
 
 
 

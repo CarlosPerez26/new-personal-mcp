@@ -666,18 +666,8 @@ pub fn atomic_write_file(target: &Path, content: &[u8]) -> Result<(), String> {
         ));
     }
 
-    #[cfg(windows)]
-    if target.exists() {
-        if let Err(e) = fs::remove_file(target) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!(
-                "Failed to replace existing {}: {}",
-                target.display(),
-                e
-            ));
-        }
-    }
-
+    // std::fs::rename replaces an existing target file on Unix (rename(2)) and Windows
+    // (MoveFileExW / SetFileInformationByHandle) without pre-deleting the original file.
     if let Err(e) = fs::rename(&tmp_path, target) {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!(
