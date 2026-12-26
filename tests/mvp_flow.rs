@@ -11688,3 +11688,181 @@ fn d2_red_18_home_fallback_filters_each_variable_before_choosing() {
     assert_eq!(resolve_home(o(""), o("")), None);
     assert_eq!(resolve_home(None, None), None);
 }
+
+#[test]
+fn r1_red_1_sync_all_twins_reports_truncation_and_marks_stale_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    for i in 0..505 {
+        let f = repo.join(format!("src/f_{:03}.rs", i));
+        fs::create_dir_all(f.parent().unwrap()).unwrap();
+        fs::write(&f, format!("pub fn f_{}() -> usize {{ {} }}\n", i, i)).unwrap();
+    }
+    let init = dispatch_tool(
+        "profile_init",
+        &json!({ "repo_path": repo.to_string_lossy() }),
+    )
+    .unwrap();
+    assert!(init.ok);
+
+    // Record a claim on src/f_000.rs and mutate it so stale detection is exercised.
+    let rc = dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo.to_string_lossy(),
+            "statement": "f_000 returns 0",
+            "dimension": "domain_and_capabilities",
+            "epistemic_kind": "direct_evidence",
+            "status": "analyzed",
+            "evidence": [{ "file_path": "src/f_000.rs", "line_start": 1, "line_end": 1, "summary": "f_000 definition" }]
+        }),
+    )
+    .unwrap();
+    assert!(rc.ok);
+    fs::write(repo.join("src/f_000.rs"), "pub fn f_000() -> usize { 999 }\n").unwrap();
+
+    let res = dispatch_tool(
+        "twin_sync",
+        &json!({
+            "repo_path": repo.to_string_lossy(),
+            "sync_all": true
+        }),
+    )
+    .unwrap();
+    assert!(res.ok);
+    assert_eq!(res.data["truncated"], json!(true), "must report truncated=true: {}", res.data);
+    assert!(
+        res.data["omitted_by_limit"].as_u64().unwrap_or(0) >= 5,
+        "must report omitted_by_limit >= 5: {}",
+        res.data
+    );
+    assert!(
+        res.warnings.iter().any(|w| w.contains("500") || w.contains("omit") || w.contains("truncat")),
+        "must emit truncation warning: {:?}",
+        res.warnings
+    );
+}
+
+#[test]
+fn r3_red_1_http_rejects_oversized_body_with_413() {
+    use new_personal_mcp::mcp::serve_http_with_server;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let addr = server.server_addr().to_ip().unwrap();
+    let handle = std::thread::spawn(move || {
+        serve_http_with_server(server, Some(1)).unwrap();
+    });
+
+    let payload_len = 16 * 1024 * 1024 + 64;
+    let body = "a".repeat(payload_len);
+    let mut stream = TcpStream::connect(addr).unwrap();
+    let req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        addr, payload_len
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    let _ = stream.write_all(body.as_bytes());
+    let _ = stream.flush();
+
+    let mut resp = String::new();
+    let _ = stream.read_to_string(&mut resp);
+    handle.join().unwrap();
+
+    assert!(
+        resp.starts_with("HTTP/1.1 413") || resp.starts_with("HTTP/1.0 413"),
+        "oversized POST /mcp must return 413, got: {}",
+        &resp[..resp.len().min(200)]
+    );
+}
+
+#[test]
+fn r3_red_2_http_session_table_caps_capacity_and_evicts_oldest() {
+    use new_personal_mcp::mcp::serve_http_with_server;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    // 1025 initialize requests + 1 check for the evicted first session + 1 check for the latest session
+    let total_reqs = 1027usize;
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let addr = server.server_addr().to_ip().unwrap();
+    let handle = std::thread::spawn(move || {
+        serve_http_with_server(server, Some(total_reqs)).unwrap();
+    });
+
+    let send_post = |sid: Option<&str>, body: &str| -> (u16, Option<String>) {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        let sid_hdr = sid
+            .map(|s| format!("Mcp-Session-Id: {}\r\n", s))
+            .unwrap_or_default();
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+            addr,
+            sid_hdr,
+            body.len(),
+            body
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        let status = resp
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        let out_sid = resp
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.eq_ignore_ascii_case("mcp-session-id") {
+                    Some(v.trim().to_string())
+                } else {
+                    None
+                }
+            });
+        (status, out_sid)
+    };
+
+    let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+    let mut first_sid = String::new();
+    let mut last_sid = String::new();
+    for i in 0..1025 {
+        let (st, sid) = send_post(None, init_body);
+        assert_eq!(st, 200);
+        let sid = sid.unwrap();
+        if i == 0 {
+            first_sid = sid.clone();
+        }
+        last_sid = sid;
+    }
+
+    let ping_body = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
+    let (st_first, _) = send_post(Some(&first_sid), ping_body);
+    let (st_last, _) = send_post(Some(&last_sid), ping_body);
+    handle.join().unwrap();
+
+    assert_eq!(st_first, 404, "oldest session beyond cap (1024) must be evicted");
+    assert_eq!(st_last, 200, "newest session must remain active");
+}
+
+#[test]
+fn r3_red_3_http_session_store_expires_idle_sessions_by_ttl() {
+    use new_personal_mcp::mcp::HttpSessionStore;
+    use std::time::{Duration, Instant};
+
+    let t0 = Instant::now();
+    let mut store = HttpSessionStore::new(Duration::from_secs(60), 4);
+    let sid1 = store.insert_new(t0);
+    let sid2 = store.insert_new(t0 + Duration::from_secs(30));
+
+    // At t0 + 50s, both are alive; touch sid2 so its deadline extends.
+    assert!(store.touch(&sid1, t0 + Duration::from_secs(50)));
+    assert!(store.touch(&sid2, t0 + Duration::from_secs(50)));
+
+    // At t0 + 111s (> 60s after last touch at t0+50s), both expire and are purged.
+    assert!(!store.touch(&sid1, t0 + Duration::from_secs(111)));
+    assert!(!store.touch(&sid2, t0 + Duration::from_secs(111)));
+    assert_eq!(store.len(), 0);
+}

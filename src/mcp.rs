@@ -1,7 +1,6 @@
 use crate::engine::{dispatch_tool, tool_definitions};
 use serde_json::{json, Value};
-use std::collections::HashSet;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use uuid::Uuid;
 
@@ -174,13 +173,83 @@ pub fn run_http(bind_addr: &str) -> Result<(), String> {
     serve_http_with_server(server, None)
 }
 
+pub const MAX_MCP_BODY_BYTES: usize = 16 * 1024 * 1024;
+pub const HTTP_SESSION_TTL_SECS: u64 = 3600;
+pub const HTTP_MAX_SESSIONS: usize = 1024;
+
+pub struct HttpSessionStore {
+    sessions: std::collections::HashMap<String, std::time::Instant>,
+    ttl: std::time::Duration,
+    max_sessions: usize,
+}
+
+impl HttpSessionStore {
+    pub fn new(ttl: std::time::Duration, max_sessions: usize) -> Self {
+        Self {
+            sessions: std::collections::HashMap::new(),
+            ttl,
+            max_sessions,
+        }
+    }
+
+    pub fn purge_expired(&mut self, now: std::time::Instant) {
+        let ttl = self.ttl;
+        self.sessions
+            .retain(|_, last_seen| now.saturating_duration_since(*last_seen) < ttl);
+    }
+
+    pub fn insert_new(&mut self, now: std::time::Instant) -> String {
+        self.purge_expired(now);
+        while self.sessions.len() >= self.max_sessions && self.max_sessions > 0 {
+            if let Some(oldest_id) = self
+                .sessions
+                .iter()
+                .min_by_key(|(_, ts)| *ts)
+                .map(|(id, _)| id.clone())
+            {
+                self.sessions.remove(&oldest_id);
+            } else {
+                break;
+            }
+        }
+        let new_sid = Uuid::new_v4().to_string();
+        if self.max_sessions > 0 {
+            self.sessions.insert(new_sid.clone(), now);
+        }
+        new_sid
+    }
+
+    pub fn touch(&mut self, sid: &str, now: std::time::Instant) -> bool {
+        self.purge_expired(now);
+        if let Some(last_seen) = self.sessions.get_mut(sid) {
+            *last_seen = now;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn remove(&mut self, sid: &str, now: std::time::Instant) -> bool {
+        self.purge_expired(now);
+        self.sessions.remove(sid).is_some()
+    }
+
+    pub fn len(&self) -> usize {
+        self.sessions.len()
+    }
+}
+
 pub fn serve_http_with_server(server: Server, max_requests: Option<usize>) -> Result<(), String> {
-    let mut sessions: HashSet<String> = HashSet::new();
+    let mut sessions = HttpSessionStore::new(
+        std::time::Duration::from_secs(HTTP_SESSION_TTL_SECS),
+        HTTP_MAX_SESSIONS,
+    );
     let mut handled = 0usize;
     let allowed_origins_env = std::env::var("MCP_ALLOWED_ORIGINS").ok();
 
     for mut request in server.incoming_requests() {
         handled += 1;
+        let now = std::time::Instant::now();
         let url = request.url().to_string();
         let method = request.method().clone();
 
@@ -216,7 +285,7 @@ pub fn serve_http_with_server(server: Server, max_requests: Option<usize>) -> Re
         } else if method == Method::Delete && (url == "/mcp" || url == "/") {
             let sid = header_value(&request, "Mcp-Session-Id").map(|s| s.to_string());
             match sid {
-                Some(id) if sessions.remove(&id) => {
+                Some(id) if sessions.remove(&id, now) => {
                     let _ = request.respond(Response::empty(StatusCode(200)));
                 }
                 _ => {
@@ -227,8 +296,31 @@ pub fn serve_http_with_server(server: Server, max_requests: Option<usize>) -> Re
             let incoming_sid = header_value(&request, "Mcp-Session-Id").map(|s| s.to_string());
             let want_sse = prefers_sse(header_value(&request, "Accept"));
 
-            let mut body = String::new();
-            if let Err(e) = request.as_reader().read_to_string(&mut body) {
+            if request
+                .body_length()
+                .map_or(false, |len| len > MAX_MCP_BODY_BYTES)
+            {
+                let ct = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
+                let _ = request.respond(
+                    Response::from_string(
+                        r#"{"error":"Payload Too Large: request body exceeds 16 MiB limit"}"#,
+                    )
+                    .with_status_code(StatusCode(413))
+                    .with_header(ct),
+                );
+                if max_requests.map_or(false, |m| handled >= m) {
+                    break;
+                }
+                continue;
+            }
+
+            let mut buf = Vec::new();
+            let read_res = std::io::Read::take(
+                request.as_reader(),
+                (MAX_MCP_BODY_BYTES + 1) as u64,
+            )
+            .read_to_end(&mut buf);
+            if let Err(e) = read_res {
                 let _ = request.respond(
                     Response::from_string(format!("{{\"error\":\"{}\"}}", e))
                         .with_status_code(StatusCode(400)),
@@ -238,6 +330,33 @@ pub fn serve_http_with_server(server: Server, max_requests: Option<usize>) -> Re
                 }
                 continue;
             }
+            if buf.len() > MAX_MCP_BODY_BYTES {
+                let ct = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
+                let _ = request.respond(
+                    Response::from_string(
+                        r#"{"error":"Payload Too Large: request body exceeds 16 MiB limit"}"#,
+                    )
+                    .with_status_code(StatusCode(413))
+                    .with_header(ct),
+                );
+                if max_requests.map_or(false, |m| handled >= m) {
+                    break;
+                }
+                continue;
+            }
+            let body = match String::from_utf8(buf) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = request.respond(
+                        Response::from_string(format!("{{\"error\":\"Invalid UTF-8: {}\"}}", e))
+                            .with_status_code(StatusCode(400)),
+                    );
+                    if max_requests.map_or(false, |m| handled >= m) {
+                        break;
+                    }
+                    continue;
+                }
+            };
 
             let trimmed = body.trim();
             let parsed_req: Option<Value> = serde_json::from_str(trimmed).ok();
@@ -250,7 +369,7 @@ pub fn serve_http_with_server(server: Server, max_requests: Option<usize>) -> Re
             // Validate session if client sent Mcp-Session-Id on non-initialize request
             if !is_initialize {
                 if let Some(ref sid) = incoming_sid {
-                    if !sessions.contains(sid) {
+                    if !sessions.touch(sid, now) {
                         let _ = request.respond(Response::empty(StatusCode(404)));
                         if max_requests.map_or(false, |m| handled >= m) {
                             break;
@@ -261,9 +380,7 @@ pub fn serve_http_with_server(server: Server, max_requests: Option<usize>) -> Re
             }
 
             let active_sid = if is_initialize {
-                let new_sid = Uuid::new_v4().to_string();
-                sessions.insert(new_sid.clone());
-                Some(new_sid)
+                Some(sessions.insert_new(now))
             } else {
                 incoming_sid
             };

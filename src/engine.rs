@@ -840,6 +840,15 @@ fn handle_twin_sync(args: &Value) -> Result<ToolEnvelope, String> {
 
     if sync_all {
         let res = sync_all_twins(&profile, &mut store, &git_ref, check_only)?;
+        let mut warnings = Vec::new();
+        let omitted = res["omitted_by_limit"].as_u64().unwrap_or(0);
+        if omitted > 0 {
+            let max_limit = res["max_files_limit"].as_u64().unwrap_or(500);
+            warnings.push(format!(
+                "twin_sync(sync_all=true) alcanzó el límite de {} archivos y omitió {} archivo(s) adicional(es); sincroniza el resto de forma puntual con target_file.",
+                max_limit, omitted
+            ));
+        }
         return Ok(ToolEnvelope {
             ok: true,
             tool: "twin_sync".into(),
@@ -851,7 +860,7 @@ fn handle_twin_sync(args: &Value) -> Result<ToolEnvelope, String> {
                 reason: "Gemelos sincronizados en lote; consulta el estado global del proyecto.".into(),
                 suggested_args: json!({ "repo_path": profile.repo_path }),
             }],
-            warnings: vec![],
+            warnings,
         });
     }
 

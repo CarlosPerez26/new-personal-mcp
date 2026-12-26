@@ -26,6 +26,17 @@ pub fn sync_twin(
     git_ref: &str,
     check_only: bool,
 ) -> Result<Value, String> {
+    sync_twin_inner(profile, store, target_file, git_ref, check_only, true)
+}
+
+fn sync_twin_inner(
+    profile: &ProjectProfile,
+    store: &mut KnowledgeStore,
+    target_file: &str,
+    git_ref: &str,
+    check_only: bool,
+    run_stale_scan: bool,
+) -> Result<Value, String> {
     let repo_root = Path::new(&profile.repo_path);
     let source_path = resolve_safe_read_path(repo_root, target_file)?;
 
@@ -45,7 +56,7 @@ pub fn sync_twin(
         )
         .ok();
 
-    if !check_only {
+    if !check_only && run_stale_scan {
         let _ = store.detect_and_mark_stale(profile, git_ref)?;
     }
 
@@ -62,8 +73,8 @@ pub fn sync_twin(
         None => false,
     };
 
-    // 1. Derive extraction_capability from FileBlocksReport
-    let blocks_report = crate::blocks::extract_file_blocks(repo_root, target_file);
+    // 1. Derive extraction_capability from FileBlocksReport (using shared AstMemCache)
+    let blocks_report = crate::blocks::extract_file_blocks_cached(repo_root, target_file);
     let extraction_capability = match &blocks_report {
         Err(_) => "unsupported",
         Ok(rep) => match &rep.coverage {
@@ -549,6 +560,9 @@ pub fn sync_all_twins(
     check_only: bool,
 ) -> Result<Value, String> {
     let report = run_panoramic_scan(profile, 500, true)?;
+    if !check_only {
+        let _ = store.detect_and_mark_stale(profile, git_ref)?;
+    }
     let mut results = Vec::new();
 
     for f in &report.files {
@@ -558,12 +572,15 @@ pub fn sync_all_twins(
         {
             continue;
         }
-        let res = sync_twin(profile, store, &f.path, git_ref, check_only)?;
+        let res = sync_twin_inner(profile, store, &f.path, git_ref, check_only, false)?;
         results.push(res);
     }
 
     Ok(json!({
         "synced_count": results.len(),
+        "truncated": report.omitted_by_limit > 0,
+        "omitted_by_limit": report.omitted_by_limit,
+        "max_files_limit": report.max_files_limit,
         "files": results
     }))
 }
