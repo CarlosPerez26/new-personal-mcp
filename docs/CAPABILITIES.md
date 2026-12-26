@@ -129,7 +129,7 @@ El servidor soporta transporte `stdio`, `Streamable HTTP` (`tiny_http`, con lím
 - **Lenguajes sin adaptador Tree-sitter (`block_extractor_v1` en `src/blocks.rs`):** **Python (`.py`)**, **Svelte (`.svelte`)** y otros archivos no cubiertos extraen bloques y rangos de líneas con `block_sha256`, pero devuelven `static_references: []` y `reference_extraction_status: "not_supported_for_references"`. Como consecuencia, `usage_reachability_status` en 4A y la expansión de grafo en `expand_context` quedan ciegos ante imports dentro de `.py` y `.svelte`.
 - **Modelo Go en 4A:** `go.mod` + `go.sum` no se consideran equivalentes a un *lockfile* completo de MVS sin ejecutar comandos del repositorio; `go.work` en subdirectorios tiene cobertura acotada.
 - **Dependencias condicionales por plataforma en `Cargo.toml`:** `[target.'cfg(...)'.dependencies]` emite advertencia diagnóstica en `dependency_inventory`, sin inventariarse como dependencias incondicionales.
-- **Presupuesto de memoria de `AstMemCache`:** el límite de `32 MiB` usa `estimate_report_bytes()` como estimación estructural (no contabiliza capacidad reservada ociosa de `Vec` ni sobrecarga de asignador).
+- **Presupuesto de memoria de `AstMemCache`:** el presupuesto contable estimado de `32 MiB` usa `estimate_report_bytes()` como estimación estructural (no contabiliza capacidad reservada ociosa de `Vec` ni sobrecarga de asignador).
 
 #### C. Interpretativo / Heurístico (señales de investigación, no hechos deterministas)
 
