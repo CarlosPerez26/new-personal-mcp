@@ -182,7 +182,7 @@ fn collect_source_imports(repo_root: &Path, policy: &ScopePolicy) -> CollectedIm
         let eco = match ext.as_str() {
             "rs" => "crates.io",
             "go" => "Go",
-            "ts" | "tsx" | "js" | "jsx" | "mts" | "cts" | "mjs" | "cjs" => "npm",
+            "ts" | "tsx" | "js" | "jsx" | "mts" | "cts" | "mjs" | "cjs" | "svelte" => "npm",
             _ => continue,
         };
         match extract_file_blocks_cached(repo_root, &rel) {

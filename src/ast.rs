@@ -1512,3 +1512,281 @@ pub fn select_ast_adapter(rel_path: &str) -> Option<Box<dyn AstAdapter>> {
     }
     None
 }
+
+
+pub struct SvelteScriptExtraction {
+    pub units: Vec<NormalizedUnit>,
+    pub static_refs: Vec<StaticReference>,
+    pub unresolved_items: Vec<UnresolvedItem>,
+    pub coverage: CoverageReport,
+}
+
+fn find_svelte_tag_ranges(source: &str, tag: &str) -> Vec<(usize, usize, usize, usize, String)> {
+    let bytes = source.as_bytes();
+    let lower = source.to_ascii_lowercase();
+    let open_pat = format!("<{}", tag);
+    let close_pat = format!("</{}>", tag);
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < lower.len() {
+        if lower[pos..].starts_with("<!--") {
+            if let Some(end_c) = lower[pos + 4..].find("-->") {
+                pos += 4 + end_c + 3;
+                continue;
+            } else {
+                break;
+            }
+        }
+        if lower[pos..].starts_with(&open_pat) {
+            let after_tag = pos + open_pat.len();
+            let next_ch = bytes.get(after_tag).copied();
+            if matches!(next_ch, Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\r') | Some(b'\n') | Some(b'/')) {
+                if let Some(gt_rel) = lower[after_tag..].find('>') {
+                    let attrs = lower[after_tag..after_tag + gt_rel].to_string();
+                    let content_start = after_tag + gt_rel + 1;
+                    if let Some(close_rel) = lower[content_start..].find(&close_pat) {
+                        let content_end = content_start + close_rel;
+                        let tag_end = content_end + close_pat.len();
+                        out.push((pos, content_start, content_end, tag_end, attrs));
+                        pos = tag_end;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch_len = source[pos..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        pos += ch_len;
+    }
+    out
+}
+
+fn byte_to_line_1based(source: &str, byte_idx: usize) -> usize {
+    let clamped = byte_idx.min(source.len());
+    source[..clamped].bytes().filter(|&b| b == b'\n').count() + 1
+}
+
+pub fn extract_svelte_script_ast(
+    rel_path: &str,
+    full_source: &str,
+    file_sha256: &str,
+) -> SvelteScriptExtraction {
+    let script_ranges = find_svelte_tag_ranges(full_source, "script");
+    let style_ranges = find_svelte_tag_ranges(full_source, "style");
+
+    let mut units: Vec<NormalizedUnit> = Vec::new();
+    let mut static_refs: Vec<StaticReference> = Vec::new();
+    let mut unresolved_items: Vec<UnresolvedItem> = Vec::new();
+    let mut parsed_ok = true;
+    let mut syntax_error_nodes = 0usize;
+    let mut seen_identities: HashMap<String, usize> = HashMap::new();
+    let mut dedup_refs: HashSet<(String, String, String)> = HashSet::new();
+
+    for &(_, content_start, content_end, _, ref attrs) in &script_ranges {
+        let script_src = &full_source[content_start..content_end];
+        if script_src.trim().is_empty() {
+            continue;
+        }
+        let line_offset = full_source[..content_start]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count();
+
+        let lang: Language = if attrs.contains("lang=\"tsx\"") || attrs.contains("lang='tsx'") {
+            tree_sitter_typescript::LANGUAGE_TSX.into()
+        } else if attrs.contains("lang=\"ts\"") || attrs.contains("lang='ts'") {
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()
+        } else {
+            tree_sitter_javascript::LANGUAGE.into()
+        };
+
+        let mut parser = Parser::new();
+        if parser.set_language(&lang).is_err() {
+            parsed_ok = false;
+            continue;
+        }
+        let Some(tree) = parser.parse(script_src, None) else {
+            parsed_ok = false;
+            continue;
+        };
+
+        let mut sub_units = Vec::new();
+        walk_ts(
+            tree.root_node(),
+            script_src,
+            rel_path,
+            file_sha256,
+            None,
+            &mut sub_units,
+            &mut seen_identities,
+        );
+        for u in &mut sub_units {
+            u.line_start += line_offset;
+            u.line_end += line_offset;
+            u.byte_start += content_start;
+            u.byte_end += content_start;
+            u.analyzer_id = "svelte_script_v1".to_string();
+        }
+
+        let mut sub_refs = Vec::new();
+        let mut sub_unresolved = Vec::new();
+        walk_ts_refs(
+            tree.root_node(),
+            script_src,
+            rel_path,
+            &sub_units,
+            &mut sub_refs,
+            &mut sub_unresolved,
+            &mut dedup_refs,
+        );
+        for r in &mut sub_refs {
+            r.line += line_offset;
+        }
+        for u in &mut sub_unresolved {
+            u.line_start += line_offset;
+            u.line_end += line_offset;
+        }
+
+        let cov = TypeScriptAstAdapter.report_coverage(&tree, &sub_units, &mut sub_unresolved);
+        if !cov.parsed_ok {
+            parsed_ok = false;
+        }
+        syntax_error_nodes += cov.syntax_error_nodes;
+
+        units.extend(sub_units);
+        static_refs.extend(sub_refs);
+        unresolved_items.extend(sub_unresolved);
+    }
+
+    let mut non_script_spans: Vec<(usize, usize)> = Vec::new();
+    for &(ts, _, _, te, _) in &script_ranges {
+        non_script_spans.push((ts, te));
+    }
+    for &(sts, _, _, ste, _) in &style_ranges {
+        non_script_spans.push((sts, ste));
+    }
+    non_script_spans.sort_by_key(|&(s, _)| s);
+
+    let mut markup_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut cursor = 0usize;
+    for (s, e) in non_script_spans {
+        if cursor < s && !full_source[cursor..s].trim().is_empty() {
+            markup_ranges.push((cursor, s));
+        }
+        cursor = cursor.max(e);
+    }
+    if cursor < full_source.len() && !full_source[cursor..].trim().is_empty() {
+        markup_ranges.push((cursor, full_source.len()));
+    }
+
+    let mut meaningful_markup: Vec<(usize, usize)> = Vec::new();
+    for (ms, me) in markup_ranges {
+        let slice = &full_source[ms..me];
+        let mut stripped = String::new();
+        let mut p = 0usize;
+        while p < slice.len() {
+            if slice[p..].starts_with("<!--") {
+                if let Some(end_c) = slice[p + 4..].find("-->") {
+                    p += 4 + end_c + 3;
+                    continue;
+                } else {
+                    break;
+                }
+            }
+            let ch_len = slice[p..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+            stripped.push_str(&slice[p..p + ch_len]);
+            p += ch_len;
+        }
+        if !stripped.trim().is_empty() {
+            meaningful_markup.push((ms, me));
+        }
+    }
+
+    if let (Some(&(first_s, _)), Some(&(_, last_e))) = (meaningful_markup.first(), meaningful_markup.last()) {
+        let line_start = byte_to_line_1based(full_source, first_s);
+        let line_end = byte_to_line_1based(full_source, last_e.saturating_sub(1)).max(line_start);
+        let tpl_slice = &full_source[first_s..last_e];
+        units.push(NormalizedUnit {
+            symbol: "svelte_template".to_string(),
+            symbol_identity: format!("{}::svelte_template#template_block", rel_path),
+            kind: "template_block".to_string(),
+            node_type: "svelte_template".to_string(),
+            parent_symbol: None,
+            visibility: Some("export_default".to_string()),
+            signature: "<template>".to_string(),
+            line_start,
+            line_end,
+            byte_start: first_s,
+            byte_end: last_e,
+            block_sha256: sha256_bytes(tpl_slice.as_bytes()),
+            file_sha256: file_sha256.to_string(),
+            analyzer_id: "svelte_script_v1".to_string(),
+        });
+        unresolved_items.push(UnresolvedItem {
+            category: "unsupported_construct".to_string(),
+            detail: "El markup <template> de .svelte no se analiza estáticamente; las referencias provienen únicamente de <script>.".to_string(),
+            line_start,
+            line_end,
+        });
+    }
+
+    for (idx, &(sts, _, _, ste, _)) in style_ranges.iter().enumerate() {
+        let line_start = byte_to_line_1based(full_source, sts);
+        let line_end = byte_to_line_1based(full_source, ste.saturating_sub(1)).max(line_start);
+        let sym = if idx == 0 {
+            "svelte_style".to_string()
+        } else {
+            format!("svelte_style_{}", idx + 1)
+        };
+        let style_slice = &full_source[sts..ste];
+        units.push(NormalizedUnit {
+            symbol: sym.clone(),
+            symbol_identity: format!("{}::{}#style_block", rel_path, sym),
+            kind: "style_block".to_string(),
+            node_type: "svelte_style".to_string(),
+            parent_symbol: None,
+            visibility: None,
+            signature: "<style>".to_string(),
+            line_start,
+            line_end,
+            byte_start: sts,
+            byte_end: ste,
+            block_sha256: sha256_bytes(style_slice.as_bytes()),
+            file_sha256: file_sha256.to_string(),
+            analyzer_id: "svelte_script_v1".to_string(),
+        });
+    }
+
+    let coverage = CoverageReport {
+        metadata: AstAdapterMetadata {
+            analyzer_id: "svelte_script_v1".into(),
+            language: "svelte_script".into(),
+            extensions: vec![".svelte".into()],
+            grammar_version: "0.23".into(),
+            supported_nodes: vec![
+                "function_declaration".into(),
+                "method_definition".into(),
+                "class_declaration".into(),
+                "interface_declaration".into(),
+                "type_alias_declaration".into(),
+                "arrow_function_const".into(),
+                "template_block".into(),
+                "style_block".into(),
+            ],
+            resolvable_refs: vec!["calls".into(), "imports".into()],
+            known_limitations: vec![
+                "Solo analiza bloques <script>; el markup <template> no tiene parser AST completo.".into(),
+            ],
+        },
+        parsed_ok,
+        syntax_error_nodes,
+        blocks_extracted: units.len(),
+        fallback_used: false,
+    };
+
+    SvelteScriptExtraction {
+        units,
+        static_refs,
+        unresolved_items,
+        coverage,
+    }
+}

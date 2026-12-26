@@ -27,9 +27,9 @@ Para evitar que una limitación técnica del analizador se confunda con ausencia
    * `partially_investigated`: existe al menos `1` entidad interpretada vigente o pendiente (`hypothesis_pending`/`stale`) o una discrepancia (`open`/`resolved`/`dismissed`), pero quedan bloques comportamentales sin evidencia de entidad vigente asociada, **o** existe alguna entidad en `hypothesis_pending`/`stale` o alguna `discrepancy` en `open`.
    * `investigated`: existe **al menos una** entidad interpretada vigente (`analyzed` o `verified`) asociada al archivo, todos los bloques comportamentales extraídos (si existen) cuentan con al menos una entidad interpretada vigente respaldada por evidencia directa, y no hay `hypothesis_pending`, `stale` ni `discrepancies` `open`. Esta exigencia aplica de forma uniforme tanto a archivos AST (incluidos archivos vacíos o de solo tipos sin bloques comportamentales) como a archivos no-AST sin bloques extraíbles.
 2. **`extraction_capability`:** derivado de `FileBlocksReport` (`coverage: Option<CoverageReport>`, `unresolved_items`, `unresolved`) con **precedencia determinista estricta de arriba abajo**:
-   1. `unsupported`: `coverage.is_none()` (extractor heurístico `block_extractor_v1`, ej. `.svelte`, que extrae bloques pero no referencias) **o** `cov.fallback_used == true`.
+   1. `unsupported`: `coverage.is_none()` (extractor heurístico `block_extractor_v1`, ej. `.py`, que extrae bloques pero no referencias) **o** `cov.fallback_used == true`.
    2. `partially_supported`: `cov.syntax_error_nodes > 0` **o** `!cov.parsed_ok` (parseo AST parcial con errores sintácticos).
-   3. `with_unresolved_references`: `cov.parsed_ok == true`, `cov.syntax_error_nodes == 0` y `!unresolved_items.is_empty()` (o `!unresolved.is_empty()`).
+   3. `with_unresolved_references`: `cov.parsed_ok == true`, `cov.syntax_error_nodes == 0` y `!unresolved_items.is_empty()` (o `!unresolved.is_empty()`; incluye `.svelte` vía `svelte_script_v1` cuando contiene markup `<template>` no analizado estáticamente).
    4. `supported`: `coverage.is_some()`, `cov.parsed_ok == true`, `cov.syntax_error_nodes == 0`, `cov.fallback_used == false` y `unresolved_items.is_empty()`.
 3. **`knowledge_validity`:** agregado sobre las entidades con ciclo de vigencia del archivo (`claims`, `logic_specs`, `failure_modes`, `state_machines`) y la deriva física (`drift_detected` en `twin_projections`); las `discrepancies` (`open`/`resolved`/`dismissed`) no alteran por sí mismas `knowledge_validity`:
    * Si `drift_detected` o existe al menos una entidad en estado `stale` → `stale`.
@@ -102,8 +102,8 @@ El análisis de cobertura de pruebas separa la relación estática, la ejecució
 ### 4.1 Transparencia de límites de extracción (`GAP-3-06`)
 * `inspect_blocks` (por archivo) y `expand_context` (en nodos/advertencias) deben exponer explícitamente el estado de extracción de referencias:
   * `reference_extraction_status`: `"analyzed_ok"` | `"not_supported_for_references"` | `"partial_with_unresolved"` | `"none_found"`.
-* Para archivos `.svelte` (u otros formatos procesados por `block_extractor_v1` sin parser de referencias), `reference_extraction_status` debe ser `"not_supported_for_references"`, generando un elemento en `unresolved_items` y una advertencia explícita en `warnings` cuando contengan `<script>` u otras secciones no analizadas.
-* **Fuera de alcance en 3C:** implementar un parser Tree-sitter completo para `.svelte`.
+* Para archivos `.svelte`, el adaptador compuesto `svelte_script_v1` analiza `<script>` / `<script lang="ts">` con coordenadas exactas del archivo completo, pero cuando existe markup `<template>` fuera de `<script>` debe emitir un `UnresolvedItem` (`unsupported_construct`) y reportar `reference_extraction_status: "partial_with_unresolved"` (`extraction_capability: "with_unresolved_references"`). Para otros formatos sin adaptador sintáctico procesados por `block_extractor_v1` (p. ej. `.py`), `reference_extraction_status` debe ser `"not_supported_for_references"`.
+* **Fuera de alcance:** implementar un parser AST completo del markup `<template>` de `.svelte`.
 
 ### 4.2 Corrección de clasificación TypeScript (`GAP-3-07`)
 * En `TypeScriptAstAdapter` (`treesitter_ts_v1`), una `lexical_declaration` (`const`/`let`) **solo** genera un bloque con `kind: "function"` si su inicializador es `arrow_function` o `function_expression` (o equivalente funcional directo).
@@ -131,7 +131,7 @@ Para dar por cerrada la Etapa 3 (tras implementar 3A → 3B → 3C en incremento
    * `test_gaps` distingue `test_link_observed` (`tests/schema_and_db.test.ts` ↔ `src/server/db.ts`) de `test_execution_reported` y `test_execution_artifact_backed`, clasifica `src/server/index.ts` y `src/ui/*.svelte` como `no_test_evidence_observed` (sin marcarlos como "ausencia demostrada"), y reserva `untested_confirmed` para confirmación explícita.
    * `resolve_discrepancy` soporta `resolution_kind` opcional y `spec_record` soporta `verification_evidence_refs` estructurado (`provenance_kind`, `commit_sha`, `command`, `run_id`/`executed_at`, `test_file`, `test_name`, `observed_result`, `aspect`, `artifact_path?`, `artifact_sha256?`) sin romper eventos históricos de Etapa 2B.
 3. **Bloque 3C (integridad estática):**
-   * `App.svelte` reporta `reference_extraction_status: "not_supported_for_references"` y aviso explícito en `unresolved_items` / `warnings`.
+   * `App.svelte` (con `<template>`) reporta `reference_extraction_status: "partial_with_unresolved"` (`extraction_capability: "with_unresolved_references"`) y aviso explícito en `unresolved_items` / `warnings`.
    * `const PORT = Number(...)` y `const server = http.createServer(...)` no reciben identidad `#function`.
    * `expand_context` sobre `StudioDatabase#class` / `StudioDatabase.createTable#method` resuelve la relación entrante desde `src/server/index.ts` (`new StudioDatabase(...)` / `db.createTable(...)`), sin cadenas multilínea crudas en `static_references`.
 4. **Cero regresiones y verificación de campo:** las 40 pruebas previas de integración + las nuevas pruebas de Etapa 3 pasan al 100%, los transportes (`stdio`, `Streamable HTTP`, `CLI`) y Docker siguen operativos, y una segunda pasada de validación sobre `visual-data-studio` confirma el cierre de `GAP-3-01` a `GAP-3-09`.

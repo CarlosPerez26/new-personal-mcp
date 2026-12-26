@@ -199,22 +199,60 @@ pub fn extract_file_blocks_from_bytes(
         }
     }
 
-    // Fallback to block_extractor_v1 for .svelte, .py, or unadapted extensions
     let ext = Path::new(rel_path)
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_lowercase();
 
+    if ext == "svelte" {
+        let svelte_ext = crate::ast::extract_svelte_script_ast(rel_path, content, &file_sha256);
+        let mut unresolved_items = svelte_ext.unresolved_items;
+        let unresolved: Vec<String> = unresolved_items
+            .iter()
+            .map(|u| format!("[{}] L{}: {}", u.category, u.line_start, u.detail))
+            .collect();
+        let blocks: Vec<ExtractedBlock> = svelte_ext
+            .units
+            .into_iter()
+            .map(|u| ExtractedBlock {
+                symbol: u.symbol,
+                symbol_identity: u.symbol_identity,
+                kind: u.kind,
+                node_type: u.node_type,
+                parent_symbol: u.parent_symbol,
+                visibility: u.visibility,
+                line_start: u.line_start,
+                line_end: u.line_end,
+                byte_start: u.byte_start,
+                byte_end: u.byte_end,
+                block_sha256: u.block_sha256,
+                signature: u.signature,
+            })
+            .collect();
+        let ref_status = derive_reference_extraction_status(
+            Some(&svelte_ext.coverage),
+            &svelte_ext.static_refs,
+            &unresolved_items,
+        );
+        let _ = &mut unresolved_items;
+        return FileBlocksReport {
+            analyzer: svelte_ext.coverage.metadata.analyzer_id.clone(),
+            file_path: rel_path.to_string(),
+            file_sha256,
+            total_lines,
+            reference_extraction_status: ref_status,
+            blocks,
+            static_references: svelte_ext.static_refs,
+            unresolved_items,
+            coverage: Some(svelte_ext.coverage),
+            unresolved,
+        };
+    }
+
+    // Fallback to block_extractor_v1 for .py or unadapted extensions
     let mut unresolved = Vec::new();
     let mut blocks = match ext.as_str() {
-        "svelte" => {
-            let b = extract_svelte_blocks(&lines, &mut unresolved);
-            unresolved.push(
-                "Extractor heurístico block_extractor_v1 para .svelte: no soporta extracción de referencias estáticas (<script>/template).".to_string(),
-            );
-            b
-        }
         "ts" | "tsx" | "js" | "jsx" | "mts" | "cts" | "rs" | "go" => {
             extract_brace_blocks(&lines, &ext, &mut unresolved)
         }
@@ -510,67 +548,6 @@ fn extract_brace_blocks(lines: &[&str], ext: &str, unresolved: &mut Vec<String>)
     // Fallback for imperative bootstrap modules (e.g. main.ts calling mount())
     if blocks.is_empty() && lines.iter().any(|l| !l.trim().is_empty() && !l.trim().starts_with("//")) {
         blocks.push(make_block(lines, "module_bootstrap", "module_bootstrap", 1, lines.len()));
-    }
-
-    blocks
-}
-
-fn extract_svelte_blocks(lines: &[&str], unresolved: &mut Vec<String>) -> Vec<ExtractedBlock> {
-    let mut blocks = Vec::new();
-    let mut script_start = None;
-    let mut script_end = None;
-    let mut style_start = None;
-    let mut style_end = None;
-
-    for (idx, line) in lines.iter().enumerate() {
-        let t = line.trim();
-        let ln = idx + 1;
-        if t.starts_with("<script") && script_start.is_none() {
-            script_start = Some(ln);
-        } else if t.starts_with("</script>") && script_start.is_some() && script_end.is_none() {
-            script_end = Some(ln);
-        } else if t.starts_with("<style") && style_start.is_none() {
-            style_start = Some(ln);
-        } else if t.starts_with("</style>") && style_start.is_some() && style_end.is_none() {
-            style_end = Some(ln);
-        }
-    }
-
-    if let (Some(ss), Some(se)) = (script_start, script_end) {
-        if se > ss + 1 {
-            let inner = &lines[ss..se - 1];
-            let mut inner_blocks = extract_brace_blocks(inner, "ts", unresolved);
-            if inner_blocks.is_empty() {
-                blocks.push(make_block(lines, "script_state", "script_block", ss, se));
-            } else {
-                for b in &mut inner_blocks {
-                    b.line_start += ss;
-                    b.line_end += ss;
-                }
-                blocks.extend(inner_blocks);
-            }
-        }
-    }
-
-    let tpl_start = script_end.map(|e| e + 1).unwrap_or(1);
-    let tpl_end = style_start.map(|s| s.saturating_sub(1)).unwrap_or(lines.len());
-    if tpl_start <= tpl_end && tpl_start <= lines.len() {
-        let has_content = lines[tpl_start - 1..tpl_end.min(lines.len())]
-            .iter()
-            .any(|l| !l.trim().is_empty());
-        if has_content {
-            blocks.push(make_block(
-                lines,
-                "svelte_template",
-                "template_block",
-                tpl_start,
-                tpl_end.min(lines.len()),
-            ));
-        }
-    }
-
-    if let (Some(sts), Some(ste)) = (style_start, style_end) {
-        blocks.push(make_block(lines, "svelte_style", "style_block", sts, ste));
     }
 
     blocks

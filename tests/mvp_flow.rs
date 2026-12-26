@@ -4160,15 +4160,24 @@ fn stage3a_twin_sync_orthogonal_axes_and_direct_evidence_coverage() {
         "file with 0 validity-cycle entities must not become invalidated vacuously"
     );
 
-    // D. Archivo .svelte (block_extractor_v1 sin soporte de referencias) -> extraction_capability == unsupported
+    // D. Archivo .svelte (svelte_script_v1 con <template> no analizado) -> extraction_capability == with_unresolved_references
     let s_svelte = dispatch_tool(
         "twin_sync",
         &json!({ "repo_path": repo_str, "target_file": "src/App.svelte" }),
     )
     .unwrap();
-    assert_eq!(s_svelte.data["extraction_capability"], "unsupported");
+    assert_eq!(s_svelte.data["extraction_capability"], "with_unresolved_references");
     assert_eq!(s_svelte.data["investigation_coverage"], "not_investigated");
     assert_eq!(s_svelte.data["knowledge_validity"], "fresh");
+
+    // E. Archivo .py (block_extractor_v1 sin soporte de referencias) -> extraction_capability == unsupported
+    fs::write(repo.join("src/helper.py"), "def ping():\n    return 1\n").unwrap();
+    let s_py = dispatch_tool(
+        "twin_sync",
+        &json!({ "repo_path": repo_str, "target_file": "src/helper.py" }),
+    )
+    .unwrap();
+    assert_eq!(s_py.data["extraction_capability"], "unsupported");
 }
 
 #[test]
@@ -5385,11 +5394,11 @@ fn stage3c_svelte_exposes_not_supported_for_references_and_warnings() {
     let sv_rep = &insp_sv.data["files"][0];
     assert_eq!(
         sv_rep["reference_extraction_status"],
-        "not_supported_for_references"
+        "partial_with_unresolved"
     );
     assert!(
         !sv_rep["unresolved_items"].as_array().unwrap().is_empty(),
-        "App.svelte must report unresolved_items for unanalyzed <script> references"
+        "App.svelte must report unresolved_items for unanalyzed <template>"
     );
     assert!(
         !insp_sv.warnings.is_empty(),
@@ -5413,7 +5422,7 @@ fn stage3c_svelte_exposes_not_supported_for_references_and_warnings() {
     .unwrap();
     assert_eq!(
         exp_sv.data["reference_extraction_status"],
-        "not_supported_for_references"
+        "partial_with_unresolved"
     );
     assert!(
         !exp_sv.warnings.is_empty(),
@@ -11865,4 +11874,231 @@ fn r3_red_3_http_session_store_expires_idle_sessions_by_ttl() {
     assert!(!store.touch(&sid1, t0 + Duration::from_secs(111)));
     assert!(!store.touch(&sid2, t0 + Duration::from_secs(111)));
     assert_eq!(store.len(), 0);
+}
+
+#[test]
+fn svelte_red_1_inspect_blocks_extracts_script_ast_with_exact_file_lines() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    let svelte_src = "\
+<!-- header -->
+<script lang=\"ts\">
+import { formatPrice } from './math';
+
+export function computeTotal(price: number): number {
+    return formatPrice(price);
+}
+</script>
+
+<main>{computeTotal(10)}</main>
+
+<style>
+main { color: red; }
+</style>
+";
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/App.svelte"), svelte_src).unwrap();
+
+    assert!(dispatch_tool("profile_init", &json!({ "repo_path": repo.to_string_lossy() })).unwrap().ok);
+    let rep = dispatch_tool(
+        "inspect_blocks",
+        &json!({ "repo_path": repo.to_string_lossy(), "file_path": "src/App.svelte" }),
+    )
+    .unwrap();
+    assert!(rep.ok);
+    let file_rep = &rep.data["files"][0];
+    assert_eq!(file_rep["analyzer"], "svelte_script_v1");
+    assert_eq!(file_rep["reference_extraction_status"], "partial_with_unresolved");
+
+    let blocks = file_rep["blocks"].as_array().unwrap();
+    let fn_block = blocks
+        .iter()
+        .find(|b| b["symbol"] == "computeTotal")
+        .expect("computeTotal must be extracted from <script lang=\"ts\">");
+    assert_eq!(fn_block["line_start"], 5, "exact line_start in .svelte: {}", fn_block);
+    assert_eq!(fn_block["line_end"], 7, "exact line_end in .svelte: {}", fn_block);
+
+    assert!(blocks.iter().any(|b| b["kind"] == "template_block"));
+    assert!(blocks.iter().any(|b| b["kind"] == "style_block"));
+
+    let refs = file_rep["static_references"].as_array().unwrap();
+    assert!(
+        refs.iter().any(|r| r["semantic_type"] == "imports" && r["to_ref"] == "./math" && r["line"] == 3),
+        "must extract import ./math at exact line 3: {:?}",
+        refs
+    );
+    let unresolved = file_rep["unresolved_items"].as_array().unwrap();
+    assert!(
+        unresolved.iter().any(|u| u["category"] == "unsupported_construct"
+            && u["detail"].as_str().unwrap_or("").contains("template")),
+        "must emit UnresolvedItem for <template>: {:?}",
+        unresolved
+    );
+}
+
+#[test]
+fn svelte_red_2_expand_context_links_app_chart_math_and_respects_scope() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join("ignored")).unwrap();
+
+    fs::write(
+        repo.join("src/App.svelte"),
+        "<script lang=\"ts\">\nimport Chart from './Chart.svelte';\nexport function renderApp() { return Chart; }\n</script>\n<Chart />\n",
+    ).unwrap();
+    fs::write(
+        repo.join("src/Chart.svelte"),
+        "<script lang=\"ts\">\nimport { scaleValue } from './math';\nexport function drawChart(v: number) { return scaleValue(v); }\n</script>\n<svg />\n",
+    ).unwrap();
+    fs::write(
+        repo.join("src/math.ts"),
+        "export function scaleValue(x: number): number { return x * 2; }\n",
+    ).unwrap();
+    fs::write(
+        repo.join("ignored/Hidden.svelte"),
+        "<script lang=\"ts\">\nexport function secret() {}\n</script>\n",
+    ).unwrap();
+
+    assert!(dispatch_tool(
+        "profile_init",
+        &json!({ "repo_path": repo.to_string_lossy(), "exclude_globs": ["ignored/**"] })
+    ).unwrap().ok);
+
+    let exp = dispatch_tool(
+        "expand_context",
+        &json!({
+            "repo_path": repo.to_string_lossy(),
+            "target": "src/App.svelte",
+            "depth": 2
+        }),
+    )
+    .unwrap();
+    assert!(exp.ok);
+    let nodes = exp.data["nodes"].as_array().unwrap();
+    assert!(
+        nodes.iter().any(|n| n["ref"].as_str().unwrap_or("").starts_with("src/Chart.svelte")),
+        "expand_context must reach Chart.svelte from App.svelte: {:?}",
+        nodes
+    );
+    assert!(
+        nodes.iter().any(|n| n["ref"] == "src/math.ts::scaleValue#function"),
+        "expand_context depth 2 must reach math.ts::scaleValue from Chart.svelte: {:?}",
+        nodes
+    );
+    assert!(
+        !nodes.iter().any(|n| n["ref"].as_str().unwrap_or("").starts_with("ignored/Hidden.svelte")),
+        "ScopePolicy must exclude ignored/Hidden.svelte: {:?}",
+        nodes
+    );
+}
+
+#[test]
+fn svelte_red_3_dependency_inventory_detects_npm_import_in_svelte_script() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+
+    fs::write(
+        repo.join("package.json"),
+        r#"{ "name": "svelte-app", "dependencies": { "lucide-svelte": "^0.400.0" } }"#,
+    ).unwrap();
+    fs::write(
+        repo.join("package-lock.json"),
+        r#"{
+  "name": "svelte-app",
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "dependencies": { "lucide-svelte": "^0.400.0" } },
+    "node_modules/lucide-svelte": { "version": "0.400.0" }
+  }
+}"#,
+    ).unwrap();
+    fs::write(
+        repo.join("src/Icon.svelte"),
+        "<!-- icon -->\n<script lang=\"ts\">\nimport { Home } from 'lucide-svelte';\nexport function iconName() { return Home; }\n</script>\n<span />\n",
+    ).unwrap();
+
+    assert!(dispatch_tool("profile_init", &json!({ "repo_path": repo.to_string_lossy() })).unwrap().ok);
+    let inv = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo.to_string_lossy() })).unwrap();
+    assert!(inv.ok);
+    let deps = inv.data["dependencies"].as_array().unwrap();
+    let lucide = deps.iter().find(|d| d["name"] == "lucide-svelte").expect("lucide-svelte must be inventoried");
+    assert_eq!(lucide["usage_reachability_status"], "direct_import_observed", "got: {}", lucide);
+    let sites = lucide["usage_sites"].as_array().unwrap();
+    assert!(
+        sites.iter().any(|s| s["file_path"] == "src/Icon.svelte" && s["line"] == 3),
+        "usage_sites must point to src/Icon.svelte line 3: {:?}",
+        sites
+    );
+}
+
+#[test]
+fn svelte_red_4_twin_sync_projects_script_blocks_and_with_unresolved_references() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("src/Counter.svelte"),
+        "<script lang=\"ts\">\nexport function inc(n: number) { return n + 1; }\n</script>\n<button>{inc(1)}</button>\n",
+    ).unwrap();
+
+    assert!(dispatch_tool("profile_init", &json!({ "repo_path": repo.to_string_lossy() })).unwrap().ok);
+    let rc = dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo.to_string_lossy(),
+            "statement": "inc increments the counter by 1",
+            "dimension": "domain_and_capabilities",
+            "epistemic_kind": "direct_evidence",
+            "status": "analyzed",
+            "evidence": [{ "file_path": "src/Counter.svelte", "line_start": 2, "line_end": 2, "summary": "inc function" }]
+        }),
+    )
+    .unwrap();
+    assert!(rc.ok);
+
+    let sync = dispatch_tool(
+        "twin_sync",
+        &json!({ "repo_path": repo.to_string_lossy(), "target_file": "src/Counter.svelte" }),
+    )
+    .unwrap();
+    assert!(sync.ok);
+    assert_eq!(sync.data["extraction_capability"], "with_unresolved_references");
+    let twin_md = fs::read_to_string(repo.join("src/Counter.svelte.md")).unwrap();
+    assert!(twin_md.contains("inc"), "twin must project <script> block 'inc': {}", twin_md);
+    assert!(
+        twin_md.contains("template") && twin_md.contains("with_unresolved_references"),
+        "twin must preserve <template> limitation and capability: {}",
+        twin_md
+    );
+}
+
+#[test]
+fn svelte_red_5_test_gaps_links_ts_test_importing_svelte() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(
+        repo.join("src/Widget.svelte"),
+        "<script lang=\"ts\">\nexport function label() { return 'ok'; }\n</script>\n<div />\n",
+    ).unwrap();
+    fs::write(
+        repo.join("tests/widget.test.ts"),
+        "import Widget from '../src/Widget.svelte';\ntest('renders', () => { expect(Widget).toBeTruthy(); });\n",
+    ).unwrap();
+
+    assert!(dispatch_tool("profile_init", &json!({ "repo_path": repo.to_string_lossy() })).unwrap().ok);
+    let scan = dispatch_tool("panoramic_scan", &json!({ "repo_path": repo.to_string_lossy() })).unwrap();
+    assert!(scan.ok);
+    let gaps = scan.data["test_gaps"].as_array().unwrap();
+    let widget_gap = gaps.iter().find(|g| g["file_path"] == "src/Widget.svelte").unwrap();
+    assert_eq!(widget_gap["status"], "test_link_observed");
+    let linked = widget_gap["static_links"].as_array().unwrap();
+    assert!(
+        linked.iter().any(|t| t == "tests/widget.test.ts"),
+        "test_gaps must link tests/widget.test.ts to src/Widget.svelte: {}",
+        widget_gap
+    );
 }

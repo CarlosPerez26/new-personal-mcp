@@ -230,7 +230,7 @@ pub fn is_ast_supported_extension(rel_path: &str) -> bool {
         .map(|e| {
             matches!(
                 e.to_ascii_lowercase().as_str(),
-                "rs" | "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "go"
+                "rs" | "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "go" | "svelte"
             )
         })
         .unwrap_or(false)
@@ -653,6 +653,7 @@ fn resolve_relative_ts_import(from_file: &str, spec: &str, known_files: &std::co
         format!("{}.tsx", norm),
         format!("{}.js", norm),
         format!("{}.jsx", norm),
+        format!("{}.svelte", norm),
         format!("{}/index.ts", norm),
         format!("{}/index.js", norm),
     ];

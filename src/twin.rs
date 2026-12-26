@@ -229,6 +229,21 @@ fn sync_twin_inner(
         discrepancies.len(),
     ));
 
+    if let Ok(ref rep) = blocks_report {
+        if !rep.unresolved_items.is_empty() {
+            let details: Vec<&str> = rep
+                .unresolved_items
+                .iter()
+                .map(|u| u.detail.as_str())
+                .collect();
+            md.push_str(&format!(
+                "> **Limitaciones de extracción (`{}`):** {}\n\n",
+                extraction_capability,
+                details.join(" | ")
+            ));
+        }
+    }
+
     let mut units = Vec::new();
     let total_entities = claims.len()
         + logic_specs.len()

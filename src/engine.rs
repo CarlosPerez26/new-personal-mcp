@@ -1140,7 +1140,7 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
             .map(|e| {
                 matches!(
                     e.to_ascii_lowercase().as_str(),
-                    "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs"
+                    "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "svelte"
                 )
             })
             .unwrap_or(false)
@@ -1172,7 +1172,7 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
                 }
             }
             let base = norm_parts.join("/");
-            let exts = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
+            let exts = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "svelte"];
             let mut out = Vec::new();
             let mut push_if_present = |cand: String| {
                 if candidate_files_set.contains(cand.as_str()) && !out.contains(&cand) {
@@ -1501,6 +1501,42 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
                     (sr.resolution_status, sr.to_ref)
                 }
             }
+        } else if sr.semantic_type == "imports" && is_ts_js_file(sr.from_ref.split("::").next().unwrap_or("")) {
+            let from_file = sr.from_ref.split("::").next().unwrap_or("");
+            let matched_files = ts_resolve_matching_files(from_file, &sr.to_ref, &candidate_files_set);
+            if let Some(tf) = matched_files.first() {
+                if tf.ends_with(".svelte") {
+                    ("resolved_static".to_string(), tf.clone())
+                } else if sr.import_bindings.len() == 1 {
+                    let b = &sr.import_bindings[0];
+                    if !b.is_namespace {
+                        let mut vis_set = HashSet::new();
+                        let cands = resolve_ts_exported_in_file(
+                            tf,
+                            &b.imported_name,
+                            b.imported_name == "default",
+                            &symbols_by_file,
+                            &candidate_files_set,
+                            &symbol_visibility,
+                            &local_exports_by_file,
+                            &reexports_by_file,
+                            &ts_resolve_matching_files,
+                            &mut vis_set,
+                        );
+                        if cands.len() == 1 {
+                            ("resolved_static".to_string(), cands[0].clone())
+                        } else {
+                            ("resolved_static".to_string(), tf.clone())
+                        }
+                    } else {
+                        ("resolved_static".to_string(), tf.clone())
+                    }
+                } else {
+                    ("resolved_static".to_string(), tf.clone())
+                }
+            } else {
+                (sr.resolution_status, sr.to_ref)
+            }
         } else {
             (sr.resolution_status, sr.to_ref)
         };
@@ -1727,6 +1763,11 @@ fn handle_expand_context(args: &Value) -> Result<ToolEnvelope, String> {
     if target_ref_status.as_deref() == Some("not_supported_for_references") {
         out_warnings.push(format!(
             "El archivo '{}' no soporta extracción de referencias estáticas (reference_extraction_status: not_supported_for_references).",
+            target_file_rel
+        ));
+    } else if target_ref_status.as_deref() == Some("partial_with_unresolved") {
+        out_warnings.push(format!(
+            "El archivo '{}' tiene cobertura parcial de extracción de referencias (reference_extraction_status: partial_with_unresolved).",
             target_file_rel
         ));
     }
