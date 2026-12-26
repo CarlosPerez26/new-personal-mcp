@@ -21,18 +21,44 @@ jobs:
 
   # D2 persistence validation only on Windows. Pre-existing suites (C2, C5, stages 2-4)
   # are a known portability debt and are intentionally NOT run here.
+  # Note: d2_red_13, d2_red_14, and d2_red_15 are #[cfg(unix)] (POSIX PermissionsExt)
+  # and are excluded on Windows; the 15 portable D2 tests below must all be selected.
   windows-d2-persistence:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Verify all D2 tests are selected
+      - name: Verify all 15 portable D2 tests are selected
         shell: bash
         run: |
-          count=$(cargo test --test mvp_flow d2_red_ -- --list 2>/dev/null | grep -c ': test$' || true)
-          echo "D2 tests selected: $count"
-          if [ "$count" -lt 18 ]; then echo "expected >= 18 d2_red_ tests"; exit 1; fi
+          listed=$(cargo test --test mvp_flow d2_red_ -- --list 2>/dev/null | tr -d '\r' | sed -n 's/: test$//p')
+          expected=(
+            d2_red_1_in_repo_reinit_preserves_custom_project_id_and_events
+            d2_red_2_external_reinit_without_project_id_or_external_dir_preserves_store_and_history
+            d2_red_3_external_reinit_omitting_storage_mode_vs_explicit_in_repo
+            d2_red_4_explicit_project_id_update_works_without_orphaning_events
+            d2_red_5_two_distinct_repos_with_same_basename_never_collide_in_external_mode
+            d2_red_6_schema_has_no_contradictory_storage_mode_default
+            d2_red_7_in_repo_rejects_switch_to_external_and_preserves_history
+            d2_red_8_corrupted_or_mismatched_external_index_fails_without_reassignment
+            d2_red_9_external_dir_change_rejected_while_same_dir_is_idempotent
+            d2_red_10_conflicting_in_repo_and_external_stores_rejected
+            d2_red_11_legacy_external_profile_without_index_unified_and_corrupt_rejected
+            d2_red_12_dual_external_stores_and_unreadable_legacy_rejected
+            d2_red_16_cross_platform_atomic_replace_and_rename_failure
+            d2_red_17_sync_parent_dir_and_atomic_write_durability_contract
+            d2_red_18_home_fallback_filters_each_variable_before_choosing
+          )
+          missing=0
+          for t in "${expected[@]}"; do
+            if ! printf '%s\n' "$listed" | grep -Fxq "$t"; then
+              echo "MISSING expected portable D2 test: $t"
+              missing=$((missing + 1))
+            fi
+          done
+          echo "Portable D2 tests verified: ${#expected[@]} (missing: $missing)"
+          if [ "$missing" -ne 0 ]; then exit 1; fi
       - name: Run D2 persistence tests
         run: cargo test --test mvp_flow d2_red_
       - name: Build release binary
