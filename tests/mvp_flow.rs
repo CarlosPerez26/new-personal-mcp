@@ -11277,6 +11277,123 @@ fn d2_red_12_dual_external_stores_and_unreadable_legacy_rejected() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn d2_red_13_inaccessible_index_and_in_repo_profile_fail_without_fallback() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct ChmodCleanup(Vec<(std::path::PathBuf, u32)>);
+    impl Drop for ChmodCleanup {
+        fn drop(&mut self) {
+            for (p, mode) in self.0.iter().rev() {
+                let _ = fs::set_permissions(p, fs::Permissions::from_mode(*mode));
+            }
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let mut cleanup = ChmodCleanup(Vec::new());
+
+    // Part A: External store in locked_ext_dir (0o000) must fail with stat error on pf, not missing/NotFound
+    let repo_ext = tmp.path().join("repo_ext");
+    let locked_ext = tmp.path().join("locked_ext");
+    fs::create_dir_all(repo_ext.join("src")).unwrap();
+    fs::write(repo_ext.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+    let repo_ext_str = repo_ext.to_string_lossy().to_string();
+    let locked_ext_str = locked_ext.to_string_lossy().to_string();
+
+    dispatch_tool(
+        "profile_init",
+        &json!({
+            "repo_path": repo_ext_str,
+            "storage_mode": "external",
+            "external_dir": locked_ext_str,
+            "project_id": "locked-ext-id"
+        }),
+    )
+    .unwrap();
+
+    let canon_ext = fs::canonicalize(&repo_ext).unwrap();
+    let idx_path = new_personal_mcp::profile::external_index_path(&canon_ext);
+
+    // A1: Make idx_path unreadable (0o000) -> must fail with read error
+    fs::set_permissions(&idx_path, fs::Permissions::from_mode(0o000)).unwrap();
+    cleanup.0.push((idx_path.clone(), 0o644));
+    if fs::read_to_string(&idx_path).is_err() {
+        let load_idx_err = new_personal_mcp::profile::load_profile_for_repo(&repo_ext).unwrap_err();
+        assert!(
+            load_idx_err.contains("Failed to read external index"),
+            "expected read error on unreadable external index, got: {}",
+            load_idx_err
+        );
+        let init_idx_err = dispatch_tool("profile_init", &json!({ "repo_path": repo_ext_str })).unwrap_err();
+        assert!(
+            init_idx_err.contains("Failed to read external index"),
+            "expected read error on unreadable external index in profile_init, got: {}",
+            init_idx_err
+        );
+    }
+    fs::set_permissions(&idx_path, fs::Permissions::from_mode(0o644)).unwrap();
+    cleanup.0.pop();
+
+    // A2: Make locked_ext (0o000) -> pf stat must fail with "Failed to stat external profile", not missing
+    let pf = locked_ext.join("profile.json");
+    fs::set_permissions(&locked_ext, fs::Permissions::from_mode(0o000)).unwrap();
+    cleanup.0.push((locked_ext.clone(), 0o755));
+    if fs::symlink_metadata(&pf).is_err() {
+        let load_pf_err = new_personal_mcp::profile::load_profile_for_repo(&repo_ext).unwrap_err();
+        assert!(
+            load_pf_err.contains("Failed to stat external profile"),
+            "expected stat error on inaccessible external profile dir, got: {}",
+            load_pf_err
+        );
+        let init_pf_err = dispatch_tool("profile_init", &json!({ "repo_path": repo_ext_str })).unwrap_err();
+        assert!(
+            init_pf_err.contains("Failed to stat external profile"),
+            "expected stat error on inaccessible external profile dir in profile_init, got: {}",
+            init_pf_err
+        );
+    }
+    fs::set_permissions(&locked_ext, fs::Permissions::from_mode(0o755)).unwrap();
+    cleanup.0.pop();
+
+    // Part B: In-repo .personal-mcp (0o000) must fail with "Failed to stat in-repo profile" without falling back
+    let repo_in = tmp.path().join("repo_in");
+    fs::create_dir_all(repo_in.join("src")).unwrap();
+    fs::write(repo_in.join("src/lib.rs"), "pub fn g() {}\n").unwrap();
+    let repo_in_str = repo_in.to_string_lossy().to_string();
+
+    dispatch_tool(
+        "profile_init",
+        &json!({
+            "repo_path": repo_in_str,
+            "storage_mode": "in_repo",
+            "project_id": "locked-in-repo-id"
+        }),
+    )
+    .unwrap();
+
+    let in_repo_dir = repo_in.join(".personal-mcp");
+    let in_repo_pf = in_repo_dir.join("profile.json");
+    fs::set_permissions(&in_repo_dir, fs::Permissions::from_mode(0o000)).unwrap();
+    cleanup.0.push((in_repo_dir.clone(), 0o755));
+    if fs::symlink_metadata(&in_repo_pf).is_err() {
+        let load_in_err = new_personal_mcp::profile::load_profile_for_repo(&repo_in).unwrap_err();
+        assert!(
+            load_in_err.contains("Failed to stat in-repo profile"),
+            "expected stat error on inaccessible .personal-mcp, got: {}",
+            load_in_err
+        );
+        let init_in_err = dispatch_tool("profile_init", &json!({ "repo_path": repo_in_str })).unwrap_err();
+        assert!(
+            init_in_err.contains("Failed to stat in-repo profile"),
+            "expected stat error on inaccessible .personal-mcp in profile_init, got: {}",
+            init_in_err
+        );
+    }
+}
+
+
 
 
 

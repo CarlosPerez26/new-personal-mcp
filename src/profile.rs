@@ -72,8 +72,18 @@ enum ExternalIndexState {
 
 fn inspect_external_index(canon_repo: &Path) -> ExternalIndexState {
     let idx_path = external_index_path(canon_repo);
-    if !idx_path.exists() {
-        return ExternalIndexState::NotFound;
+    match fs::symlink_metadata(&idx_path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return ExternalIndexState::NotFound;
+        }
+        Err(e) => {
+            return ExternalIndexState::InvalidIndex(format!(
+                "Failed to stat external index {}: {}",
+                idx_path.display(),
+                e
+            ));
+        }
     }
     let idx_raw = match fs::read_to_string(&idx_path) {
         Ok(s) => s,
@@ -105,12 +115,22 @@ fn inspect_external_index(canon_repo: &Path) -> ExternalIndexState {
         }
     };
     let pf = PathBuf::from(p);
-    if !pf.exists() {
-        return ExternalIndexState::InvalidIndex(format!(
-            "External index {} points to missing profile {}",
-            idx_path.display(),
-            pf.display()
-        ));
+    match fs::symlink_metadata(&pf) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return ExternalIndexState::InvalidIndex(format!(
+                "External index {} points to missing profile {}",
+                idx_path.display(),
+                pf.display()
+            ));
+        }
+        Err(e) => {
+            return ExternalIndexState::InvalidIndex(format!(
+                "Failed to stat external profile {}: {}",
+                pf.display(),
+                e
+            ));
+        }
     }
     let raw = match fs::read_to_string(&pf) {
         Ok(s) => s,
@@ -243,10 +263,22 @@ enum RepoStorageState {
     ExternalOnly(PathBuf, ProjectProfile),
     ConflictingStores(String),
     InvalidExternal(String),
+    InvalidInRepo(String),
 }
 
 fn resolve_repo_storage_state(canon_repo: &Path) -> RepoStorageState {
-    let in_repo_exists = profile_path_in_repo(canon_repo).exists();
+    let in_repo_profile = profile_path_in_repo(canon_repo);
+    let in_repo_exists = match fs::symlink_metadata(&in_repo_profile) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return RepoStorageState::InvalidInRepo(format!(
+                "Failed to stat in-repo profile {}: {}",
+                in_repo_profile.display(),
+                e
+            ));
+        }
+    };
     let ext_state = inspect_external_store(canon_repo);
     match (in_repo_exists, ext_state) {
         (_, ExternalStoreState::Invalid(err)) => RepoStorageState::InvalidExternal(err),
@@ -302,9 +334,9 @@ pub fn load_profile_for_repo(repo_path: &Path) -> Result<ProjectProfile, String>
             Ok(prof)
         }
         RepoStorageState::ExternalOnly(_, prof) => Ok(prof),
-        RepoStorageState::ConflictingStores(err) | RepoStorageState::InvalidExternal(err) => {
-            Err(err)
-        }
+        RepoStorageState::ConflictingStores(err)
+        | RepoStorageState::InvalidExternal(err)
+        | RepoStorageState::InvalidInRepo(err) => Err(err),
         RepoStorageState::None => Err(format!(
             "No profile found for {}. Run profile_init first.",
             repo_path.display()
@@ -355,7 +387,9 @@ pub fn init_or_load_profile(
         .map_err(|e| format!("Invalid repo_path {}: {}", repo_path.display(), e))?;
 
     let (in_repo_exists, existing_external) = match resolve_repo_storage_state(&canon_repo) {
-        RepoStorageState::InvalidExternal(err) | RepoStorageState::ConflictingStores(err) => {
+        RepoStorageState::InvalidExternal(err)
+        | RepoStorageState::InvalidInRepo(err)
+        | RepoStorageState::ConflictingStores(err) => {
             return Err(err);
         }
         RepoStorageState::InRepoOnly => (true, None),
