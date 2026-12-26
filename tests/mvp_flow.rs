@@ -9890,6 +9890,333 @@ version = \"0.1.0\"
     );
 }
 
+#[test]
+fn d1_red_1_explicit_workspace_member_traversal_never_reads_outside_repo() {
+    let parent = TempDir::new().unwrap();
+    let outside = parent.path().join("outside_secret");
+    let repo = parent.path().join("repo");
+    fs::create_dir_all(outside.join("src")).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+
+    fs::write(
+        outside.join("Cargo.toml"),
+        "[package]\nname = \"outside_secret\"\nversion = \"0.1.0\"\n[dependencies]\ncanary_outside_dep = \"9.9.9\"\n",
+    )
+    .unwrap();
+    fs::write(outside.join("src/lib.rs"), "pub fn secret() {}\n").unwrap();
+
+    let abs_outside = outside.to_string_lossy().to_string();
+    fs::write(
+        repo.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"repo_app\"\nversion = \"0.1.0\"\n[workspace]\nmembers = [\"../outside_secret\", \"{}\"]\n",
+            abs_outside.replace('\\', "/")
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("Cargo.lock"),
+        "version = 3\n\n[[package]]\nname = \"repo_app\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    let inv = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+    let inv_json = serde_json::to_string(&inv).unwrap();
+    assert!(
+        !inv_json.contains("canary_outside_dep"),
+        "dependency_inventory must never read or leak outside Cargo.toml: {}",
+        inv_json
+    );
+    assert_eq!(inv.data["lockfile_inventory_status"], "partial_manifest_only");
+    let notes = inv.data["manifest_units"][0]["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        notes.contains("rejected_outside_root"),
+        "must classify confinement rejection explicitly as rejected_outside_root: {}",
+        notes
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn d1_red_2_symlink_workspace_member_and_nonexistent_child_escape_rejected() {
+    use std::os::unix::fs::symlink;
+
+    let parent = TempDir::new().unwrap();
+    let outside = parent.path().join("outside_sym");
+    let repo = parent.path().join("repo");
+    fs::create_dir_all(outside.join("src")).unwrap();
+    fs::create_dir_all(repo.join("crates")).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+
+    fs::write(
+        outside.join("Cargo.toml"),
+        "[package]\nname = \"outside_sym\"\nversion = \"0.1.0\"\n[dependencies]\ncanary_symlink_member_dep = \"8.8.8\"\n",
+    )
+    .unwrap();
+    fs::write(outside.join("src/lib.rs"), "pub fn s() {}\n").unwrap();
+
+    symlink(&outside, repo.join("crates/link_out")).unwrap();
+
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"repo_sym\"\nversion = \"0.1.0\"\n[workspace]\nmembers = [\"crates/link_out\", \"crates/link_out/nonexistent\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("Cargo.lock"),
+        "version = 3\n\n[[package]]\nname = \"repo_sym\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    let inv = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+    let inv_json = serde_json::to_string(&inv).unwrap();
+    assert!(
+        !inv_json.contains("canary_symlink_member_dep"),
+        "symlinked workspace member must never be read: {}",
+        inv_json
+    );
+    assert_eq!(inv.data["lockfile_inventory_status"], "partial_manifest_only");
+    let notes = inv.data["manifest_units"][0]["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        notes.contains("rejected_outside_root"),
+        "symlink and nonexistent child under symlink must report rejected_outside_root: {}",
+        notes
+    );
+}
+
+#[test]
+fn d1_red_3_cargo_path_dependency_escape_vs_valid_internal_relative_sibling() {
+    let parent = TempDir::new().unwrap();
+    let outside_lib = parent.path().join("outside_lib");
+    let repo = parent.path().join("repo");
+    fs::create_dir_all(outside_lib.join("src")).unwrap();
+    fs::create_dir_all(repo.join("crates/app/src")).unwrap();
+    fs::create_dir_all(repo.join("crates/shared/src")).unwrap();
+
+    fs::write(
+        outside_lib.join("Cargo.toml"),
+        "[package]\nname = \"evil_ext\"\nversion = \"0.1.0\"\n[lib]\nname = \"canary_ext_lib\"\n[dependencies]\ncanary_transitive_ext = \"7.7.7\"\n",
+    )
+    .unwrap();
+    fs::write(outside_lib.join("src/lib.rs"), "pub fn x() {}\n").unwrap();
+
+    fs::write(
+        repo.join("crates/shared/Cargo.toml"),
+        "[package]\nname = \"valid_sib\"\nversion = \"0.1.0\"\n[lib]\nname = \"shared_custom_lib\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("crates/shared/src/lib.rs"), "pub fn y() {}\n").unwrap();
+
+    fs::write(
+        repo.join("crates/app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nvalid_sib = { path = \"../shared\" }\nevil_ext = { path = \"../../../outside_lib\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("crates/app/src/lib.rs"),
+        "use shared_custom_lib::y;\nuse canary_ext_lib::x;\npub fn run() { y(); x(); }\n",
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/app\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("Cargo.lock"),
+        "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"valid_sib\", \"evil_ext\"]\n\n[[package]]\nname = \"valid_sib\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"evil_ext\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    let inv = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+    let inv_json = serde_json::to_string(&inv).unwrap();
+    assert!(
+        !inv_json.contains("canary_ext_lib") && !inv_json.contains("canary_transitive_ext"),
+        "external Cargo path dependency must never be read: {}",
+        inv_json
+    );
+
+    let deps = inv.data["dependencies"].as_array().unwrap();
+    let valid_dep = deps.iter().find(|d| d["name"] == "valid_sib").unwrap();
+    assert_eq!(
+        valid_dep["usage_reachability_status"], "direct_import_observed",
+        "internal relative sibling ../shared must still resolve [lib] name: {}",
+        valid_dep
+    );
+    let evil_dep = deps.iter().find(|d| d["name"] == "evil_ext").unwrap();
+    assert_eq!(
+        evil_dep["usage_reachability_status"], "no_static_import_observed",
+        "external path dep must not resolve [lib] name from outside Cargo.toml: {}",
+        evil_dep
+    );
+    assert_eq!(inv.data["lockfile_inventory_status"], "partial_manifest_only");
+}
+
+#[cfg(unix)]
+#[test]
+fn d1_red_4_symlinked_root_lockfiles_never_read_outside_repo() {
+    use std::os::unix::fs::symlink;
+
+    let parent = TempDir::new().unwrap();
+    let outside = parent.path().join("outside_locks");
+    let repo = parent.path().join("repo");
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+
+    fs::write(
+        outside.join("Cargo.lock"),
+        "version = 3\n\n[[package]]\nname = \"canary_lock_crate\"\nversion = \"1.2.3\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    )
+    .unwrap();
+    fs::write(
+        outside.join("package-lock.json"),
+        "{\"name\":\"x\",\"lockfileVersion\":3,\"packages\":{\"\":{\"name\":\"x\"},\"node_modules/canary_lock_npm\":{\"version\":\"4.5.6\"}}}",
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nserde = \"1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("package.json"),
+        "{\"name\":\"app\",\"dependencies\":{\"lodash\":\"^4.17.21\"}}",
+    )
+    .unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    symlink(outside.join("Cargo.lock"), repo.join("Cargo.lock")).unwrap();
+    symlink(outside.join("package-lock.json"), repo.join("package-lock.json")).unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap();
+
+    let inv = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+    let inv_json = serde_json::to_string(&inv).unwrap();
+    assert!(
+        !inv_json.contains("canary_lock_crate") && !inv_json.contains("canary_lock_npm"),
+        "symlinked lockfiles pointing outside repo_root must never be read: {}",
+        inv_json
+    );
+    assert_ne!(inv.data["lockfile_inventory_status"], "pinned_in_lockfile");
+    let warnings = inv.warnings.join("\n");
+    assert!(
+        warnings.contains("rejected_outside_root"),
+        "warnings must report rejected_outside_root for symlinked lockfiles: {}",
+        warnings
+    );
+}
+
+#[test]
+fn d1_red_5_workspace_glob_and_explicit_members_respect_scope_policy() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("crates/core/src")).unwrap();
+    fs::create_dir_all(repo.join("crates/excluded_lab/src")).unwrap();
+
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/*\", \"crates/excluded_lab\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("crates/core/Cargo.toml"),
+        "[package]\nname = \"core\"\nversion = \"0.1.0\"\n[dependencies]\nserde = \"1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("crates/core/src/lib.rs"),
+        "use serde::Serialize;\npub fn c() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("crates/excluded_lab/Cargo.toml"),
+        "[package]\nname = \"excluded_lab\"\nversion = \"0.1.0\"\n[dependencies]\nonly_in_excluded_lab = \"1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("crates/excluded_lab/src/lib.rs"),
+        "use serde::Deserialize;\npub fn e() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("Cargo.lock"),
+        "version = 3\n\n[[package]]\nname = \"core\"\nversion = \"0.1.0\"\ndependencies = [\"serde\"]\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.200\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"only_in_excluded_lab\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    )
+    .unwrap();
+
+    let repo_str = repo.to_string_lossy().to_string();
+    dispatch_tool(
+        "profile_init",
+        &json!({
+            "repo_path": repo_str,
+            "exclude_globs": [".git", "target", ".personal-mcp", "Cargo.lock", "crates/excluded_lab"]
+        }),
+    )
+    .unwrap();
+    // Create events.jsonl so we can verify dependency_inventory never mutates it
+    dispatch_tool("panoramic_scan", &json!({ "repo_path": repo_str })).unwrap();
+    let events_before = fs::read(repo.join(".personal-mcp/events.jsonl")).unwrap();
+    let profile_before = fs::read(repo.join(".personal-mcp/profile.json")).unwrap();
+
+    let inv = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+    let deps = inv.data["dependencies"].as_array().unwrap();
+    let excluded_entry = deps.iter().find(|d| d["name"] == "only_in_excluded_lab").unwrap();
+    assert_ne!(
+        excluded_entry["dependency_kind"], "direct",
+        "ScopePolicy-excluded workspace member must not be read or classify only_in_excluded_lab as direct: {}",
+        excluded_entry
+    );
+    assert!(
+        excluded_entry["declared_in"].is_null(),
+        "ScopePolicy-excluded workspace member Cargo.toml must not appear in declared_in: {}",
+        excluded_entry
+    );
+    assert_eq!(inv.data["lockfile_inventory_status"], "pinned_in_lockfile");
+    let notes = inv.data["manifest_units"][0]["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        notes.contains("excluded_by_scope"),
+        "ScopePolicy-excluded member must emit traceable excluded_by_scope note: {}",
+        notes
+    );
+
+    let events_after = fs::read(repo.join(".personal-mcp/events.jsonl")).unwrap();
+    let profile_after = fs::read(repo.join(".personal-mcp/profile.json")).unwrap();
+    assert_eq!(events_before, events_after, "events.jsonl must remain untouched");
+    assert_eq!(profile_before, profile_after, "profile.json must remain untouched");
+}
+
+
 
 
 

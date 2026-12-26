@@ -549,13 +549,233 @@ fn cargo_version_matches_req(version: &str, req: &str) -> bool {
     vr.matches(&v)
 }
 
-fn resolve_local_cargo_lib_name(base_dir: &Path, rel_path: &str) -> Option<String> {
-    let sub_dir = base_dir.join(rel_path);
-    let sub_toml = sub_dir.join("Cargo.toml");
-    let content = fs::read_to_string(&sub_toml).ok()?;
-    parse_cargo_toml(&content, &sub_dir, rel_path, "", None, None)
-        .ok()?
-        .lib_name
+enum ConfinedRead {
+    Ok {
+        rel_path: String,
+        bytes: Vec<u8>,
+    },
+    ExcludedByScope {
+        rel_path: String,
+    },
+    RejectedOutsideRoot {
+        detail: String,
+    },
+    Missing {
+        rel_path: String,
+    },
+    ReadError {
+        detail: String,
+    },
+}
+
+fn resolve_confined_rel(
+    canon_root: &Path,
+    base_dir: &Path,
+    rel_target: &str,
+) -> Result<(String, PathBuf), String> {
+    let trimmed = rel_target.trim();
+    if trimmed.is_empty() {
+        return Err("rejected_outside_root: ruta vacía".to_string());
+    }
+    let rel_p = Path::new(trimmed);
+    if rel_p.is_absolute() {
+        return Err(format!(
+            "rejected_outside_root: ruta absoluta no permitida '{}'",
+            trimmed
+        ));
+    }
+
+    let canon_base = fs::canonicalize(base_dir).map_err(|_| {
+        format!(
+            "rejected_outside_root: directorio base inválido '{}'",
+            base_dir.display()
+        )
+    })?;
+    let base_rel = canon_base.strip_prefix(canon_root).map_err(|_| {
+        format!(
+            "rejected_outside_root: directorio base '{}' fuera de repo_root",
+            base_dir.display()
+        )
+    })?;
+
+    let mut parts: Vec<String> = base_rel
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().to_string()),
+            _ => None,
+        })
+        .collect();
+
+    for comp in rel_p.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if parts.pop().is_none() {
+                    return Err(format!(
+                        "rejected_outside_root: '{}' escapa de repo_root",
+                        trimmed
+                    ));
+                }
+            }
+            std::path::Component::Normal(s) => {
+                parts.push(s.to_string_lossy().to_string());
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return Err(format!(
+                    "rejected_outside_root: ruta absoluta no permitida '{}'",
+                    trimmed
+                ));
+            }
+        }
+    }
+
+    let norm_rel = parts.join("/");
+    let mut cur = canon_root.to_path_buf();
+    for seg in &parts {
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let resolved = fs::canonicalize(&cur).map_err(|e| {
+                        format!(
+                            "rejected_outside_root: symlink inválido '{}': {}",
+                            norm_rel, e
+                        )
+                    })?;
+                    if !resolved.starts_with(canon_root) {
+                        return Err(format!(
+                            "rejected_outside_root: symlink '{}' apunta fuera de repo_root",
+                            norm_rel
+                        ));
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                break;
+            }
+            Err(e) => {
+                return Err(format!(
+                    "rejected_outside_root: error verificando '{}': {}",
+                    norm_rel, e
+                ));
+            }
+        }
+    }
+
+    let candidate = if norm_rel.is_empty() {
+        canon_root.to_path_buf()
+    } else {
+        canon_root.join(&norm_rel)
+    };
+    if candidate.exists() {
+        let canon_cand = fs::canonicalize(&candidate).map_err(|e| {
+            format!(
+                "rejected_outside_root: no se pudo canonicalizar '{}': {}",
+                norm_rel, e
+            )
+        })?;
+        if !canon_cand.starts_with(canon_root) {
+            return Err(format!(
+                "rejected_outside_root: '{}' apunta fuera de repo_root",
+                norm_rel
+            ));
+        }
+        return Ok((norm_rel, canon_cand));
+    }
+
+    Ok((norm_rel, candidate))
+}
+
+fn read_confined_file(
+    canon_root: &Path,
+    base_dir: &Path,
+    rel_target: &str,
+    policy: &ScopePolicy,
+) -> ConfinedRead {
+    let (norm_rel, candidate) = match resolve_confined_rel(canon_root, base_dir, rel_target) {
+        Ok(v) => v,
+        Err(detail) => return ConfinedRead::RejectedOutsideRoot { detail },
+    };
+
+    if policy.should_omit_file(&norm_rel, ScanOperation::SupplyChainManifests) {
+        return ConfinedRead::ExcludedByScope { rel_path: norm_rel };
+    }
+
+    match fs::symlink_metadata(&candidate) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            ConfinedRead::Missing { rel_path: norm_rel }
+        }
+        Err(e) => ConfinedRead::ReadError {
+            detail: format!("No se pudo inspeccionar {}: {}", candidate.display(), e),
+        },
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                match fs::canonicalize(&candidate) {
+                    Ok(canon_t) if canon_t.starts_with(canon_root) => {}
+                    Ok(_) => {
+                        return ConfinedRead::RejectedOutsideRoot {
+                            detail: format!(
+                                "rejected_outside_root: symlink '{}' apunta fuera de repo_root",
+                                norm_rel
+                            ),
+                        };
+                    }
+                    Err(e) => {
+                        return ConfinedRead::RejectedOutsideRoot {
+                            detail: format!(
+                                "rejected_outside_root: symlink inválido '{}': {}",
+                                norm_rel, e
+                            ),
+                        };
+                    }
+                }
+            }
+            let Ok(canon_t) = fs::canonicalize(&candidate) else {
+                return ConfinedRead::Missing { rel_path: norm_rel };
+            };
+            if !canon_t.starts_with(canon_root) {
+                return ConfinedRead::RejectedOutsideRoot {
+                    detail: format!(
+                        "rejected_outside_root: '{}' escapa de repo_root",
+                        norm_rel
+                    ),
+                };
+            }
+            if !canon_t.is_file() {
+                return ConfinedRead::Missing { rel_path: norm_rel };
+            }
+            match fs::read(&canon_t) {
+                Ok(bytes) => ConfinedRead::Ok {
+                    rel_path: norm_rel,
+                    bytes,
+                },
+                Err(e) => ConfinedRead::ReadError {
+                    detail: format!("No se pudo leer {}: {}", norm_rel, e),
+                },
+            }
+        }
+    }
+}
+
+fn resolve_local_cargo_lib_name(
+    canon_root: &Path,
+    base_dir: &Path,
+    rel_path: &str,
+    policy: &ScopePolicy,
+) -> Result<Option<String>, String> {
+    let (_norm_dir, sub_dir) = resolve_confined_rel(canon_root, base_dir, rel_path)?;
+    match read_confined_file(canon_root, &sub_dir, "Cargo.toml", policy) {
+        ConfinedRead::Ok { bytes, .. } => {
+            let content = String::from_utf8_lossy(&bytes);
+            Ok(parse_cargo_toml(&content, &sub_dir, rel_path, "", None, None)
+                .ok()
+                .and_then(|m| m.lib_name))
+        }
+        ConfinedRead::RejectedOutsideRoot { detail } => Err(detail),
+        ConfinedRead::ExcludedByScope { .. }
+        | ConfinedRead::Missing { .. }
+        | ConfinedRead::ReadError { .. } => Ok(None),
+    }
 }
 
 fn cargo_glob_matches(pattern: &str, rel_path: &str) -> bool {
@@ -572,26 +792,12 @@ fn is_workspace_excluded(rel: &str, excludes: &[String]) -> bool {
     })
 }
 
-fn normalize_lexical_path(p: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in p.components() {
-        match comp {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                if !out.pop() {
-                    out.push(comp);
-                }
-            }
-            _ => out.push(comp),
-        }
-    }
-    out
-}
-
 fn expand_cargo_workspace_members(
+    canon_root: &Path,
     unit_dir_abs: &Path,
     members: &[String],
     excludes: &[String],
+    policy: &ScopePolicy,
     notes: &mut Vec<String>,
     warnings_out: &mut Vec<String>,
 ) -> (Vec<PathBuf>, bool) {
@@ -604,14 +810,22 @@ fn expand_cargo_workspace_members(
     let mut discovered_dirs: Vec<(String, PathBuf)> = Vec::new();
     if has_glob {
         let walker = WalkDir::new(unit_dir_abs).follow_links(false).into_iter();
-        for entry_res in walker.filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
-            !(e.file_type().is_dir() && (name == "target" || name == ".git" || name == "node_modules"))
-        }) {
+        for entry_res in walker.filter_entry(|e| !policy.should_prune_dir(canon_root, e)) {
             match entry_res {
                 Ok(entry) if entry.file_type().is_file() && entry.file_name() == "Cargo.toml" => {
                     if let Some(parent) = entry.path().parent() {
                         if parent != unit_dir_abs {
+                            let rel_from_root = normalize_rel(canon_root, entry.path());
+                            if policy.should_omit_file(
+                                &rel_from_root,
+                                ScanOperation::SupplyChainManifests,
+                            ) {
+                                notes.push(format!(
+                                    "excluded_by_scope: miembro '{}' omitido por ScopePolicy",
+                                    normalize_rel(canon_root, parent)
+                                ));
+                                continue;
+                            }
                             let rel = parent
                                 .strip_prefix(unit_dir_abs)
                                 .unwrap_or(parent)
@@ -642,7 +856,28 @@ fn expand_cargo_workspace_members(
                 }
             }
         } else if !is_workspace_excluded(pat_clean, excludes) {
-            out.insert(normalize_lexical_path(&unit_dir_abs.join(pat)));
+            match resolve_confined_rel(canon_root, unit_dir_abs, pat) {
+                Ok((norm_dir, abs_dir)) => {
+                    let toml_rel = if norm_dir.is_empty() {
+                        "Cargo.toml".to_string()
+                    } else {
+                        format!("{}/Cargo.toml", norm_dir)
+                    };
+                    if policy.should_omit_file(&toml_rel, ScanOperation::SupplyChainManifests) {
+                        notes.push(format!(
+                            "excluded_by_scope: miembro '{}' omitido por ScopePolicy",
+                            norm_dir
+                        ));
+                    } else {
+                        out.insert(abs_dir);
+                    }
+                }
+                Err(msg) => {
+                    walk_failed = true;
+                    notes.push(msg.clone());
+                    warnings_out.push(msg);
+                }
+            }
         }
     }
 
@@ -650,50 +885,108 @@ fn expand_cargo_workspace_members(
 }
 
 fn process_rust_unit(
-    repo_root: &Path,
+    canon_root: &Path,
     unit_dir_abs: &Path,
     unit_dir_rel: &str,
+    policy: &ScopePolicy,
     imports: &CollectedImports,
     units_out: &mut Vec<ManifestUnitReport>,
     deps_out: &mut Vec<DependencyEntry>,
     warnings_out: &mut Vec<String>,
 ) {
-    let toml_path = unit_dir_abs.join("Cargo.toml");
-    let lock_path = unit_dir_abs.join("Cargo.lock");
-    let has_toml = toml_path.is_file();
-    let has_lock = lock_path.is_file();
-    if !has_toml && !has_lock {
-        return;
-    }
-
-    let toml_rel = normalize_rel(repo_root, &toml_path);
-    let lock_rel = normalize_rel(repo_root, &lock_path);
-
-    let toml_bytes = fs::read(&toml_path).unwrap_or_default();
-    let toml_sha = sha256_bytes(&toml_bytes);
     let mut notes = Vec::new();
     let mut parse_failed = false;
 
-    let mut manifest = if has_toml {
-        match parse_cargo_toml(
-            &String::from_utf8_lossy(&toml_bytes),
-            unit_dir_abs,
-            &toml_rel,
-            &toml_sha,
-            None,
-            None,
-        ) {
-            Ok(m) => m,
-            Err(e) => {
-                parse_failed = true;
-                notes.push(e.clone());
-                warnings_out.push(format!("{}: {}", toml_rel, e));
-                CargoManifestData::default()
+    let mut has_toml = false;
+    let mut toml_rel = normalize_rel(canon_root, &unit_dir_abs.join("Cargo.toml"));
+    let mut toml_sha = String::new();
+    let mut manifest = CargoManifestData::default();
+
+    match read_confined_file(canon_root, unit_dir_abs, "Cargo.toml", policy) {
+        ConfinedRead::Ok { rel_path, bytes } => {
+            has_toml = true;
+            toml_rel = rel_path;
+            toml_sha = sha256_bytes(&bytes);
+            match parse_cargo_toml(
+                &String::from_utf8_lossy(&bytes),
+                unit_dir_abs,
+                &toml_rel,
+                &toml_sha,
+                None,
+                None,
+            ) {
+                Ok(m) => manifest = m,
+                Err(e) => {
+                    parse_failed = true;
+                    notes.push(e.clone());
+                    warnings_out.push(format!("{}: {}", toml_rel, e));
+                }
             }
         }
-    } else {
-        CargoManifestData::default()
-    };
+        ConfinedRead::RejectedOutsideRoot { detail } => {
+            parse_failed = true;
+            notes.push(detail.clone());
+            warnings_out.push(detail);
+        }
+        ConfinedRead::ExcludedByScope { rel_path } => {
+            notes.push(format!(
+                "excluded_by_scope: '{}' omitido por ScopePolicy",
+                rel_path
+            ));
+        }
+        ConfinedRead::ReadError { detail, .. } => {
+            parse_failed = true;
+            notes.push(detail.clone());
+            warnings_out.push(detail);
+        }
+        ConfinedRead::Missing { .. } => {}
+    }
+
+    let mut has_lock = false;
+    let mut lock_rel = normalize_rel(canon_root, &unit_dir_abs.join("Cargo.lock"));
+    let mut lock_sha = String::new();
+    let mut lock_pkgs_opt: Option<Vec<CargoLockPkg>> = None;
+    let mut lockfiles_detected = Vec::new();
+
+    match read_confined_file(canon_root, unit_dir_abs, "Cargo.lock", policy) {
+        ConfinedRead::Ok { rel_path, bytes } => {
+            has_lock = true;
+            lock_rel = rel_path;
+            lock_sha = sha256_bytes(&bytes);
+            lockfiles_detected.push(lock_rel.clone());
+            match parse_cargo_lock(&String::from_utf8_lossy(&bytes)) {
+                Ok(pkgs) => {
+                    lock_pkgs_opt = Some(pkgs);
+                }
+                Err(e) => {
+                    parse_failed = true;
+                    notes.push(e.clone());
+                    warnings_out.push(format!("{}: {}", lock_rel, e));
+                }
+            }
+        }
+        ConfinedRead::RejectedOutsideRoot { detail } => {
+            parse_failed = true;
+            notes.push(detail.clone());
+            warnings_out.push(detail);
+        }
+        ConfinedRead::ExcludedByScope { rel_path } => {
+            notes.push(format!(
+                "excluded_by_scope: '{}' omitido por ScopePolicy",
+                rel_path
+            ));
+        }
+        ConfinedRead::ReadError { detail, .. } => {
+            parse_failed = true;
+            notes.push(detail.clone());
+            warnings_out.push(detail);
+        }
+        ConfinedRead::Missing { .. } => {}
+    }
+
+    if !has_toml && !has_lock && !parse_failed {
+        return;
+    }
 
     if manifest.has_target_deps {
         let msg = format!(
@@ -708,9 +1001,11 @@ fn process_rust_unit(
     // and discovering implicit internal path dependencies when this unit is a [workspace] root)
     let mut workspace_member_ids: HashSet<CargoPkgId> = HashSet::new();
     let (expanded_members, walk_failed) = expand_cargo_workspace_members(
+        canon_root,
         unit_dir_abs,
         &manifest.workspace_members,
         &manifest.workspace_excludes,
+        policy,
         &mut notes,
         warnings_out,
     );
@@ -718,7 +1013,7 @@ fn process_rust_unit(
         parse_failed = true;
     }
 
-    let unit_dir_norm = normalize_lexical_path(unit_dir_abs);
+    let unit_dir_norm = fs::canonicalize(unit_dir_abs).unwrap_or_else(|_| unit_dir_abs.to_path_buf());
     let mut member_queue: VecDeque<(PathBuf, bool)> = expanded_members
         .into_iter()
         .map(|d| (d, true))
@@ -730,15 +1025,26 @@ fn process_rust_unit(
         for specs in manifest.deps.values() {
             for spec in specs {
                 if let Some(lp) = &spec.local_path {
-                    let cand = normalize_lexical_path(&spec.base_dir.join(lp));
-                    if cand.starts_with(&unit_dir_norm) && cand != unit_dir_norm {
-                        let rel = cand
-                            .strip_prefix(&unit_dir_norm)
-                            .unwrap_or(&cand)
-                            .to_string_lossy()
-                            .replace('\\', "/");
-                        if !is_workspace_excluded(&rel, &manifest.workspace_excludes) {
-                            member_queue.push_back((cand, false));
+                    if let Ok((norm_dir, cand)) = resolve_confined_rel(canon_root, &spec.base_dir, lp) {
+                        if cand != unit_dir_norm {
+                            let rel = cand
+                                .strip_prefix(&unit_dir_norm)
+                                .unwrap_or(&cand)
+                                .to_string_lossy()
+                                .replace('\\', "/");
+                            let toml_rel_cand = if norm_dir.is_empty() {
+                                "Cargo.toml".to_string()
+                            } else {
+                                format!("{}/Cargo.toml", norm_dir)
+                            };
+                            if !is_workspace_excluded(&rel, &manifest.workspace_excludes)
+                                && !policy.should_omit_file(
+                                    &toml_rel_cand,
+                                    ScanOperation::SupplyChainManifests,
+                                )
+                            {
+                                member_queue.push_back((cand, false));
+                            }
                         }
                     }
                 }
@@ -747,17 +1053,36 @@ fn process_rust_unit(
     }
 
     while let Some((m_dir_raw, is_explicit)) = member_queue.pop_front() {
-        let m_dir = normalize_lexical_path(&m_dir_raw);
+        let m_dir = match fs::canonicalize(&m_dir_raw) {
+            Ok(c) if c.starts_with(canon_root) => c,
+            Ok(_) => {
+                parse_failed = true;
+                let msg = format!(
+                    "rejected_outside_root: miembro workspace '{}' apunta fuera de repo_root",
+                    m_dir_raw.display()
+                );
+                notes.push(msg.clone());
+                warnings_out.push(msg);
+                continue;
+            }
+            Err(_) => {
+                if is_explicit {
+                    parse_failed = true;
+                    let msg = format!(
+                        "No se pudo leer {}/Cargo.toml: directorio de miembro no encontrado",
+                        normalize_rel(canon_root, &m_dir_raw)
+                    );
+                    notes.push(msg.clone());
+                    warnings_out.push(msg);
+                }
+                continue;
+            }
+        };
         if !visited_member_dirs.insert(m_dir.clone()) {
             continue;
         }
-        let m_toml = m_dir.join("Cargo.toml");
-        if !is_explicit && !m_toml.is_file() {
-            continue;
-        }
-        let m_toml_rel = normalize_rel(repo_root, &m_toml);
-        match fs::read(&m_toml) {
-            Ok(m_bytes) => {
+        match read_confined_file(canon_root, &m_dir, "Cargo.toml", policy) {
+            ConfinedRead::Ok { rel_path: m_toml_rel, bytes: m_bytes } => {
                 let m_sha = sha256_bytes(&m_bytes);
                 let m_text = String::from_utf8_lossy(&m_bytes);
                 match parse_cargo_toml(
@@ -792,15 +1117,29 @@ fn process_rust_unit(
                             for specs in m_data.deps.values() {
                                 for spec in specs {
                                     if let Some(lp) = &spec.local_path {
-                                        let cand = normalize_lexical_path(&spec.base_dir.join(lp));
-                                        if cand.starts_with(&unit_dir_norm) && cand != unit_dir_norm {
-                                            let rel = cand
-                                                .strip_prefix(&unit_dir_norm)
-                                                .unwrap_or(&cand)
-                                                .to_string_lossy()
-                                                .replace('\\', "/");
-                                            if !is_workspace_excluded(&rel, &manifest.workspace_excludes) {
-                                                member_queue.push_back((cand, false));
+                                        if let Ok((norm_dir, cand)) =
+                                            resolve_confined_rel(canon_root, &spec.base_dir, lp)
+                                        {
+                                            if cand != unit_dir_norm {
+                                                let rel = cand
+                                                    .strip_prefix(&unit_dir_norm)
+                                                    .unwrap_or(&cand)
+                                                    .to_string_lossy()
+                                                    .replace('\\', "/");
+                                                let toml_rel_cand = if norm_dir.is_empty() {
+                                                    "Cargo.toml".to_string()
+                                                } else {
+                                                    format!("{}/Cargo.toml", norm_dir)
+                                                };
+                                                if !is_workspace_excluded(
+                                                    &rel,
+                                                    &manifest.workspace_excludes,
+                                                ) && !policy.should_omit_file(
+                                                    &toml_rel_cand,
+                                                    ScanOperation::SupplyChainManifests,
+                                                ) {
+                                                    member_queue.push_back((cand, false));
+                                                }
                                             }
                                         }
                                     }
@@ -819,11 +1158,31 @@ fn process_rust_unit(
                     }
                 }
             }
-            Err(e) => {
+            ConfinedRead::ExcludedByScope { rel_path } => {
+                notes.push(format!(
+                    "excluded_by_scope: '{}' omitido por ScopePolicy",
+                    rel_path
+                ));
+            }
+            ConfinedRead::RejectedOutsideRoot { detail } => {
                 parse_failed = true;
-                let msg = format!("No se pudo leer {}: {}", m_toml_rel, e);
-                notes.push(msg.clone());
-                warnings_out.push(msg);
+                notes.push(detail.clone());
+                warnings_out.push(detail);
+            }
+            ConfinedRead::Missing { rel_path } => {
+                if is_explicit {
+                    parse_failed = true;
+                    let msg = format!("No se pudo leer {}: archivo no encontrado", rel_path);
+                    notes.push(msg.clone());
+                    warnings_out.push(msg);
+                }
+            }
+            ConfinedRead::ReadError { detail, .. } => {
+                if is_explicit {
+                    parse_failed = true;
+                    notes.push(detail.clone());
+                    warnings_out.push(detail);
+                }
             }
         }
     }
@@ -838,29 +1197,25 @@ fn process_rust_unit(
         id.source.is_none() && workspace_member_ids.contains(id)
     };
 
-    let mut lockfiles_detected = Vec::new();
-    if has_lock {
-        lockfiles_detected.push(lock_rel.clone());
-    }
-
-    let mut lock_pkgs_opt: Option<Vec<CargoLockPkg>> = None;
-    if has_lock {
-        match fs::read(&lock_path) {
-            Ok(lock_bytes) => match parse_cargo_lock(&String::from_utf8_lossy(&lock_bytes)) {
-                Ok(pkgs) => {
-                    lock_pkgs_opt = Some(pkgs);
+    // Pre-resolve local `path` dependencies' [lib] name under canonical confinement & ScopePolicy
+    let mut local_lib_names: HashMap<(PathBuf, String), Option<String>> = HashMap::new();
+    for specs in manifest.deps.values() {
+        for spec in specs {
+            if let Some(lp) = &spec.local_path {
+                let key = (spec.base_dir.clone(), lp.clone());
+                if !local_lib_names.contains_key(&key) {
+                    match resolve_local_cargo_lib_name(canon_root, &spec.base_dir, lp, policy) {
+                        Ok(lib_opt) => {
+                            local_lib_names.insert(key, lib_opt);
+                        }
+                        Err(msg) => {
+                            parse_failed = true;
+                            notes.push(msg.clone());
+                            warnings_out.push(msg);
+                            local_lib_names.insert(key, None);
+                        }
+                    }
                 }
-                Err(e) => {
-                    parse_failed = true;
-                    notes.push(e.clone());
-                    warnings_out.push(format!("{}: {}", lock_rel, e));
-                }
-            },
-            Err(e) => {
-                parse_failed = true;
-                let msg = format!("No se pudo leer {}: {}", lock_rel, e);
-                notes.push(msg.clone());
-                warnings_out.push(msg);
             }
         }
     }
@@ -888,8 +1243,10 @@ fn process_rust_unit(
             for spec in specs {
                 let mut import_names = spec.import_names;
                 if let Some(lp) = &spec.local_path {
-                    if let Some(lib_name) = resolve_local_cargo_lib_name(&spec.base_dir, lp) {
-                        import_names.insert(lib_name);
+                    if let Some(Some(lib_name)) =
+                        local_lib_names.get(&(spec.base_dir.clone(), lp.clone()))
+                    {
+                        import_names.insert(lib_name.clone());
                     }
                 }
                 let mut sites = Vec::new();
@@ -936,9 +1293,6 @@ fn process_rust_unit(
         }
         return;
     };
-
-    let lock_bytes = fs::read(&lock_path).unwrap_or_default();
-    let lock_sha = sha256_bytes(&lock_bytes);
 
     let all_ids: Vec<CargoPkgId> = lock_pkgs.iter().map(|p| p.id.clone()).collect();
     let mut name_counts: HashMap<String, usize> = HashMap::new();
@@ -1061,8 +1415,10 @@ fn process_rust_unit(
             for spec in specs_to_emit {
                 let mut import_names = spec.import_names;
                 if let Some(lp) = &spec.local_path {
-                    if let Some(lib_name) = resolve_local_cargo_lib_name(&spec.base_dir, lp) {
-                        import_names.insert(lib_name);
+                    if let Some(Some(lib_name)) =
+                        local_lib_names.get(&(spec.base_dir.clone(), lp.clone()))
+                    {
+                        import_names.insert(lib_name.clone());
                     }
                 }
                 let mut sites = Vec::new();
@@ -1195,50 +1551,122 @@ fn collect_npm_v1_deps(
 }
 
 fn process_npm_unit(
-    repo_root: &Path,
+    canon_root: &Path,
     unit_dir_abs: &Path,
     unit_dir_rel: &str,
+    policy: &ScopePolicy,
     imports: &CollectedImports,
     units_out: &mut Vec<ManifestUnitReport>,
     deps_out: &mut Vec<DependencyEntry>,
     warnings_out: &mut Vec<String>,
 ) {
-    let pkg_json_path = unit_dir_abs.join("package.json");
-    let pkg_lock_path = unit_dir_abs.join("package-lock.json");
-    let yarn_lock_path = unit_dir_abs.join("yarn.lock");
-    let pnpm_lock_path = unit_dir_abs.join("pnpm-lock.yaml");
+    let mut notes = Vec::new();
+    let mut confinement_or_read_err = false;
 
-    let has_pkg = pkg_json_path.is_file();
-    let has_pkg_lock = pkg_lock_path.is_file();
-    let has_yarn = yarn_lock_path.is_file();
-    let has_pnpm = pnpm_lock_path.is_file();
+    let mut has_pkg = false;
+    let mut pkg_rel = normalize_rel(canon_root, &unit_dir_abs.join("package.json"));
+    let mut pkg_bytes = Vec::new();
+    let mut pkg_parse_err = false;
 
-    if !has_pkg && !has_pkg_lock && !has_yarn && !has_pnpm {
+    match read_confined_file(canon_root, unit_dir_abs, "package.json", policy) {
+        ConfinedRead::Ok { rel_path, bytes } => {
+            has_pkg = true;
+            pkg_rel = rel_path;
+            pkg_bytes = bytes;
+        }
+        ConfinedRead::RejectedOutsideRoot { detail } => {
+            confinement_or_read_err = true;
+            notes.push(detail.clone());
+            warnings_out.push(detail);
+        }
+        ConfinedRead::ExcludedByScope { rel_path } => {
+            notes.push(format!(
+                "excluded_by_scope: '{}' omitido por ScopePolicy",
+                rel_path
+            ));
+        }
+        ConfinedRead::ReadError { detail, .. } => {
+            pkg_parse_err = true;
+            notes.push(detail.clone());
+            warnings_out.push(detail);
+        }
+        ConfinedRead::Missing { .. } => {}
+    }
+
+    let mut has_pkg_lock = false;
+    let mut lock_rel = normalize_rel(canon_root, &unit_dir_abs.join("package-lock.json"));
+    let mut lock_bytes = Vec::new();
+    let mut lock_parse_err = false;
+
+    match read_confined_file(canon_root, unit_dir_abs, "package-lock.json", policy) {
+        ConfinedRead::Ok { rel_path, bytes } => {
+            has_pkg_lock = true;
+            lock_rel = rel_path;
+            lock_bytes = bytes;
+        }
+        ConfinedRead::RejectedOutsideRoot { detail } => {
+            confinement_or_read_err = true;
+            notes.push(detail.clone());
+            warnings_out.push(detail);
+        }
+        ConfinedRead::ExcludedByScope { rel_path } => {
+            notes.push(format!(
+                "excluded_by_scope: '{}' omitido por ScopePolicy",
+                rel_path
+            ));
+        }
+        ConfinedRead::ReadError { detail, .. } => {
+            lock_parse_err = true;
+            notes.push(detail.clone());
+            warnings_out.push(detail);
+        }
+        ConfinedRead::Missing { .. } => {}
+    }
+
+    let mut check_other_npm_lock = |fname: &str| -> Option<String> {
+        match resolve_confined_rel(canon_root, unit_dir_abs, fname) {
+            Ok((rel, cand)) => {
+                if !policy.should_omit_file(&rel, ScanOperation::SupplyChainManifests)
+                    && cand.is_file()
+                {
+                    Some(rel)
+                } else {
+                    None
+                }
+            }
+            Err(detail) => {
+                confinement_or_read_err = true;
+                notes.push(detail.clone());
+                warnings_out.push(detail);
+                None
+            }
+        }
+    };
+    let yarn_rel = check_other_npm_lock("yarn.lock");
+    let pnpm_rel = check_other_npm_lock("pnpm-lock.yaml");
+    let has_yarn = yarn_rel.is_some();
+    let has_pnpm = pnpm_rel.is_some();
+
+    if !has_pkg && !has_pkg_lock && !has_yarn && !has_pnpm && !confinement_or_read_err {
         return;
     }
 
     let mut lockfiles_detected = Vec::new();
     let mut unsupported_lockfiles = Vec::new();
     if has_pkg_lock {
-        lockfiles_detected.push(normalize_rel(repo_root, &pkg_lock_path));
+        lockfiles_detected.push(lock_rel.clone());
     }
-    if has_yarn {
-        let r = normalize_rel(repo_root, &yarn_lock_path);
+    if let Some(r) = yarn_rel {
         lockfiles_detected.push(r.clone());
         unsupported_lockfiles.push(r);
     }
-    if has_pnpm {
-        let r = normalize_rel(repo_root, &pnpm_lock_path);
+    if let Some(r) = pnpm_rel {
         lockfiles_detected.push(r.clone());
         unsupported_lockfiles.push(r);
     }
 
-    let mut notes = Vec::new();
-    let pkg_rel = normalize_rel(repo_root, &pkg_json_path);
-    let pkg_bytes = fs::read(&pkg_json_path).unwrap_or_default();
     let pkg_sha = sha256_bytes(&pkg_bytes);
     let pkg_text = String::from_utf8_lossy(&pkg_bytes);
-    let mut pkg_parse_err = false;
     let pkg_val: Value = if has_pkg {
         match serde_json::from_slice(&pkg_bytes) {
             Ok(v) => v,
@@ -1271,17 +1699,10 @@ fn process_npm_unit(
         }
     }
 
-    let lock_rel = normalize_rel(repo_root, &pkg_lock_path);
-    let lock_bytes = if has_pkg_lock {
-        fs::read(&pkg_lock_path).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
     let lock_sha = sha256_bytes(&lock_bytes);
     let lock_text = String::from_utf8_lossy(&lock_bytes);
 
     let mut lock_nodes: Vec<NpmLockNode> = Vec::new();
-    let mut lock_parse_err = false;
     let mut lock_version_unsupported = false;
 
     if has_pkg_lock {
@@ -1354,7 +1775,7 @@ fn process_npm_unit(
         "ambiguous_multiple_lockfiles".to_string()
     } else if lock_version_unsupported || (!has_pkg_lock && (has_yarn || has_pnpm)) {
         "unsupported_lockfile_format".to_string()
-    } else if lock_parse_err || pkg_parse_err {
+    } else if confinement_or_read_err || lock_parse_err || pkg_parse_err {
         "partial_manifest_only".to_string()
     } else if has_pkg_lock {
         "pinned_in_lockfile".to_string()
@@ -1451,31 +1872,54 @@ fn process_npm_unit(
 }
 
 fn process_go_unit(
-    repo_root: &Path,
+    canon_root: &Path,
     unit_dir_abs: &Path,
     unit_dir_rel: &str,
     has_go_work: bool,
+    policy: &ScopePolicy,
     imports: &CollectedImports,
     units_out: &mut Vec<ManifestUnitReport>,
     deps_out: &mut Vec<DependencyEntry>,
+    warnings_out: &mut Vec<String>,
 ) {
-    let mod_path = unit_dir_abs.join("go.mod");
-    let sum_path = unit_dir_abs.join("go.sum");
-    if !mod_path.is_file() {
+    let mut notes = vec![
+        "Go v1: go.mod + go.sum se clasifican como partial_manifest_only con resolved_version=null sin ejecutar `go`.".to_string(),
+    ];
+    let mut has_mod = false;
+    let mut mod_rel = normalize_rel(canon_root, &unit_dir_abs.join("go.mod"));
+    let mut mod_bytes = Vec::new();
+    let mut confinement_or_read_err = false;
+
+    match read_confined_file(canon_root, unit_dir_abs, "go.mod", policy) {
+        ConfinedRead::Ok { rel_path, bytes } => {
+            has_mod = true;
+            mod_rel = rel_path;
+            mod_bytes = bytes;
+        }
+        ConfinedRead::RejectedOutsideRoot { detail } => {
+            confinement_or_read_err = true;
+            notes.push(detail.clone());
+            warnings_out.push(detail);
+        }
+        ConfinedRead::ExcludedByScope { .. } | ConfinedRead::Missing { .. } => {}
+        ConfinedRead::ReadError { detail, .. } => {
+            confinement_or_read_err = true;
+            notes.push(detail.clone());
+            warnings_out.push(detail);
+        }
+    }
+
+    if !has_mod && !confinement_or_read_err {
         return;
     }
 
-    let mod_rel = normalize_rel(repo_root, &mod_path);
-    let sum_rel = normalize_rel(repo_root, &sum_path);
-    let has_sum = sum_path.is_file();
-
-    let mod_bytes = fs::read(&mod_path).unwrap_or_default();
-    let mod_sha = sha256_bytes(&mod_bytes);
-    let mod_text = String::from_utf8_lossy(&mod_bytes);
-
+    let sum_rel = normalize_rel(canon_root, &unit_dir_abs.join("go.sum"));
+    let mut has_sum = false;
     let mut sum_checksums: HashMap<(String, String), Vec<ChecksumDetail>> = HashMap::new();
-    if has_sum {
-        if let Ok(sum_text) = fs::read_to_string(&sum_path) {
+    match read_confined_file(canon_root, unit_dir_abs, "go.sum", policy) {
+        ConfinedRead::Ok { bytes, .. } => {
+            has_sum = true;
+            let sum_text = String::from_utf8_lossy(&bytes);
             for line in sum_text.lines() {
                 let parts: Vec<&str> = line.split_whitespace().collect();
                 if parts.len() >= 3 {
@@ -1497,7 +1941,25 @@ fn process_go_unit(
                 }
             }
         }
+        ConfinedRead::RejectedOutsideRoot { detail } => {
+            notes.push(detail.clone());
+            warnings_out.push(detail);
+        }
+        ConfinedRead::ExcludedByScope { rel_path } => {
+            notes.push(format!(
+                "excluded_by_scope: '{}' omitido por ScopePolicy",
+                rel_path
+            ));
+        }
+        ConfinedRead::ReadError { detail, .. } => {
+            notes.push(detail.clone());
+            warnings_out.push(detail);
+        }
+        ConfinedRead::Missing { .. } => {}
     }
+
+    let mod_sha = sha256_bytes(&mod_bytes);
+    let mod_text = String::from_utf8_lossy(&mod_bytes);
 
     let mut requires: Vec<(String, String, bool, usize)> = Vec::new();
     let mut excludes: Vec<String> = Vec::new();
@@ -1574,9 +2036,6 @@ fn process_go_unit(
         "manifest_only_unpinned".to_string()
     };
 
-    let mut notes = vec![
-        "Go v1: go.mod + go.sum se clasifican como partial_manifest_only con resolved_version=null sin ejecutar `go`.".to_string(),
-    ];
     for ex in &excludes {
         notes.push(ex.clone());
     }
@@ -1731,26 +2190,35 @@ pub fn compute_dependency_inventory_with_profile(
     repo_root: &Path,
     profile: Option<&ProjectProfile>,
 ) -> (DependencyInventoryReport, Vec<String>) {
+    let canon_root = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
     let policy = profile
         .map(ScopePolicy::from_profile)
         .unwrap_or_else(ScopePolicy::default_policy);
-    let imports = collect_source_imports(repo_root, &policy);
+    let imports = collect_source_imports(&canon_root, &policy);
     let mut warnings: Vec<String> = imports.walk_warnings.iter().cloned().collect();
 
     let mut unit_dirs: BTreeSet<PathBuf> = BTreeSet::new();
-    let go_work_path = repo_root.join("go.work");
-    let has_go_work = go_work_path.is_file();
+    let has_go_work = match resolve_confined_rel(&canon_root, &canon_root, "go.work") {
+        Ok((rel, cand)) => {
+            !policy.should_omit_file(&rel, ScanOperation::SupplyChainManifests) && cand.is_file()
+        }
+        Err(detail) => {
+            warnings.push(detail);
+            false
+        }
+    };
 
-    for res in WalkDir::new(repo_root)
+    for res in WalkDir::new(&canon_root)
+        .follow_links(false)
         .into_iter()
-        .filter_entry(|e| !policy.should_prune_dir(repo_root, e))
+        .filter_entry(|e| !policy.should_prune_dir(&canon_root, e))
     {
         let entry = match res {
             Ok(e) => e,
             Err(err) => {
                 let p = err
                     .path()
-                    .map(|p| normalize_rel(repo_root, p))
+                    .map(|p| normalize_rel(&canon_root, p))
                     .unwrap_or_else(|| "<unknown>".to_string());
                 let msg = format!("Error de recorrido en '{}': {}", p, err);
                 if !warnings.contains(&msg) {
@@ -1759,10 +2227,10 @@ pub fn compute_dependency_inventory_with_profile(
                 continue;
             }
         };
-        if !entry.file_type().is_file() {
+        if !(entry.file_type().is_file() || entry.file_type().is_symlink()) {
             continue;
         }
-        let rel = normalize_rel(repo_root, entry.path());
+        let rel = normalize_rel(&canon_root, entry.path());
         if policy.should_omit_file(&rel, ScanOperation::SupplyChainManifests) {
             continue;
         }
@@ -1786,24 +2254,35 @@ pub fn compute_dependency_inventory_with_profile(
 
     let mut manifest_units = Vec::new();
     let mut dependencies = Vec::new();
+    let root_has_cargo_lock = matches!(
+        read_confined_file(&canon_root, &canon_root, "Cargo.lock", &policy),
+        ConfinedRead::Ok { .. }
+    );
 
     for dir_abs in unit_dirs {
-        let dir_rel = if dir_abs == repo_root {
+        let dir_rel = if dir_abs == canon_root {
             ".".to_string()
         } else {
-            normalize_rel(repo_root, &dir_abs)
+            normalize_rel(&canon_root, &dir_abs)
         };
 
-        let is_local_subcrate = dir_abs != repo_root
-            && repo_root.join("Cargo.lock").is_file()
-            && !dir_abs.join("Cargo.lock").is_file()
-            && dir_abs.join("Cargo.toml").is_file();
+        let is_local_subcrate = dir_abs != canon_root
+            && root_has_cargo_lock
+            && matches!(
+                read_confined_file(&canon_root, &dir_abs, "Cargo.lock", &policy),
+                ConfinedRead::Missing { .. }
+            )
+            && matches!(
+                read_confined_file(&canon_root, &dir_abs, "Cargo.toml", &policy),
+                ConfinedRead::Ok { .. }
+            );
 
         if !is_local_subcrate {
             process_rust_unit(
-                repo_root,
+                &canon_root,
                 &dir_abs,
                 &dir_rel,
+                &policy,
                 &imports,
                 &mut manifest_units,
                 &mut dependencies,
@@ -1811,22 +2290,25 @@ pub fn compute_dependency_inventory_with_profile(
             );
         }
         process_npm_unit(
-            repo_root,
+            &canon_root,
             &dir_abs,
             &dir_rel,
+            &policy,
             &imports,
             &mut manifest_units,
             &mut dependencies,
             &mut warnings,
         );
         process_go_unit(
-            repo_root,
+            &canon_root,
             &dir_abs,
             &dir_rel,
             has_go_work,
+            &policy,
             &imports,
             &mut manifest_units,
             &mut dependencies,
+            &mut warnings,
         );
     }
 
