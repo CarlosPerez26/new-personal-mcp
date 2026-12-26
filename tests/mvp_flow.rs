@@ -12674,3 +12674,79 @@ fn r5_red_3_requirements_txt_only_reports_partial_manifest_only() {
     assert!(deps.iter().any(|d| d["name"] == "fastapi" && d["resolved_version"].is_null()));
     assert!(deps.iter().any(|d| d["name"] == "uvicorn"));
 }
+
+#[test]
+fn r5_red_4_pyproject_deduplicates_pep503_and_reads_poetry_groups() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    fs::write(
+        repo.join("pyproject.toml"),
+        r#"[project]
+name = "py-groups"
+dependencies = [
+  "my-pkg>=1.0",
+  "requests>=2.31; python_version >= '3.10'"
+]
+
+[project.optional-dependencies]
+extra = [
+  "My_Pkg>=1.0",
+  "orjson>=3.9"
+]
+
+[tool.poetry.group.dev.dependencies]
+pytest = "^8.0"
+Requests = "^2.31"
+"#,
+    )
+    .unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    assert!(dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap().ok);
+    let inv = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+    assert!(inv.ok);
+    let deps = inv.data["dependencies"].as_array().unwrap();
+
+    // PEP 503 deduplication: my-pkg / My_Pkg and requests / Requests must appear once each.
+    let my_pkg_count = deps
+        .iter()
+        .filter(|d| d["name"].as_str().unwrap_or("").to_ascii_lowercase().replace('_', "-") == "my-pkg")
+        .count();
+    let req_count = deps
+        .iter()
+        .filter(|d| d["name"].as_str().unwrap_or("").eq_ignore_ascii_case("requests"))
+        .count();
+    assert_eq!(my_pkg_count, 1, "my-pkg/My_Pkg must be deduplicated across sections: {:?}", deps);
+    assert_eq!(req_count, 1, "requests/Requests must be deduplicated across sections: {:?}", deps);
+
+    assert!(deps.iter().any(|d| d["name"] == "orjson" && d["dependency_kind"] == "optional"));
+    assert!(deps.iter().any(|d| d["name"] == "pytest" && d["dependency_kind"] == "dev"));
+}
+
+#[test]
+fn r5_red_5_requirements_follows_confined_includes_and_pep508_variants() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("reqs")).unwrap();
+    fs::write(
+        repo.join("requirements.txt"),
+        "-r reqs/base.txt\n# comment\nmy-lib @ https://example.com/my_lib-1.0.tar.gz ; python_version >= '3.9'\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("reqs/base.txt"),
+        "-c constraints.txt\nhttpx>=0.27 \\\n  ; python_version >= '3.10'\n",
+    )
+    .unwrap();
+    fs::write(repo.join("reqs/constraints.txt"), "anyio==4.4.0\n").unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    assert!(dispatch_tool("profile_init", &json!({ "repo_path": repo_str })).unwrap().ok);
+    let inv = dispatch_tool("dependency_inventory", &json!({ "repo_path": repo_str })).unwrap();
+    assert!(inv.ok);
+    assert_eq!(inv.data["lockfile_inventory_status"], "partial_manifest_only");
+    let deps = inv.data["dependencies"].as_array().unwrap();
+    assert!(deps.iter().any(|d| d["name"] == "my-lib"), "PEP 508 URL '@' dep missing: {:?}", deps);
+    assert!(deps.iter().any(|d| d["name"] == "httpx"), "included -r dep missing: {:?}", deps);
+    assert!(deps.iter().any(|d| d["name"] == "anyio"), "included -c dep missing: {:?}", deps);
+}

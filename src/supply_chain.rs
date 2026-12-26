@@ -2180,13 +2180,30 @@ fn aggregate_repo_status(units: &[ManifestUnitReport]) -> String {
 }
 
 
+fn canonical_pep503_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut prev_dash = false;
+    for ch in name.chars() {
+        if matches!(ch, '-' | '_' | '.') {
+            if !prev_dash {
+                out.push('-');
+                prev_dash = true;
+            }
+        } else {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        }
+    }
+    out
+}
+
 fn parse_pep508_name_and_req(raw: &str) -> Option<(String, String)> {
     let trimmed = raw.split('#').next().unwrap_or("").trim();
     if trimmed.is_empty() {
         return None;
     }
     let name_part = trimmed
-        .split(['[', '=', '<', '>', '!', '~', ';', ' ', '\t'])
+        .split(['[', '=', '<', '>', '!', '~', ';', '@', ' ', '\t'])
         .next()
         .unwrap_or("")
         .trim();
@@ -2205,6 +2222,167 @@ fn find_substring_line(text: &str, needle: &str) -> usize {
     1
 }
 
+struct PyDirectDep {
+    name: String,
+    req: String,
+    kind: String,
+    source_file: String,
+    line: usize,
+    file_sha: String,
+}
+
+fn push_py_dep_dedup(
+    out: &mut Vec<PyDirectDep>,
+    seen_canon: &mut HashSet<String>,
+    dep: PyDirectDep,
+) {
+    let canon = canonical_pep503_name(&dep.name);
+    if seen_canon.insert(canon) {
+        out.push(dep);
+    }
+}
+
+fn parse_req_include_target(code: &str) -> Option<&str> {
+    for prefix in ["-r ", "--requirement ", "-c ", "--constraint "] {
+        if let Some(rest) = code.strip_prefix(prefix) {
+            let target = rest.trim();
+            if !target.is_empty() {
+                return Some(target);
+            }
+        }
+    }
+    for prefix in ["--requirement=", "--constraint=", "-r", "-c"] {
+        if let Some(rest) = code.strip_prefix(prefix) {
+            let target = rest.trim();
+            if !target.is_empty() && !target.starts_with('-') {
+                return Some(target);
+            }
+        }
+    }
+    None
+}
+
+fn join_continued_lines(text: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut acc = String::new();
+    let mut start_line = 0usize;
+    for (idx, raw) in text.lines().enumerate() {
+        let lno = idx + 1;
+        let code = raw.split('#').next().unwrap_or("").trim_end();
+        if let Some(stripped) = code.strip_suffix('\\') {
+            if acc.is_empty() {
+                start_line = lno;
+            }
+            acc.push_str(stripped.trim());
+            acc.push(' ');
+        } else if !acc.is_empty() {
+            acc.push_str(code.trim());
+            out.push((start_line, std::mem::take(&mut acc)));
+        } else {
+            out.push((lno, code.trim().to_string()));
+        }
+    }
+    if !acc.is_empty() {
+        out.push((start_line, acc.trim().to_string()));
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_requirements_recursive(
+    canon_root: &Path,
+    base_dir: &Path,
+    rel_name: &str,
+    policy: &ScopePolicy,
+    visited: &mut HashSet<PathBuf>,
+    direct_deps: &mut Vec<PyDirectDep>,
+    seen_canon: &mut HashSet<String>,
+    notes: &mut Vec<String>,
+    warnings_out: &mut Vec<String>,
+    confinement_or_read_err: &mut bool,
+    manifest_file: &mut Option<String>,
+    has_req_txt: &mut bool,
+) {
+    let req_read = read_confined_file(canon_root, base_dir, rel_name, policy);
+    match req_read {
+        ConfinedRead::Ok { rel_path, bytes } => {
+            let abs_key = canon_root.join(&rel_path);
+            if !visited.insert(abs_key.clone()) {
+                return;
+            }
+            *has_req_txt = true;
+            if manifest_file.is_none() {
+                *manifest_file = Some(rel_path.clone());
+            }
+            let fsha = sha256_bytes(&bytes);
+            let text = String::from_utf8_lossy(&bytes);
+            let current_dir = abs_key.parent().unwrap_or(base_dir);
+            for (lno, code) in join_continued_lines(&text) {
+                let code = code.trim();
+                if code.is_empty() {
+                    continue;
+                }
+                if let Some(inc) = parse_req_include_target(code) {
+                    parse_requirements_recursive(
+                        canon_root,
+                        current_dir,
+                        inc,
+                        policy,
+                        visited,
+                        direct_deps,
+                        seen_canon,
+                        notes,
+                        warnings_out,
+                        confinement_or_read_err,
+                        manifest_file,
+                        has_req_txt,
+                    );
+                    continue;
+                }
+                if code.starts_with('-') {
+                    notes.push(format!(
+                        "{}:{} opción '{}' omitida en inventario offline.",
+                        rel_path, lno, code
+                    ));
+                    continue;
+                }
+                if let Some((name, req)) = parse_pep508_name_and_req(code) {
+                    push_py_dep_dedup(
+                        direct_deps,
+                        seen_canon,
+                        PyDirectDep {
+                            name,
+                            req,
+                            kind: "direct".to_string(),
+                            source_file: rel_path.clone(),
+                            line: lno,
+                            file_sha: fsha.clone(),
+                        },
+                    );
+                }
+            }
+            notes.push(format!(
+                "{} tratado como manifiesto parcial (partial_manifest_only), nunca como lockfile completo.",
+                rel_path
+            ));
+        }
+        ConfinedRead::RejectedOutsideRoot { detail } => {
+            *confinement_or_read_err = true;
+            notes.push(detail.clone());
+            warnings_out.push(detail);
+        }
+        ConfinedRead::ExcludedByScope { rel_path } => {
+            notes.push(format!("excluded_by_scope: '{}' omitido por ScopePolicy", rel_path));
+        }
+        ConfinedRead::ReadError { detail, .. } => {
+            *confinement_or_read_err = true;
+            notes.push(detail.clone());
+            warnings_out.push(detail);
+        }
+        ConfinedRead::Missing { .. } => {}
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_python_unit(
     canon_root: &Path,
@@ -2218,9 +2396,9 @@ fn process_python_unit(
     let pyproj_read = read_confined_file(canon_root, dir_abs, "pyproject.toml", policy);
     let poetry_read = read_confined_file(canon_root, dir_abs, "poetry.lock", policy);
     let uv_read = read_confined_file(canon_root, dir_abs, "uv.lock", policy);
-    let req_read = read_confined_file(canon_root, dir_abs, "requirements.txt", policy);
+    let req_probe = read_confined_file(canon_root, dir_abs, "requirements.txt", policy);
 
-    let any_present = [&pyproj_read, &poetry_read, &uv_read, &req_read]
+    let any_present = [&pyproj_read, &poetry_read, &uv_read, &req_probe]
         .iter()
         .any(|r| !matches!(r, ConfinedRead::Missing { .. }));
     if !any_present {
@@ -2232,10 +2410,7 @@ fn process_python_unit(
     let mut unsupported_lockfiles = Vec::new();
     let mut confinement_or_read_err = false;
 
-    for (fname, r) in [
-        ("poetry.lock", &poetry_read),
-        ("uv.lock", &uv_read),
-    ] {
+    for (_fname, r) in [("poetry.lock", &poetry_read), ("uv.lock", &uv_read)] {
         match r {
             ConfinedRead::Ok { rel_path, .. } => {
                 lockfiles_detected.push(rel_path.clone());
@@ -2254,15 +2429,14 @@ fn process_python_unit(
                 notes.push(detail.clone());
                 warnings_out.push(detail.clone());
             }
-            ConfinedRead::Missing { .. } => {
-                let _ = fname;
-            }
+            ConfinedRead::Missing { .. } => {}
         }
     }
 
     let mut manifest_file: Option<String> = None;
     let mut pyproject_parse_err = false;
-    let mut direct_deps: Vec<(String, String, String, usize, String)> = Vec::new(); // (name, req, source_file, line, file_sha)
+    let mut direct_deps: Vec<PyDirectDep> = Vec::new();
+    let mut seen_canon: HashSet<String> = HashSet::new();
 
     match pyproj_read {
         ConfinedRead::Ok { rel_path, bytes } => {
@@ -2280,36 +2454,27 @@ fn process_python_unit(
                             if let Some(raw) = item.as_str() {
                                 if let Some((name, req)) = parse_pep508_name_and_req(raw) {
                                     let ln = find_substring_line(&text, raw);
-                                    direct_deps.push((name, req, rel_path.clone(), ln, fsha.clone()));
+                                    push_py_dep_dedup(
+                                        &mut direct_deps,
+                                        &mut seen_canon,
+                                        PyDirectDep {
+                                            name,
+                                            req,
+                                            kind: "direct".to_string(),
+                                            source_file: rel_path.clone(),
+                                            line: ln,
+                                            file_sha: fsha.clone(),
+                                        },
+                                    );
                                 }
                             }
                         }
                     }
-                    if let Some(opt_tbl) = doc
-                        .get("project")
-                        .and_then(|p| p.get("optional-dependencies"))
-                        .and_then(|d| d.as_table())
-                    {
-                        for (_grp, arr_val) in opt_tbl {
-                            if let Some(arr) = arr_val.as_array() {
-                                for item in arr {
-                                    if let Some(raw) = item.as_str() {
-                                        if let Some((name, req)) = parse_pep508_name_and_req(raw) {
-                                            let ln = find_substring_line(&text, raw);
-                                            direct_deps.push((name, req, rel_path.clone(), ln, fsha.clone()));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if let Some(poetry_deps) = doc
-                        .get("tool")
-                        .and_then(|t| t.get("poetry"))
-                        .and_then(|p| p.get("dependencies"))
-                        .and_then(|d| d.as_table())
-                    {
-                        for (k, v) in poetry_deps {
+                    let extract_poetry_tbl = |tbl: &toml::map::Map<String, toml::Value>,
+                                              kind: &str,
+                                              out: &mut Vec<PyDirectDep>,
+                                              seen: &mut HashSet<String>| {
+                        for (k, v) in tbl {
                             if k.eq_ignore_ascii_case("python") {
                                 continue;
                             }
@@ -2324,7 +2489,82 @@ fn process_python_unit(
                                 })
                                 .unwrap_or_else(|| "*".to_string());
                             let ln = find_key_line(&text, k);
-                            direct_deps.push((k.clone(), req, rel_path.clone(), ln, fsha.clone()));
+                            push_py_dep_dedup(
+                                out,
+                                seen,
+                                PyDirectDep {
+                                    name: k.clone(),
+                                    req,
+                                    kind: kind.to_string(),
+                                    source_file: rel_path.clone(),
+                                    line: ln,
+                                    file_sha: fsha.clone(),
+                                },
+                            );
+                        }
+                    };
+                    if let Some(poetry_deps) = doc
+                        .get("tool")
+                        .and_then(|t| t.get("poetry"))
+                        .and_then(|p| p.get("dependencies"))
+                        .and_then(|d| d.as_table())
+                    {
+                        extract_poetry_tbl(poetry_deps, "direct", &mut direct_deps, &mut seen_canon);
+                    }
+                    if let Some(opt_tbl) = doc
+                        .get("project")
+                        .and_then(|p| p.get("optional-dependencies"))
+                        .and_then(|d| d.as_table())
+                    {
+                        for (_grp, arr_val) in opt_tbl {
+                            if let Some(arr) = arr_val.as_array() {
+                                for item in arr {
+                                    if let Some(raw) = item.as_str() {
+                                        if let Some((name, req)) = parse_pep508_name_and_req(raw) {
+                                            let ln = find_substring_line(&text, raw);
+                                            push_py_dep_dedup(
+                                                &mut direct_deps,
+                                                &mut seen_canon,
+                                                PyDirectDep {
+                                                    name,
+                                                    req,
+                                                    kind: "optional".to_string(),
+                                                    source_file: rel_path.clone(),
+                                                    line: ln,
+                                                    file_sha: fsha.clone(),
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(poetry_dev) = doc
+                        .get("tool")
+                        .and_then(|t| t.get("poetry"))
+                        .and_then(|p| p.get("dev-dependencies"))
+                        .and_then(|d| d.as_table())
+                    {
+                        extract_poetry_tbl(poetry_dev, "dev", &mut direct_deps, &mut seen_canon);
+                    }
+                    if let Some(groups) = doc
+                        .get("tool")
+                        .and_then(|t| t.get("poetry"))
+                        .and_then(|p| p.get("group"))
+                        .and_then(|g| g.as_table())
+                    {
+                        for (grp_name, grp_val) in groups {
+                            if let Some(gdeps) = grp_val.get("dependencies").and_then(|d| d.as_table()) {
+                                let kind = if grp_name.eq_ignore_ascii_case("dev")
+                                    || grp_name.eq_ignore_ascii_case("test")
+                                {
+                                    "dev"
+                                } else {
+                                    "optional"
+                                };
+                                extract_poetry_tbl(gdeps, kind, &mut direct_deps, &mut seen_canon);
+                            }
                         }
                     }
                 }
@@ -2353,45 +2593,21 @@ fn process_python_unit(
     }
 
     let mut has_req_txt = false;
-    match req_read {
-        ConfinedRead::Ok { rel_path, bytes } => {
-            has_req_txt = true;
-            if manifest_file.is_none() {
-                manifest_file = Some(rel_path.clone());
-            }
-            let fsha = sha256_bytes(&bytes);
-            let text = String::from_utf8_lossy(&bytes);
-            for (idx, line) in text.lines().enumerate() {
-                let code = line.split('#').next().unwrap_or("").trim();
-                if code.is_empty() || code.starts_with('-') {
-                    continue;
-                }
-                if let Some((name, req)) = parse_pep508_name_and_req(code) {
-                    if !direct_deps.iter().any(|(n, _, _, _, _)| n.eq_ignore_ascii_case(&name)) {
-                        direct_deps.push((name, req, rel_path.clone(), idx + 1, fsha.clone()));
-                    }
-                }
-            }
-            notes.push(format!(
-                "{} tratado como manifiesto parcial (partial_manifest_only), nunca como lockfile completo.",
-                rel_path
-            ));
-        }
-        ConfinedRead::RejectedOutsideRoot { detail } => {
-            confinement_or_read_err = true;
-            notes.push(detail.clone());
-            warnings_out.push(detail);
-        }
-        ConfinedRead::ExcludedByScope { rel_path } => {
-            notes.push(format!("excluded_by_scope: '{}' omitido por ScopePolicy", rel_path));
-        }
-        ConfinedRead::ReadError { detail, .. } => {
-            confinement_or_read_err = true;
-            notes.push(detail.clone());
-            warnings_out.push(detail);
-        }
-        ConfinedRead::Missing { .. } => {}
-    }
+    let mut visited_reqs: HashSet<PathBuf> = HashSet::new();
+    parse_requirements_recursive(
+        canon_root,
+        dir_abs,
+        "requirements.txt",
+        policy,
+        &mut visited_reqs,
+        &mut direct_deps,
+        &mut seen_canon,
+        &mut notes,
+        warnings_out,
+        &mut confinement_or_read_err,
+        &mut manifest_file,
+        &mut has_req_txt,
+    );
 
     if manifest_file.is_none() && lockfiles_detected.is_empty() && !confinement_or_read_err {
         return;
@@ -2417,23 +2633,23 @@ fn process_python_unit(
 
     notes.push("Python (.py) no cuenta con adaptador Tree-sitter; usage_reachability_status se mantiene en 'unknown'.".to_string());
 
-    for (name, req, src_file, ln, fsha) in direct_deps {
+    for dep in direct_deps {
         dependencies.push(DependencyEntry {
             ecosystem: "PyPI".to_string(),
-            name,
-            declared_requirement: Some(req),
+            name: dep.name,
+            declared_requirement: Some(dep.req),
             checksum_observed: None,
             checksum_details: Vec::new(),
             resolved_version: None,
             source: None,
             install_path: None,
-            declared_in: Some(src_file.clone()),
-            declared_line: Some(ln),
-            dependency_kind: "direct".to_string(),
-            source_file: src_file,
-            line_start: ln,
-            line_end: ln,
-            file_sha256: fsha,
+            declared_in: Some(dep.source_file.clone()),
+            declared_line: Some(dep.line),
+            dependency_kind: dep.kind,
+            source_file: dep.source_file,
+            line_start: dep.line,
+            line_end: dep.line,
+            file_sha256: dep.file_sha,
             lockfile_inventory_status: unit_status.clone(),
             usage_reachability_status: "unknown".to_string(),
             usage_sites: Vec::new(),
