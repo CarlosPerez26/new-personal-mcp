@@ -217,9 +217,24 @@ fn handle_profile_init(args: &Value) -> Result<ToolEnvelope, String> {
     let repo_path_str = require_str(args, "repo_path")?;
     let repo_path = Path::new(repo_path_str);
 
-    let mode = match args.get("storage_mode").and_then(|v| v.as_str()) {
-        Some("external") => StorageMode::External,
-        _ => StorageMode::InRepo,
+    let mode: Option<StorageMode> = match args.get("storage_mode") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => match s.as_str() {
+            "external" => Some(StorageMode::External),
+            "in_repo" => Some(StorageMode::InRepo),
+            other => {
+                return Err(format!(
+                    "Invalid storage_mode '{}'. Expected 'in_repo' or 'external'.",
+                    other
+                ));
+            }
+        },
+        Some(other) => {
+            return Err(format!(
+                "Invalid storage_mode {}. Expected 'in_repo' or 'external'.",
+                other
+            ));
+        }
     };
     let external_dir = args.get("external_dir").and_then(|v| v.as_str());
     let explicit_project_id = args.get("project_id").and_then(|v| v.as_str());

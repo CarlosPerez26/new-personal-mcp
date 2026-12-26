@@ -45,6 +45,45 @@ pub fn external_index_path(canon_repo: &Path) -> PathBuf {
     base.join(format!("{}.json", key))
 }
 
+fn profile_matches_repo(prof: &ProjectProfile, canon_repo: &Path) -> bool {
+    match fs::canonicalize(&prof.repo_path) {
+        Ok(p) => p == canon_repo,
+        Err(_) => Path::new(&prof.repo_path) == canon_repo,
+    }
+}
+
+fn repo_short_hash(canon_repo: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(canon_repo.to_string_lossy().as_bytes());
+    let digest = hasher.finalize();
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    )
+}
+
+fn read_external_index_profile(canon_repo: &Path) -> Option<(PathBuf, ProjectProfile)> {
+    let idx_path = external_index_path(canon_repo);
+    if !idx_path.exists() {
+        return None;
+    }
+    let idx_raw = fs::read_to_string(&idx_path).ok()?;
+    let idx_val: serde_json::Value = serde_json::from_str(&idx_raw).ok()?;
+    let p = idx_val.get("profile_path").and_then(|v| v.as_str())?;
+    let pf = PathBuf::from(p);
+    if !pf.exists() {
+        return None;
+    }
+    let raw = fs::read_to_string(&pf).ok()?;
+    let prof: ProjectProfile = serde_json::from_str(&raw).ok()?;
+    if !profile_matches_repo(&prof, canon_repo) {
+        return None;
+    }
+    let storage_dir = pf.parent()?.to_path_buf();
+    Some((storage_dir, prof))
+}
+
 pub fn load_profile_for_repo(repo_path: &Path) -> Result<ProjectProfile, String> {
     let canon_repo = fs::canonicalize(repo_path)
         .map_err(|e| format!("Invalid repo_path {}: {}", repo_path.display(), e))?;
@@ -71,15 +110,18 @@ pub fn load_profile_for_repo(repo_path: &Path) -> Result<ProjectProfile, String>
                     if pf.exists() {
                         let raw = fs::read_to_string(&pf)
                             .map_err(|e| format!("Failed to read {}: {}", pf.display(), e))?;
-                        return serde_json::from_str(&raw)
-                            .map_err(|e| format!("Invalid external profile JSON: {}", e));
+                        let prof: ProjectProfile = serde_json::from_str(&raw)
+                            .map_err(|e| format!("Invalid external profile JSON: {}", e))?;
+                        if profile_matches_repo(&prof, &canon_repo) {
+                            return Ok(prof);
+                        }
                     }
                 }
             }
         }
     }
 
-    let project_id = repo_path
+    let project_id = canon_repo
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("project")
@@ -88,8 +130,11 @@ pub fn load_profile_for_repo(repo_path: &Path) -> Result<ProjectProfile, String>
     if ext_profile.exists() {
         let raw = fs::read_to_string(&ext_profile)
             .map_err(|e| format!("Failed to read {}: {}", ext_profile.display(), e))?;
-        return serde_json::from_str(&raw)
-            .map_err(|e| format!("Invalid external profile JSON: {}", e));
+        let prof: ProjectProfile = serde_json::from_str(&raw)
+            .map_err(|e| format!("Invalid external profile JSON: {}", e))?;
+        if profile_matches_repo(&prof, &canon_repo) {
+            return Ok(prof);
+        }
     }
 
     Err(format!(
@@ -130,7 +175,7 @@ fn infer_project_id(repo_path: &Path, explicit_id: Option<&str>) -> String {
 
 pub fn init_or_load_profile(
     repo_path: &Path,
-    storage_mode: StorageMode,
+    storage_mode: Option<StorageMode>,
     external_dir: Option<&str>,
     exclude_globs: Vec<String>,
     use_git_info_exclude: bool,
@@ -140,15 +185,62 @@ pub fn init_or_load_profile(
     let canon_repo = fs::canonicalize(repo_path)
         .map_err(|e| format!("Invalid repo_path {}: {}", repo_path.display(), e))?;
 
-    let project_id = infer_project_id(&canon_repo, explicit_project_id);
+    let existing_external = read_external_index_profile(&canon_repo);
+    let storage_mode: StorageMode = match storage_mode {
+        Some(m) => m,
+        None => {
+            if profile_path_in_repo(&canon_repo).exists() {
+                StorageMode::InRepo
+            } else if existing_external.is_some() {
+                StorageMode::External
+            } else {
+                StorageMode::InRepo
+            }
+        }
+    };
 
     let storage_dir = match storage_mode {
         StorageMode::InRepo => canon_repo.join(".personal-mcp"),
         StorageMode::External => {
             if let Some(dir) = external_dir {
-                PathBuf::from(dir)
+                let dir_path = PathBuf::from(dir);
+                let candidate_pf = dir_path.join("profile.json");
+                if candidate_pf.exists() {
+                    let raw = fs::read_to_string(&candidate_pf).map_err(|e| {
+                        format!("Failed to read {}: {}", candidate_pf.display(), e)
+                    })?;
+                    let existing: ProjectProfile = serde_json::from_str(&raw)
+                        .map_err(|e| format!("Invalid external profile JSON: {}", e))?;
+                    if !profile_matches_repo(&existing, &canon_repo) {
+                        return Err(format!(
+                            "external_dir {} already belongs to another repository ({})",
+                            dir_path.display(),
+                            existing.repo_path
+                        ));
+                    }
+                }
+                dir_path
+            } else if let Some((ext_dir, _)) = existing_external {
+                ext_dir
             } else {
-                default_external_base().join(&project_id)
+                let base_id = infer_project_id(&canon_repo, explicit_project_id);
+                let candidate = default_external_base().join(&base_id);
+                let candidate_pf = candidate.join("profile.json");
+                if candidate_pf.exists() {
+                    let matches = fs::read_to_string(&candidate_pf)
+                        .ok()
+                        .and_then(|raw| serde_json::from_str::<ProjectProfile>(&raw).ok())
+                        .map(|existing| profile_matches_repo(&existing, &canon_repo))
+                        .unwrap_or(false);
+                    if matches {
+                        candidate
+                    } else {
+                        default_external_base()
+                            .join(format!("{}-{}", base_id, repo_short_hash(&canon_repo)))
+                    }
+                } else {
+                    candidate
+                }
             }
         }
     };
@@ -166,7 +258,17 @@ pub fn init_or_load_profile(
             .map_err(|e| format!("Failed to read {}: {}", profile_file.display(), e))?;
         let mut prev: ProjectProfile =
             serde_json::from_str(&raw).map_err(|e| format!("Invalid profile JSON: {}", e))?;
-        prev.project_id = project_id;
+        if let Some(pid) = explicit_project_id {
+            let trimmed = pid.trim();
+            if !trimmed.is_empty() {
+                prev.project_id = trimmed.to_string();
+            }
+        }
+        prev.repo_path = canon_repo.to_string_lossy().to_string();
+        prev.storage_mode = storage_mode.clone();
+        prev.storage_dir = storage_dir.to_string_lossy().to_string();
+        prev.db_path = storage_dir.join("knowledge.db").to_string_lossy().to_string();
+        prev.events_path = storage_dir.join("events.jsonl").to_string_lossy().to_string();
         prev.detected_manifests = manifests;
         if !exclude_globs.is_empty() {
             prev.exclude_globs = exclude_globs;
@@ -174,6 +276,7 @@ pub fn init_or_load_profile(
         prev.updated_at = now;
         prev
     } else {
+        let project_id = infer_project_id(&canon_repo, explicit_project_id);
         let default_excludes = if exclude_globs.is_empty() {
             vec![
                 ".git".into(),

@@ -10415,6 +10415,269 @@ fn d1_red_8_nested_member_path_dep_escape_propagates_rejected_and_partial() {
     );
 }
 
+#[test]
+fn d2_red_1_in_repo_reinit_preserves_custom_project_id_and_events() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"manifest_pkg\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    let init1 = dispatch_tool(
+        "profile_init",
+        &json!({ "repo_path": repo_str, "project_id": "custom-canonical-id" }),
+    )
+    .unwrap();
+    assert_eq!(init1.data["profile"]["project_id"], "custom-canonical-id");
+
+    dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "dimension": "capabilities",
+            "statement": "ok fn",
+            "epistemic_kind": "direct_evidence",
+            "status": "analyzed",
+            "evidence": [{ "file_path": "src/lib.rs", "line_start": 1, "line_end": 1, "symbol": "ok", "summary": "ok" }]
+        }),
+    )
+    .unwrap();
+    let events_before = fs::read(repo.join(".personal-mcp/events.jsonl")).unwrap();
+
+    // Re-run profile_init without project_id (only updating exclude_globs)
+    let init2 = dispatch_tool(
+        "profile_init",
+        &json!({ "repo_path": repo_str, "exclude_globs": [".git", "target", ".personal-mcp", "vendor"] }),
+    )
+    .unwrap();
+    assert_eq!(init2.data["existed"], true);
+    assert_eq!(
+        init2.data["profile"]["project_id"], "custom-canonical-id",
+        "re-running profile_init without project_id must preserve existing project_id: {}",
+        init2.data
+    );
+    assert!(init2.data["existing_events"].as_i64().unwrap() >= 2);
+    let events_after = fs::read(repo.join(".personal-mcp/events.jsonl")).unwrap();
+    assert_eq!(events_before, events_after, "events.jsonl must remain intact");
+}
+
+#[test]
+fn d2_red_2_external_reinit_without_project_id_or_external_dir_preserves_store_and_history() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let ext = tmp.path().join("ext_store");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"ext_manifest_pkg\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn ext_fn() {}\n").unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+    let ext_str = ext.to_string_lossy().to_string();
+
+    let init1 = dispatch_tool(
+        "profile_init",
+        &json!({
+            "repo_path": repo_str,
+            "storage_mode": "external",
+            "external_dir": ext_str,
+            "project_id": "ext-audit-id"
+        }),
+    )
+    .unwrap();
+    let storage_dir_1 = init1.data["profile"]["storage_dir"].as_str().unwrap().to_string();
+
+    dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "dimension": "capabilities",
+            "statement": "ext fn",
+            "epistemic_kind": "direct_evidence",
+            "status": "analyzed",
+            "evidence": [{ "file_path": "src/lib.rs", "line_start": 1, "line_end": 1, "symbol": "ext_fn", "summary": "ext" }]
+        }),
+    )
+    .unwrap();
+
+    // Re-run profile_init with storage_mode="external" but omitting project_id and external_dir
+    let init2 = dispatch_tool(
+        "profile_init",
+        &json!({
+            "repo_path": repo_str,
+            "storage_mode": "external",
+            "exclude_globs": [".git", "target", "generated"]
+        }),
+    )
+    .unwrap();
+    assert_eq!(init2.data["existed"], true);
+    assert_eq!(
+        init2.data["profile"]["storage_dir"], storage_dir_1,
+        "external re-init must reuse existing storage_dir from external_index_path"
+    );
+    assert_eq!(
+        init2.data["profile"]["project_id"], "ext-audit-id",
+        "external re-init without project_id must preserve existing project_id"
+    );
+    assert!(
+        init2.data["existing_events"].as_i64().unwrap() >= 2,
+        "external re-init must not orphan previous events.jsonl: {}",
+        init2.data
+    );
+}
+
+#[test]
+fn d2_red_3_external_reinit_omitting_storage_mode_vs_explicit_in_repo() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let ext = tmp.path().join("ext_store");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+    let ext_str = ext.to_string_lossy().to_string();
+
+    dispatch_tool(
+        "profile_init",
+        &json!({
+            "repo_path": repo_str,
+            "storage_mode": "external",
+            "external_dir": ext_str,
+            "project_id": "ext-keep-mode"
+        }),
+    )
+    .unwrap();
+
+    // Omitting storage_mode must preserve existing external association and NOT dirty repo
+    let init_omitted = dispatch_tool(
+        "profile_init",
+        &json!({
+            "repo_path": repo_str,
+            "exclude_globs": [".git", "vendor"]
+        }),
+    )
+    .unwrap();
+    assert_eq!(init_omitted.data["profile"]["storage_mode"], "external");
+    assert_eq!(init_omitted.data["profile"]["project_id"], "ext-keep-mode");
+    assert!(
+        !repo.join(".personal-mcp").exists(),
+        "omitting storage_mode on external repo must not create .personal-mcp in repo"
+    );
+    assert!(
+        !repo.join(".gitignore").exists(),
+        "omitting storage_mode on external repo must not create .gitignore in repo"
+    );
+
+    // Explicit storage_mode: "in_repo" must be distinguished from omitted and switch to in_repo
+    let init_explicit = dispatch_tool(
+        "profile_init",
+        &json!({
+            "repo_path": repo_str,
+            "storage_mode": "in_repo"
+        }),
+    )
+    .unwrap();
+    assert_eq!(init_explicit.data["profile"]["storage_mode"], "in_repo");
+    assert!(repo.join(".personal-mcp/profile.json").exists());
+}
+
+#[test]
+fn d2_red_4_explicit_project_id_update_works_without_orphaning_events() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let ext = tmp.path().join("ext_store");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+    let ext_str = ext.to_string_lossy().to_string();
+
+    let init1 = dispatch_tool(
+        "profile_init",
+        &json!({
+            "repo_path": repo_str,
+            "storage_mode": "external",
+            "external_dir": ext_str,
+            "project_id": "old-id"
+        }),
+    )
+    .unwrap();
+    let storage_dir_1 = init1.data["profile"]["storage_dir"].as_str().unwrap().to_string();
+
+    dispatch_tool(
+        "record_claim",
+        &json!({
+            "repo_path": repo_str,
+            "dimension": "capabilities",
+            "statement": "f",
+            "epistemic_kind": "direct_evidence",
+            "status": "analyzed",
+            "evidence": [{ "file_path": "src/lib.rs", "line_start": 1, "line_end": 1, "symbol": "f", "summary": "f" }]
+        }),
+    )
+    .unwrap();
+
+    let init2 = dispatch_tool(
+        "profile_init",
+        &json!({
+            "repo_path": repo_str,
+            "project_id": "new-id"
+        }),
+    )
+    .unwrap();
+    assert_eq!(init2.data["profile"]["project_id"], "new-id");
+    assert_eq!(init2.data["profile"]["storage_dir"], storage_dir_1);
+    assert!(init2.data["existing_events"].as_i64().unwrap() >= 2);
+}
+
+#[test]
+fn d2_red_5_two_distinct_repos_with_same_basename_never_collide_in_external_mode() {
+    let tmp = TempDir::new().unwrap();
+    let repo_a = tmp.path().join("a/d2_red5_collision_app");
+    let repo_b = tmp.path().join("b/d2_red5_collision_app");
+    fs::create_dir_all(repo_a.join("src")).unwrap();
+    fs::create_dir_all(repo_b.join("src")).unwrap();
+    fs::write(repo_a.join("src/lib.rs"), "pub fn a() {}\n").unwrap();
+    fs::write(repo_b.join("src/lib.rs"), "pub fn b() {}\n").unwrap();
+
+    let a_str = repo_a.to_string_lossy().to_string();
+    let b_str = repo_b.to_string_lossy().to_string();
+
+    let init_a = dispatch_tool(
+        "profile_init",
+        &json!({ "repo_path": a_str, "storage_mode": "external" }),
+    )
+    .unwrap();
+    let dir_a = init_a.data["profile"]["storage_dir"].as_str().unwrap().to_string();
+
+    // Uninitialized repo_b with same basename must NOT load repo_a's external profile
+    let uninit_b = dispatch_tool("panoramic_scan", &json!({ "repo_path": b_str }));
+    assert!(
+        uninit_b.is_err(),
+        "uninitialized repo_b with same basename must not collide with repo_a's external profile"
+    );
+
+    // Initializing repo_b in external mode must use a distinct storage_dir and not overwrite repo_a
+    let init_b = dispatch_tool(
+        "profile_init",
+        &json!({ "repo_path": b_str, "storage_mode": "external" }),
+    )
+    .unwrap();
+    let dir_b = init_b.data["profile"]["storage_dir"].as_str().unwrap().to_string();
+    assert_ne!(dir_a, dir_b, "distinct repos must get distinct external storage dirs");
+
+    let prof_a = new_personal_mcp::profile::load_profile_for_repo(&repo_a).unwrap();
+    assert_eq!(
+        fs::canonicalize(&prof_a.repo_path).unwrap(),
+        fs::canonicalize(&repo_a).unwrap()
+    );
+}
+
+
 
 
 
