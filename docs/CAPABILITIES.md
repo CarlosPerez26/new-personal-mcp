@@ -87,27 +87,27 @@ Cada gemelo `.md` utiliza la misma terminología de este modelo y separa la reco
 
 ---
 
-## 9. Estado Real de Implementación en el Binario (Etapas 1–4B y Consolidación C1–C5)
+## 9. Estado Real de Implementación en el Binario (Etapas 1–4B, C1–C6 y D1–D2)
 
-Las secciones 1–8 definen el modelo conceptual objetivo de la plataforma. Esta sección documenta el **estado real verificado en el binario** (`src/`) tras las Etapas 1–4B y la consolidación arquitectónica C1–C5, separando explícitamente lo **implementado**, lo **parcial**, lo **interpretativo/heurístico** y lo **pendiente**.
+Las secciones 1–8 definen el modelo conceptual objetivo de la plataforma. Esta sección documenta el **estado real verificado en el binario** (`src/`) tras las Etapas 1–4B, la consolidación arquitectónica C1–C6 y los cierres D1–D2, separando explícitamente lo **implementado**, lo **parcial**, lo **interpretativo/heurístico** y lo **pendiente**.
 
 ### 9.1 Herramientas MCP Registradas (12 herramientas)
 
-El servidor soporta transporte `stdio` y `Streamable HTTP` (`tiny_http`), con persistencia canónica *append-only* en `.personal-mcp/events.jsonl` y proyección SQLite (`rusqlite 0.44` *bundled*). Todos los *timestamps* generados usan UTC RFC 3339 con 6 dígitos decimales (`now_utc_rfc3339`), manteniendo compatibilidad retroactiva al reconstruir desde eventos históricos sin fracción decimal.
+El servidor soporta transporte `stdio`, `Streamable HTTP` (`tiny_http`) y ejecución directa vía **`CLI call`** (`new-personal-mcp call <tool> [args_json]`), con persistencia canónica *append-only* en `.personal-mcp/events.jsonl` y proyección SQLite (`rusqlite 0.44` *bundled*). Todos los *timestamps* generados usan UTC RFC 3339 con 6 dígitos decimales (`now_utc_rfc3339`), manteniendo compatibilidad retroactiva al reconstruir desde eventos históricos sin fracción decimal.
 
 | Herramienta | Etapa | Estado | Alcance real |
 | --- | --- | --- | --- |
-| `profile_init` | 1 | **Implementado** | Inicializa perfil en `.personal-mcp/profile.json`; infiere `project_id` desde `Cargo.toml` (`[package].name` vía parser TOML compartido), `package.json` o `go.mod`. |
+| `profile_init` | 1 + D2 | **Implementado** | Inicializa o carga el perfil (`in_repo` en `.personal-mcp/profile.json` o `external` vía índice externo); infiere `project_id` desde `package.json`, `Cargo.toml` (`[package].name` vía parser TOML compartido) o nombre de carpeta, preservando `project_id` y el almacén existente al re-inicializar. |
 | `context_resume` | 1–2 | **Implementado** | Reanuda estado vigente desde SQLite/eventos; expone discrepancias abiertas y `next_steps` alineados con los esquemas. |
-| `panoramic_scan` | 3B + C2 + C5 | **Implementado / Parcial** | Reconocimiento panorámico bajo `ScopePolicy`: inventario de archivos, `system_surface`, `test_gaps` (heurístico), `git_archaeology` y `reproducibility`. |
+| `panoramic_scan` | 3B + C2 + C5 | **Implementado / Parcial** | Reconocimiento panorámico bajo `ScopePolicy`: inventario de archivos, manifiestos, puntos de entrada, `system_surface` y `test_gaps` (heurístico). |
 | `inspect_blocks` | 2 + C1 | **Implementado** | Extrae bloques y `block_sha256` usando la caché AST en memoria (`AstMemCache`). |
 | `record_claim` | 1–2 | **Implementado** | Registra afirmaciones canónicas con procedencia, evidencia y nivel epistémico en `events.jsonl` + SQLite. |
-| `twin_sync` | 2 | **Implementado** | Verifica vigencia física/estructural de gemelos `.md` y detecta unidades `stale`. |
+| `twin_sync` | 2–3A | **Implementado** | Proyecta entidades 2B y verifica vigencia de gemelos `.md` separando los 3 ejes ortogonales (integridad física, vigencia semántica y verificación). |
 | `expand_context` | 2–3 + C1 + C2 | **Implementado** | Expande vecindad por `static_references` (Tree-sitter), filtrando semillas y candidatos mediante `ScopePolicy`. |
-| `resolve_discrepancy` | 2B | **Implementado** | Resuelve discrepancias registradas capturando un único instante temporal (`resolved_at`) compartido con el evento. |
-| `spec_record` | 2B + C1 | **Implementado** | Registra especificaciones lógicas (`logic_specs`) y *failure modes*, reutilizando `extract_file_blocks_cached`. |
-| `spec_query` | 2B | **Implementado** | Consulta especificaciones y estados vigentes desde la proyección SQLite. |
-| `dependency_inventory` | 4A + C2 + C5 | **Implementado (100% offline)** | Inventario determinista de dependencias sin tráfico de red para Cargo, npm y Go v1, con alcance de uso AST. |
+| `resolve_discrepancy` | 2B + C3 | **Implementado** | Resuelve discrepancias registradas capturando un único instante temporal (`resolved_at`) compartido con el evento. |
+| `spec_record` | 2B + C1 | **Implementado** | Registra especificaciones lógicas (`logic_specs`), *failure modes* y máquinas de estados (`state_machines`), reutilizando `extract_file_blocks_cached`. |
+| `spec_query` | 2B | **Implementado** | Consulta especificaciones, máquinas de estados, *failure modes*, discrepancias y estados vigentes desde la proyección SQLite. |
+| `dependency_inventory` | 4A + C2 + C5 + D1 | **Implementado (100% offline)** | Inventario determinista de dependencias sin tráfico de red para Cargo, npm y Go v1, con alcance de uso AST y confinamiento estricto a `repo_root` + `ScopePolicy` en *workspaces* Cargo. |
 | `dependency_audit` | 4B | **Implementado (opt-in)** | Auditoría explícita contra OSV.dev, CISA KEV, FIRST EPSS o *bundle* local *offline* mediante cliente HTTPS síncrono. |
 
 ### 9.2 Clasificación de Capacidades por Nivel de Madurez
@@ -116,10 +116,10 @@ El servidor soporta transporte `stdio` y `Streamable HTTP` (`tiny_http`), con pe
 
 - **Extracción sintáctica Tree-sitter y referencias estáticas (`src/ast.rs`, `src/blocks.rs`):** adaptadores Tree-sitter implementados para **Rust** (`tree-sitter-rust`), **TypeScript/TSX** (`tree-sitter-typescript`), **JavaScript/JSX** (`tree-sitter-javascript`) y **Go** (`tree-sitter-go`), con extracción de `symbol_identity`, jerarquías y `static_references` para `expand_context` dentro de las capacidades y limitaciones documentadas de cada adaptador (sin resolver de forma universal todos los ámbitos, alias, *imports* o construcciones dinámicas).
 - **Caché AST en memoria (`AstMemCache` en `src/blocks.rs`, C1):** acotada a `2.048` entradas y `32 MiB` estimados, validación SHA-256 sobre lectura única (`extract_file_blocks_from_bytes`), compactación LRU y compartida por `inspect_blocks`, `expand_context`, `stage2b` (`spec_record` / `find_ast_block`) y `supply_chain` (4A).
-- **Política unificada de alcance y exclusiones (`ScopePolicy` en `src/profile.rs`, C2):** compartida por `panoramic_scan`, índice AST (`scanner.rs`) y `dependency_inventory` (`supply_chain.rs`). Excluye directorios de entorno (`target`, `.git`, `node_modules`, etc.), aplica globs personalizados y protege *lockfiles* frente a comodines amplios salvo exclusión de su directorio contenedor.
+- **Política unificada de alcance y exclusiones (`ScopePolicy` en `src/profile.rs`, C2 + D1):** compartida por `panoramic_scan`, índice AST (`scanner.rs`), `expand_context` y `dependency_inventory` (`supply_chain.rs`, incluidos miembros de *workspaces* Cargo confinados a `repo_root`). Excluye directorios de entorno (`target`, `.git`, `node_modules`, etc.), aplica globs personalizados y protege *lockfiles* frente a comodines amplios salvo exclusión de su directorio contenedor.
 - **Parser TOML compartido para `Cargo.toml` (`parse_shared_cargo_toml` en `src/profile.rs`, C5):** consumido por `profile_init`, `system_surface` (`panoramic_scan`) y `dependency_inventory`. Cubre `[package]`, `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`, subtablas, claves punteadas (en sección y en raíz) y búsqueda de líneas consciente de sección (`find_toml_dep_line`). Cuando la línea no puede localizarse, `dependency_inventory` preserva `declared_line: null` (`None`) y `system_surface` marca `location_status: "unlocated"`.
 - **Inventario offline de cadena de suministro (`dependency_inventory`, 4A):**
-  - **Rust (Cargo):** `Cargo.toml` + `Cargo.lock`, expansión glob de `workspace.members`, `workspace.exclude`, herencia `workspace.package.version`, miembros `path` implícitos e identidad compuesta `(nombre, versión, fuente)`.
+  - **Rust (Cargo):** `Cargo.toml` + `Cargo.lock`, expansión glob de `workspace.members`, `workspace.exclude`, herencia `workspace.package.version`, miembros `path` implícitos (confinados a `repo_root` y sujetos a `ScopePolicy`) e identidad compuesta `(nombre, versión, fuente)`.
   - **npm:** `package.json` + `package-lock.json`, rutas anidadas (`install_path`) y detección explícita de *lockfiles* incompatibles simultáneos (`ambiguous_multiple_lockfiles`).
   - **Go:** `go.mod` + `go.sum` modelados como requisitos declarados (`declared_requirement`) y *checksums* observados (`checksum_observed`), conservando directivas `replace` y `exclude`.
 - **Auditoría opt-in (`dependency_audit`, 4B):** cliente HTTPS síncrono (`ureq 3` + `rustls` + `ring`, sin Tokio ni OpenSSL), sin redirecciones HTTP, protección SSRF, límite máximo de `60s` de *timeout* y `64 MiB` de respuesta. Aísla resultados por fuente (`source_results`) y separa tres ejes independientes: `vulnerability_status`, `fix_status` y `query_status`. El *bundle offline* valida SHA-256 en lectura única acotada, fechas RFC 3339 y sintaxis SemVer.
@@ -135,10 +135,10 @@ El servidor soporta transporte `stdio` y `Streamable HTTP` (`tiny_http`), con pe
 
 - **`test_gaps` (`compute_test_gaps` en `src/scanner.rs`):** utiliza coincidencia heurística conservadora sobre imports de una línea (conforme al contrato de Etapa 3B), no resolución inter-archivo AST completa.
 - **`next_steps` y `suggested_args` (C4):** las sugerencias de flujo validan sus argumentos recursivamente contra los esquemas de herramientas y mantienen neutralidad epistémica (no fabrican entidades `failure_mode` desde *advisories* ni promueven `direct_evidence` automáticamente desde `expand_context`); deben interpretarse como guías de investigación para el agente, no como decisiones automáticas.
-- **Señales de `git_archaeology` y *hotspots*:** orientan dónde investigar complejidad o cambios frecuentes; no demuestran defectos funcionales por sí mismas.
 
 #### D. Pendiente (presente en el modelo conceptual, aún no implementado en el binario)
 
+- Señales automáticas de **`git_archaeology`** (*hotspots* y evolución histórica en Git) y verificación automatizada de **`reproducibility`** (compilación/ejecución reproducible por entorno).
 - Adaptadores Tree-sitter para **Python (`.py`)** y **Svelte (`.svelte`)** que habiliten `static_references` y *reachability* real en 4A.
 - Inventario 4A completo para ecosistemas adicionales más allá de Cargo, npm y Go v1 (p. ej. PyPI / `requirements.txt` / `uv` / `poetry`, `pnpm` / Yarn Berry).
 - Evidencia en tiempo de ejecución (`runtime_observed`) e integración automatizada de pruebas de mutación.
